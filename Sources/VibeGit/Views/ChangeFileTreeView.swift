@@ -100,18 +100,27 @@ struct ChangeFileTreeView: View {
         return rows
     }
 
+    private let indentStep: CGFloat = 14
+
+    @ViewBuilder
+    private func indentGuides(depth: Int) -> some View {
+        if viewMode == .tree && depth > 0 {
+            ZStack(alignment: .leading) {
+                ForEach(0..<depth, id: \.self) { level in
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(width: 1)
+                        .offset(x: CGFloat(level) * indentStep + 10)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
     @ViewBuilder
     private func directoryRow(node: ChangeTreeNode, depth: Int) -> some View {
         let isCollapsed = collapsedDirectoryIDs.contains(node.id)
         HStack(spacing: 5) {
-            if isWorkingTree {
-                let state = node.checkState(checkedPaths: checkedPathSet)
-                TriStateCheckbox(state: state) {
-                    let targetChecked = (state != .checked)
-                    onSetPathsChecked?(node.leafPaths, targetChecked)
-                }
-            }
-
             Button {
                 toggleCollapse(node.id)
             } label: {
@@ -122,7 +131,15 @@ struct ChangeFileTreeView: View {
             }
             .buttonStyle(.plain)
 
-            Image(systemName: isCollapsed ? "folder.fill" : "folder.fill")
+            if isWorkingTree {
+                let state = node.checkState(checkedPaths: checkedPathSet)
+                TriStateCheckbox(state: state) {
+                    let targetChecked = (state != .checked)
+                    onSetPathsChecked?(node.leafPaths, targetChecked)
+                }
+            }
+
+            Image(systemName: "folder.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -138,9 +155,12 @@ struct ChangeFileTreeView: View {
 
             Spacer(minLength: 4)
         }
-        .padding(.leading, CGFloat(depth) * 14 + 4)
+        .padding(.leading, CGFloat(depth) * indentStep + 4)
         .padding(.trailing, 6)
         .padding(.vertical, 4)
+        .overlay(alignment: .leading) {
+            indentGuides(depth: depth)
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             toggleCollapse(node.id)
@@ -151,15 +171,15 @@ struct ChangeFileTreeView: View {
     @ViewBuilder
     private func fileRow(file: FileChange, depth: Int, showDirectorySuffix: Bool) -> some View {
         let isSelected = (selectedFilePath == file.path)
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
+            if viewMode == .tree {
+                Color.clear.frame(width: 12, height: 14)
+            }
+
             if isWorkingTree {
                 TriStateCheckbox(state: file.isChecked ? .checked : .unchecked) {
                     onToggleFileCheck?(file.path)
                 }
-            }
-
-            if viewMode == .tree {
-                Spacer().frame(width: 12)
             }
 
             FileIconView(path: file.path)
@@ -211,13 +231,16 @@ struct ChangeFileTreeView: View {
                 .foregroundStyle(statusColor(file.status))
                 .frame(width: 16, alignment: .trailing)
         }
-        .padding(.leading, CGFloat(depth) * 14 + 4)
+        .padding(.leading, CGFloat(depth) * indentStep + 4)
         .padding(.trailing, 6)
         .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         )
+        .overlay(alignment: .leading) {
+            indentGuides(depth: depth)
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             handleFileTap(file)

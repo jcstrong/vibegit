@@ -40,8 +40,8 @@ struct VibeGitApp: App {
             }
 
             CommandMenu("视图") {
-                Button("切换仓库侧边栏") {
-                    appState.toggleRepoSidebar()
+                Button("快速切换仓库") {
+                    appState.toggleRepoSwitcherPopover()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
 

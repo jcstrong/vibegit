@@ -28,14 +28,13 @@ final class AppState {
     private let commitMessageGenerator = CommitMessageGenerator()
     private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
-    private let showSidebarDefaultsKey = "vibegit.showRepoSidebar"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
 
     static let logPageSize = 300
 
-    // Layout toggles, split reset & editor font size
-    var showRepoSidebar: Bool = true
+    // Layout toggles, popovers, split reset & editor font size
+    var showRepoSwitcherPopover: Bool = false
     var showLogPanel: Bool = true
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
@@ -127,9 +126,6 @@ final class AppState {
     }
 
     init() {
-        if UserDefaults.standard.object(forKey: showSidebarDefaultsKey) != nil {
-            showRepoSidebar = UserDefaults.standard.bool(forKey: showSidebarDefaultsKey)
-        }
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showLogPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
@@ -142,9 +138,8 @@ final class AppState {
         }
     }
 
-    func toggleRepoSidebar() {
-        showRepoSidebar.toggle()
-        UserDefaults.standard.set(showRepoSidebar, forKey: showSidebarDefaultsKey)
+    func toggleRepoSwitcherPopover() {
+        showRepoSwitcherPopover.toggle()
     }
 
     func toggleLogPanel() {
@@ -154,9 +149,7 @@ final class AppState {
 
     func resetDefaultLayout() {
         PersistentSplitDefaults.clearAllSavedLayouts()
-        showRepoSidebar = true
         showLogPanel = true
-        UserDefaults.standard.set(true, forKey: showSidebarDefaultsKey)
         UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
         layoutResetToken += 1
         statusBanner = "已重置默认窗口布局"

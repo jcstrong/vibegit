@@ -39,6 +39,8 @@ struct ChangeFileTreeView: View {
     var onOpenWorkingCopy: ((FileChange) -> Void)?
 
     @State private var collapsedDirectoryIDs: Set<String> = []
+    @State private var lastTappedPath: String?
+    @State private var lastTapTimestamp: TimeInterval = 0
 
     private var treeNodes: [ChangeTreeNode] {
         ChangeFileTree.build(from: files, compactFolders: true)
@@ -217,11 +219,8 @@ struct ChangeFileTreeView: View {
                 .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         )
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            onDoubleClickFile(file)
-        }
-        .onTapGesture(count: 1) {
-            onSelectFile(file)
+        .onTapGesture {
+            handleFileTap(file)
         }
         .contextMenu {
             fileContextMenu(for: file)
@@ -322,6 +321,20 @@ struct ChangeFileTreeView: View {
             } label: {
                 Label("复制相对路径", systemImage: "doc.on.doc")
             }
+        }
+    }
+
+    private func handleFileTap(_ file: FileChange) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let threshold = min(max(NSEvent.doubleClickInterval, 0.2), 0.45)
+        if lastTappedPath == file.path && (now - lastTapTimestamp) <= threshold {
+            lastTappedPath = nil
+            lastTapTimestamp = 0
+            onDoubleClickFile(file)
+        } else {
+            lastTappedPath = file.path
+            lastTapTimestamp = now
+            onSelectFile(file)
         }
     }
 

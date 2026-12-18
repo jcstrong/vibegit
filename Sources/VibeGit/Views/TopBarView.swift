@@ -4,26 +4,72 @@ import AppKit
 struct TopBarView: View {
     @Environment(AppState.self) private var appState
     @State private var showBranchPopover = false
+    @State private var isHoveringRepoButton = false
 
     var body: some View {
         @Bindable var state = appState
 
         HStack(spacing: 10) {
+            // Interactive Repository / Worktree Switcher Button
             Button {
-                appState.toggleRepoSidebar()
+                appState.toggleRepoSwitcherPopover()
             } label: {
-                Image(systemName: "sidebar.left")
-                    .foregroundStyle(appState.showRepoSidebar ? Color.accentColor : Color.secondary)
+                HStack(spacing: 5) {
+                    if let repo = appState.activeRepo {
+                        Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : Color.accentColor))
+
+                        Text(repo.name)
+                            .font(XcodeTheme.toolbarTitle)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        if repo.dirtyCount > 0 {
+                            Text("\(repo.dirtyCount)")
+                                .font(XcodeTheme.monoBadgeBold)
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
+                    } else {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text("选择仓库")
+                            .font(XcodeTheme.toolbarTitle)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(isHoveringRepoButton || appState.showRepoSwitcherPopover
+                              ? Color.secondary.opacity(0.16)
+                              : Color.secondary.opacity(0.08))
+                )
             }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .help("收起/展开仓库侧边栏 (⌘\\)")
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHoveringRepoButton = hovering
+            }
+            .help(
+                appState.activeRepo.map { "\($0.path)\n点击切换仓库 (⌘\\)" }
+                    ?? "点击选择或添加仓库 (⌘\\)"
+            )
+            .popover(isPresented: $state.showRepoSwitcherPopover, arrowEdge: .bottom) {
+                RepoSwitcherPopoverView(isPresented: $state.showRepoSwitcherPopover)
+                    .environment(appState)
+            }
 
             if let repo = appState.activeRepo {
-                Label(repo.name, systemImage: "folder.fill")
-                    .font(XcodeTheme.toolbarTitle)
-                    .lineLimit(1)
-
                 // Interactive Branch Selector Badge
                 Button {
                     if repo.isGitRepo {
@@ -112,10 +158,6 @@ struct TopBarView: View {
                         .help("git push")
                     }
                 }
-            } else {
-                Text("未选择 Git 仓库")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
             }
 
             if let banner = appState.statusBanner {
@@ -170,14 +212,6 @@ struct TopBarView: View {
                     color: .purple
                 )
             }
-
-            Button {
-                appState.openRepoPicker()
-            } label: {
-                Label("添加仓库", systemImage: "plus")
-                    .font(.caption)
-            }
-            .controlSize(.small)
 
             Button {
                 Task { await appState.refreshActiveRepo(forceReloadLog: true) }

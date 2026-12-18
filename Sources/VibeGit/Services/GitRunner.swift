@@ -619,7 +619,17 @@ struct GitRunner: Sendable {
 
         // Deleted file: right side is empty, left side comes from HEAD
         if status == .deleted {
-            let headBlob = await readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+            async let headBlobTask = readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+            async let diffTask: String = {
+                guard !forcePreview else { return "" }
+                return (try? await runString(
+                    in: path,
+                    arguments: ["diff", "--no-color", "HEAD", "--", filePath],
+                    allowNonZeroExit: true
+                )) ?? ""
+            }()
+
+            let headBlob = await headBlobTask
             if let reason = headBlob.guardReason {
                 return .largeOrBinary(reason: reason, fileSizeBytes: headBlob.sizeBytes)
             }
@@ -627,11 +637,7 @@ struct GitRunner: Sendable {
             if let reason = decodedHead.guardReason {
                 return .largeOrBinary(reason: reason, fileSizeBytes: headBlob.sizeBytes)
             }
-            let unifiedDiff = (try? await runString(
-                in: path,
-                arguments: ["diff", "--no-color", "HEAD", "--", filePath],
-                allowNonZeroExit: true
-            )) ?? ""
+            let unifiedDiff = await diffTask
             return DiffParser.buildSideBySide(
                 leftContent: decodedHead.text ?? "",
                 rightContent: "",
@@ -666,8 +672,18 @@ struct GitRunner: Sendable {
             )
         }
 
-        // Check HEAD blob safely (may not exist on unborn HEAD or newly staged file)
-        let headBlob = await readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+        // Fetch HEAD blob and unified diff concurrently to minimize file-switch latency
+        async let headBlobTask = readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+        async let headDiffTask: String = {
+            guard !forcePreview else { return "" }
+            return (try? await runString(
+                in: path,
+                arguments: ["diff", "--no-color", "HEAD", "--", filePath],
+                allowNonZeroExit: true
+            )) ?? ""
+        }()
+
+        let headBlob = await headBlobTask
         if let reason = headBlob.guardReason {
             return .largeOrBinary(reason: reason, fileSizeBytes: max(workingRead.sizeBytes, headBlob.sizeBytes))
         }
@@ -686,11 +702,7 @@ struct GitRunner: Sendable {
         var unifiedDiff = ""
         if !forcePreview {
             if headBlob.exists {
-                unifiedDiff = (try? await runString(
-                    in: path,
-                    arguments: ["diff", "--no-color", "HEAD", "--", filePath],
-                    allowNonZeroExit: true
-                )) ?? ""
+                unifiedDiff = await headDiffTask
             }
             if unifiedDiff.isEmpty {
                 unifiedDiff = (try? await runString(

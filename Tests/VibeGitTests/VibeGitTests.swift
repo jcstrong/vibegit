@@ -763,10 +763,9 @@ struct VibeGitTests {
         rightTV.insertText("// unified-edit\n", replacementRange: NSRange(location: 0, length: 0))
         #expect(unifiedEdited.hasPrefix("// unified-edit\n"))
 
-        // Also verify full MainView T-layout in a 1440x880 NSWindow (fresh default layout)
+        // Also verify full MainView T-layout in a 1440x880 NSWindow (no permanent sidebar)
         PersistentSplitDefaults.clearAllSavedLayouts()
         let appState = AppState()
-        appState.showRepoSidebar = true
         appState.showLogPanel = true
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
         await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
@@ -797,10 +796,10 @@ struct VibeGitTests {
         let mainSplits = findViews(of: BalancedDiffSplitView.self, in: mainHosting)
         #expect(mainSplits.count == 1)
         if let ms = mainSplits.first {
-            // In the T-layout at 1440px wide (sidebar 185 + commit 290), Diff should get ~960px!
-            #expect(ms.frame.width >= 800)
-            #expect(ms.arrangedSubviews[0].frame.width >= 350)
-            #expect(ms.arrangedSubviews[1].frame.width >= 350)
+            // Without permanent sidebar at 1440px wide (commit 290), Diff should get ~1149px!
+            #expect(ms.frame.width >= 1050)
+            #expect(ms.arrangedSubviews[0].frame.width >= 450)
+            #expect(ms.arrangedSubviews[1].frame.width >= 450)
         }
     }
 

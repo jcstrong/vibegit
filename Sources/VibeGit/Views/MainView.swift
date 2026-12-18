@@ -3,6 +3,7 @@ import AppKit
 
 struct MainView: View {
     @Environment(AppState.self) private var appState
+    @State private var isDropTargeted = false
 
     var body: some View {
         @Bindable var state = appState
@@ -11,34 +12,27 @@ struct MainView: View {
             TopBarView()
             Divider()
 
-            Group {
-                if appState.showRepoSidebar {
-                    PersistentSplitView(
-                        axis: .horizontal,
-                        autosaveName: "main.sidebar",
-                        resetToken: appState.layoutResetToken,
-                        firstSpec: SplitPaneSpec(
-                            minSize: 165,
-                            maxSize: 260,
-                            defaultSizing: .fixed(185),
-                            holdingPriority: .defaultHigh
-                        ),
-                        secondSpec: SplitPaneSpec(
-                            minSize: 600,
-                            defaultSizing: .flexible,
-                            holdingPriority: .defaultLow
-                        )
-                    ) {
-                        RepoSidebarView()
-                            .environment(appState)
-                    } second: {
-                        mainWorkspaceArea
-                    }
-                } else {
-                    mainWorkspaceArea
-                }
+            mainWorkspaceArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.accentColor, lineWidth: isDropTargeted ? 2.5 : 0)
+                .padding(2)
+                .allowsHitTesting(false)
+        )
+        .dropDestination(for: URL.self) { items, _ in
+            let dirs = items.filter { url in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            guard !dirs.isEmpty else { return false }
+            Task {
+                await appState.addRepos(urls: dirs)
+            }
+            return true
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
         }
         .sheet(isPresented: $state.showAISettingsSheet) {
             AISettingsView()

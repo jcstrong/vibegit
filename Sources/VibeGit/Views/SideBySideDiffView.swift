@@ -65,6 +65,7 @@ struct SideBySideDiffView: NSViewRepresentable {
     let fontSize: CGFloat
     let clearToken: Int
     var scrollTarget: SideBySideDiffScrollTarget?
+    var onRevertHunk: ((DiffHunk) -> Void)?
     var onRightTextChanged: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -143,6 +144,9 @@ struct SideBySideDiffView: NSViewRepresentable {
         rightPane.textView.onSelectionChanged = { [weak coordinator] in
             coordinator?.rightRuler?.needsDisplay = true
         }
+        rightPane.ruler.onRevertHunk = { [weak coordinator] hunk in
+            coordinator?.parent.onRevertHunk?(hunk)
+        }
 
         container.onAppearanceChanged = { [weak coordinator] in
             coordinator?.handleAppearanceOrFontChange()
@@ -194,9 +198,11 @@ struct SideBySideDiffView: NSViewRepresentable {
             // Refresh right pane diff backgrounds (shown in sideBySide/unified, hidden in sourceOnly)
             if let rightStorage = rightTV.textStorage {
                 let highlightsToApply = (displayMode == .sourceOnly) ? [:] : diffResult.rightHighlights
-                applyLineHighlights(highlightsToApply, to: rightStorage, isDark: currentIsDark)
+                let inlineToApply = (displayMode == .sourceOnly) ? [:] : diffResult.rightInlineRanges
+                applyLineHighlights(highlightsToApply, inlineRanges: inlineToApply, isLeftPane: false, to: rightStorage, isDark: currentIsDark)
                 coordinator.rightRuler?.highlights = highlightsToApply
                 coordinator.rightRuler?.deletedMarkerLines = (displayMode == .sourceOnly) ? [] : deletionMarkerLines(from: diffResult.hunks)
+                coordinator.rightRuler?.hunksByStartLine = (effectiveEditable && displayMode != .sourceOnly) ? hunksByStartLine(from: diffResult.hunks) : [:]
                 coordinator.rightRuler?.needsDisplay = true
             }
             if displayMode == .unified && !effectiveEditable && !coordinator.isUnifiedRendered {
@@ -349,6 +355,17 @@ struct SideBySideDiffView: NSViewRepresentable {
         return markers
     }
 
+    fileprivate func hunksByStartLine(from hunks: [DiffHunk]) -> [Int: DiffHunk] {
+        var map: [Int: DiffHunk] = [:]
+        for hunk in hunks {
+            let line = max(1, hunk.newStart)
+            if map[line] == nil {
+                map[line] = hunk
+            }
+        }
+        return map
+    }
+
     fileprivate func renderUnifiedPane(to coordinator: Coordinator) {
         guard let unifiedTV = coordinator.unifiedTextView else { return }
         let isDark = XcodeTheme.isDarkAppearance(coordinator.rootView?.effectiveAppearance)
@@ -392,6 +409,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         let leftAttr = buildAttributedText(
             diffResult.leftContent,
             highlights: diffResult.leftHighlights,
+            inlineRanges: diffResult.leftInlineRanges,
+            isLeftPane: true,
             language: language,
             fontSize: fontSize,
             isDark: isDark
@@ -399,31 +418,38 @@ struct SideBySideDiffView: NSViewRepresentable {
         leftTV.textStorage?.setAttributedString(leftAttr)
         let leftIndex = LineIndex(text: diffResult.leftContent)
         coordinator.leftLineIndex = leftIndex
+        coordinator.scrollAnchors = DiffParser.buildScrollAnchors(from: diffResult.hunks)
         coordinator.leftRuler?.codeFontSize = fontSize
         coordinator.leftRuler?.lineIndex = leftIndex
         coordinator.leftRuler?.highlights = diffResult.leftHighlights
         coordinator.leftRuler?.needsDisplay = true
 
+        let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
         let effectiveRightHighlights = (displayMode == .sourceOnly) ? [:] : diffResult.rightHighlights
+        let effectiveRightInline = (displayMode == .sourceOnly) ? [:] : diffResult.rightInlineRanges
         let deletionMarkers = (displayMode == .sourceOnly) ? Set<Int>() : deletionMarkerLines(from: diffResult.hunks)
+        let hunkMap = (effectiveEditable && displayMode != .sourceOnly) ? hunksByStartLine(from: diffResult.hunks) : [:]
 
         if forceUpdateRightText {
             if isSameFile && rightTV.string == diffResult.rightContent, let textStorage = rightTV.textStorage {
                 // Same file & identical text (e.g. post-save incremental refresh):
                 // keep textStorage & undoManager intact; only refresh line background highlights & ruler.
-                applyLineHighlights(effectiveRightHighlights, to: textStorage, isDark: isDark)
+                applyLineHighlights(effectiveRightHighlights, inlineRanges: effectiveRightInline, isLeftPane: false, to: textStorage, isDark: isDark)
                 let rightIndex = LineIndex(text: diffResult.rightContent)
                 coordinator.rightLineIndex = rightIndex
                 coordinator.rightRuler?.codeFontSize = fontSize
                 coordinator.rightRuler?.lineIndex = rightIndex
                 coordinator.rightRuler?.highlights = effectiveRightHighlights
                 coordinator.rightRuler?.deletedMarkerLines = deletionMarkers
+                coordinator.rightRuler?.hunksByStartLine = hunkMap
                 coordinator.rightRuler?.needsDisplay = true
             } else {
                 coordinator.isUpdatingProgrammatically = true
                 let rightAttr = buildAttributedText(
                     diffResult.rightContent,
                     highlights: effectiveRightHighlights,
+                    inlineRanges: effectiveRightInline,
+                    isLeftPane: false,
                     language: language,
                     fontSize: fontSize,
                     isDark: isDark
@@ -437,12 +463,12 @@ struct SideBySideDiffView: NSViewRepresentable {
                 coordinator.rightRuler?.lineIndex = rightIndex
                 coordinator.rightRuler?.highlights = effectiveRightHighlights
                 coordinator.rightRuler?.deletedMarkerLines = deletionMarkers
+                coordinator.rightRuler?.hunksByStartLine = hunkMap
                 coordinator.rightRuler?.needsDisplay = true
             }
         }
 
         // Lazy render read-only unified pane only for non-editable commits in .unified mode
-        let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
         if displayMode == .unified && !effectiveEditable {
             renderUnifiedPane(to: coordinator)
         } else {
@@ -470,12 +496,19 @@ struct SideBySideDiffView: NSViewRepresentable {
         }
     }
 
-    fileprivate func applyLineHighlights(_ highlights: [Int: SideLineHighlight], to textStorage: NSTextStorage, isDark: Bool) {
+    fileprivate func applyLineHighlights(
+        _ highlights: [Int: SideLineHighlight],
+        inlineRanges: [Int: [NSRange]],
+        isLeftPane: Bool,
+        to textStorage: NSTextStorage,
+        isDark: Bool
+    ) {
         let nsString = textStorage.string as NSString
         let fullRange = NSRange(location: 0, length: nsString.length)
         textStorage.beginEditing()
         textStorage.removeAttribute(.backgroundColor, range: fullRange)
-        if !highlights.isEmpty && nsString.length > 0 {
+        if (!highlights.isEmpty || !inlineRanges.isEmpty) && nsString.length > 0 {
+            let inlineColor = isLeftPane ? XcodeTheme.diffDeletedInline(isDark: isDark) : XcodeTheme.diffAddedInline(isDark: isDark)
             var lineNumber = 1
             var location = 0
             while location < nsString.length {
@@ -487,6 +520,14 @@ struct SideBySideDiffView: NSViewRepresentable {
                         range: lineRange
                     )
                 }
+                if let wordRanges = inlineRanges[lineNumber] {
+                    for rel in wordRanges {
+                        let abs = NSRange(location: lineRange.location + rel.location, length: rel.length)
+                        if NSMaxRange(abs) <= NSMaxRange(lineRange) && NSMaxRange(abs) <= nsString.length {
+                            textStorage.addAttribute(.backgroundColor, value: inlineColor, range: abs)
+                        }
+                    }
+                }
                 location = NSMaxRange(lineRange)
                 lineNumber += 1
             }
@@ -497,6 +538,8 @@ struct SideBySideDiffView: NSViewRepresentable {
     fileprivate func buildAttributedText(
         _ content: String,
         highlights: [Int: SideLineHighlight],
+        inlineRanges: [Int: [NSRange]],
+        isLeftPane: Bool,
         language: SyntaxLanguage,
         fontSize: CGFloat,
         isDark: Bool
@@ -504,8 +547,9 @@ struct SideBySideDiffView: NSViewRepresentable {
         let baseAttrs = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
         let attributed = NSMutableAttributedString(string: content, attributes: baseAttrs)
 
-        if !highlights.isEmpty && !content.isEmpty {
+        if (!highlights.isEmpty || !inlineRanges.isEmpty) && !content.isEmpty {
             let nsString = content as NSString
+            let inlineColor = isLeftPane ? XcodeTheme.diffDeletedInline(isDark: isDark) : XcodeTheme.diffAddedInline(isDark: isDark)
             var lineNumber = 1
             var location = 0
 
@@ -517,6 +561,14 @@ struct SideBySideDiffView: NSViewRepresentable {
                         value: XcodeTheme.diffBackground(for: highlight, isDark: isDark),
                         range: lineRange
                     )
+                }
+                if let wordRanges = inlineRanges[lineNumber] {
+                    for rel in wordRanges {
+                        let abs = NSRange(location: lineRange.location + rel.location, length: rel.length)
+                        if NSMaxRange(abs) <= NSMaxRange(lineRange) && NSMaxRange(abs) <= nsString.length {
+                            attributed.addAttribute(.backgroundColor, value: inlineColor, range: abs)
+                        }
+                    }
                 }
                 location = NSMaxRange(lineRange)
                 lineNumber += 1
@@ -594,6 +646,7 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         var leftLineIndex: LineIndex = .empty
         var rightLineIndex: LineIndex = .empty
+        var scrollAnchors: [DiffScrollAnchor] = []
 
         var isUpdatingProgrammatically = false
         private var isSyncingScroll = false
@@ -656,16 +709,21 @@ struct SideBySideDiffView: NSViewRepresentable {
                 restyleTextStorage(
                     leftStorage,
                     highlights: parent.diffResult.leftHighlights,
+                    inlineRanges: parent.diffResult.leftInlineRanges,
+                    isLeftPane: true,
                     language: language,
                     fontSize: fontSize,
                     isDark: isDark
                 )
             }
             let effectiveRightHighlights = (parent.displayMode == .sourceOnly) ? [:] : parent.diffResult.rightHighlights
+            let effectiveRightInline = (parent.displayMode == .sourceOnly) ? [:] : parent.diffResult.rightInlineRanges
             if let rightStorage = rightTV.textStorage, rightStorage.length > 0 {
                 restyleTextStorage(
                     rightStorage,
                     highlights: effectiveRightHighlights,
+                    inlineRanges: effectiveRightInline,
+                    isLeftPane: false,
                     language: language,
                     fontSize: fontSize,
                     isDark: isDark
@@ -706,6 +764,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         private func restyleTextStorage(
             _ textStorage: NSTextStorage,
             highlights: [Int: SideLineHighlight],
+            inlineRanges: [Int: [NSRange]],
+            isLeftPane: Bool,
             language: SyntaxLanguage,
             fontSize: CGFloat,
             isDark: Bool
@@ -716,7 +776,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             textStorage.setAttributes(baseAttrs, range: fullRange)
             textStorage.endEditing()
 
-            parent.applyLineHighlights(highlights, to: textStorage, isDark: isDark)
+            parent.applyLineHighlights(highlights, inlineRanges: inlineRanges, isLeftPane: isLeftPane, to: textStorage, isDark: isDark)
             SyntaxHighlighter.applyHighlighting(to: textStorage, in: fullRange, language: language, fontSize: fontSize, isDark: isDark)
         }
 
@@ -824,14 +884,52 @@ struct SideBySideDiffView: NSViewRepresentable {
         private func syncScroll(fromLeft: Bool) {
             guard !isSyncingScroll,
                   parent.displayMode == .sideBySide,
-                  let sourceClip = fromLeft ? leftScroll?.contentView : rightScroll?.contentView,
-                  let targetClip = fromLeft ? rightScroll?.contentView : leftScroll?.contentView else { return }
+                  let sourceScroll = fromLeft ? leftScroll : rightScroll,
+                  let targetScroll = fromLeft ? rightScroll : leftScroll,
+                  let sourceTV = fromLeft ? leftTextView : rightTextView,
+                  let targetTV = fromLeft ? rightTextView : leftTextView else { return }
+
+            let sourceClip = sourceScroll.contentView
+            let targetClip = targetScroll.contentView
+            let origin = sourceClip.bounds.origin
 
             isSyncingScroll = true
-            let origin = sourceClip.bounds.origin
+            defer { isSyncingScroll = false }
+
+            // Anchor-mapped vertical sync when hunks are present
+            if !scrollAnchors.isEmpty,
+               let srcLM = sourceTV.layoutManager,
+               let srcTC = sourceTV.textContainer,
+               let dstLM = targetTV.layoutManager,
+               let dstTC = targetTV.textContainer,
+               !(sourceTV.string.isEmpty || targetTV.string.isEmpty) {
+                let srcIndex = fromLeft ? leftLineIndex : rightLineIndex
+                let dstIndex = fromLeft ? rightLineIndex : leftLineIndex
+
+                let probeY = max(0, origin.y - sourceTV.textContainerInset.height)
+                let glyphIdx = srcLM.glyphIndex(for: NSPoint(x: 0, y: probeY), in: srcTC)
+                let charIdx = srcLM.characterIndexForGlyph(at: glyphIdx)
+                let srcLine = srcIndex.lineNumber(forUTF16Offset: charIdx)
+
+                let mappedLine = DiffParser.mapLine(Double(srcLine), fromLeft: fromLeft, anchors: scrollAnchors)
+                let targetLineInt = max(1, min(dstIndex.lineCount, Int(floor(mappedLine))))
+                let frac = mappedLine - floor(mappedLine)
+
+                let dstOffset = min(dstIndex.utf16Offset(forLine: targetLineInt), max(0, (targetTV.string as NSString).length - 1))
+                let dstLineRange = (targetTV.string as NSString).lineRange(for: NSRange(location: dstOffset, length: 0))
+                let dstGlyphRange = dstLM.glyphRange(forCharacterRange: dstLineRange, actualCharacterRange: nil)
+                let dstRect = dstLM.boundingRect(forGlyphRange: dstGlyphRange, in: dstTC)
+
+                let targetY = max(0, dstRect.origin.y + targetTV.textContainerInset.height + frac * dstRect.height)
+                let maxTargetY = max(0, targetTV.bounds.height - targetClip.bounds.height)
+                let clampedY = min(targetY, maxTargetY)
+                targetClip.scroll(to: NSPoint(x: origin.x, y: clampedY))
+                targetScroll.reflectScrolledClipView(targetClip)
+                return
+            }
+
             targetClip.scroll(to: origin)
-            (fromLeft ? rightScroll : leftScroll)?.reflectScrolledClipView(targetClip)
-            isSyncingScroll = false
+            targetScroll.reflectScrolledClipView(targetClip)
         }
 
         func scrollBothPanes(toLine line: Int) {
@@ -1210,15 +1308,21 @@ fileprivate final class LineNumberRulerView: NSRulerView {
     weak var textView: NSTextView?
     var highlights: [Int: SideLineHighlight] = [:]
     var deletedMarkerLines: Set<Int> = []
+    var hunksByStartLine: [Int: DiffHunk] = [:]
+    var onRevertHunk: ((DiffHunk) -> Void)?
     var lineIndex: LineIndex = .empty
     var codeFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
     var highlightsCurrentLine: Bool = false
+
+    private var visibleRevertHitRects: [(rect: NSRect, hunk: DiffHunk)] = []
+    private var hoveredHunkID: Int?
+    private var trackingArea: NSTrackingArea?
 
     init(scrollView: NSScrollView, textView: NSTextView) {
         self.textView = textView
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         self.clientView = textView
-        self.ruleThickness = 46
+        self.ruleThickness = 54
     }
 
     @available(*, unavailable)
@@ -1226,7 +1330,59 @@ fileprivate final class LineNumberRulerView: NSRulerView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = visibleRevertHitRects.first(where: { $0.rect.contains(pt) }) {
+            if hoveredHunkID != hit.hunk.id {
+                hoveredHunkID = hit.hunk.id
+                toolTip = "回滚此代码块 (\(hit.hunk.summary))"
+                NSCursor.pointingHand.set()
+                needsDisplay = true
+            }
+        } else if hoveredHunkID != nil {
+            hoveredHunkID = nil
+            toolTip = nil
+            NSCursor.arrow.set()
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredHunkID != nil {
+            hoveredHunkID = nil
+            toolTip = nil
+            NSCursor.arrow.set()
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = visibleRevertHitRects.first(where: { $0.rect.contains(pt) }) {
+            onRevertHunk?(hit.hunk)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
+        visibleRevertHitRects.removeAll(keepingCapacity: true)
+
         guard let textView,
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
@@ -1296,6 +1452,33 @@ fileprivate final class LineNumberRulerView: NSRulerView {
             if deletedMarkerLines.contains(lineNumber) {
                 NSColor.systemRed.setFill()
                 NSRect(x: bounds.width - 8, y: lineRect.minY, width: 7, height: 2).fill()
+            }
+
+            if let hunk = hunksByStartLine[lineNumber], onRevertHunk != nil {
+                let btnSize: CGFloat = 15
+                let btnRect = NSRect(
+                    x: 3,
+                    y: lineRect.minY + (lineRect.height - btnSize) / 2,
+                    width: btnSize,
+                    height: btnSize
+                )
+                visibleRevertHitRects.append((btnRect, hunk))
+                let isHovered = (hoveredHunkID == hunk.id)
+                if isHovered {
+                    NSColor.systemOrange.withAlphaComponent(0.24).setFill()
+                    NSBezierPath(roundedRect: btnRect, xRadius: 3, yRadius: 3).fill()
+                }
+                let symbol = "↩" as NSString
+                let symAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: isHovered ? .bold : .medium),
+                    .foregroundColor: isHovered ? NSColor.systemOrange : XcodeTheme.editorLineNumberColor(isDark: isDark)
+                ]
+                let symSize = symbol.size(withAttributes: symAttrs)
+                let symPoint = NSPoint(
+                    x: btnRect.minX + (btnRect.width - symSize.width) / 2,
+                    y: btnRect.minY + (btnRect.height - symSize.height) / 2
+                )
+                symbol.draw(at: symPoint, withAttributes: symAttrs)
             }
 
             let isCurrentLine = (currentCaretLine == lineNumber)

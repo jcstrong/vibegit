@@ -15,6 +15,7 @@ struct AISettingsView: View {
     @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
     @State private var doubleClickExternal: Bool = false
     @State private var editorFontSize: Double = Double(XcodeTheme.defaultCodeFontSize)
+    @State private var showPerfMetrics: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -64,6 +65,8 @@ struct AISettingsView: View {
                     Text("快捷键：⌘+ 放大、⌘- 缩小、⌘0 重置（支持自动跟随系统暗/亮色 Xcode 主题）")
                         .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.secondary)
+
+                    Toggle("顶栏显示性能探针（内存 / Status / Log）", isOn: $showPerfMetrics)
                 }
 
                 Section("外部编辑器") {
@@ -141,6 +144,7 @@ struct AISettingsView: View {
                         doubleClickExternal: doubleClickExternal
                     )
                     appState.setEditorFontSize(CGFloat(editorFontSize))
+                    appState.setShowPerfMetrics(showPerfMetrics)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -161,6 +165,7 @@ struct AISettingsView: View {
             selectedEditorID = appState.defaultExternalEditorID
             doubleClickExternal = appState.doubleClickOpensExternal
             editorFontSize = Double(appState.editorFontSize)
+            showPerfMetrics = appState.showPerfMetrics
         }
     }
 }

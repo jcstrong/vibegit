@@ -245,6 +245,11 @@ struct DiffSideLine: Identifiable, Hashable, Sendable {
     let kind: SideLineHighlight
 }
 
+struct DiffScrollAnchor: Equatable, Hashable, Sendable {
+    let leftLine: Int
+    let rightLine: Int
+}
+
 struct DiffSideResult: Sendable, Equatable {
     let leftContent: String
     let rightContent: String
@@ -252,6 +257,9 @@ struct DiffSideResult: Sendable, Equatable {
     let leftHighlights: [Int: SideLineHighlight]
     /// 1-based line indices in `rightContent` to highlight
     let rightHighlights: [Int: SideLineHighlight]
+    /// 1-based line index -> UTF-16 ranges (relative to that line) for word-level diff highlights
+    let leftInlineRanges: [Int: [NSRange]]
+    let rightInlineRanges: [Int: [NSRange]]
     let sideLines: [DiffSideLine]
     let hunks: [DiffHunk]
     let unifiedDiff: String
@@ -269,6 +277,8 @@ struct DiffSideResult: Sendable, Equatable {
         rightContent: String,
         leftHighlights: [Int: SideLineHighlight],
         rightHighlights: [Int: SideLineHighlight],
+        leftInlineRanges: [Int: [NSRange]] = [:],
+        rightInlineRanges: [Int: [NSRange]] = [:],
         sideLines: [DiffSideLine],
         hunks: [DiffHunk],
         unifiedDiff: String = "",
@@ -281,6 +291,8 @@ struct DiffSideResult: Sendable, Equatable {
         self.rightContent = rightContent
         self.leftHighlights = leftHighlights
         self.rightHighlights = rightHighlights
+        self.leftInlineRanges = leftInlineRanges
+        self.rightInlineRanges = rightInlineRanges
         self.sideLines = sideLines
         self.hunks = hunks
         self.unifiedDiff = unifiedDiff
@@ -296,6 +308,8 @@ struct DiffSideResult: Sendable, Equatable {
             rightContent: "",
             leftHighlights: [:],
             rightHighlights: [:],
+            leftInlineRanges: [:],
+            rightInlineRanges: [:],
             sideLines: [],
             hunks: [],
             unifiedDiff: "",

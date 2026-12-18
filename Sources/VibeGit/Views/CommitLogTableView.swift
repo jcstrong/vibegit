@@ -5,7 +5,9 @@ struct CommitLogTableView: NSViewRepresentable {
     let commits: [CommitEntry]
     let selectedCommitID: String?
     let selectionSyncToken: Int
+    var canUndoHeadCommit: Bool = false
     var onSelectCommit: (String) -> Void
+    var onUndoHeadCommit: ((CommitEntry) -> Void)?
     var onNearBottom: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -56,6 +58,10 @@ struct CommitLogTableView: NSViewRepresentable {
         hashCol.resizingMask = .userResizingMask
         tableView.addTableColumn(hashCol)
 
+        let menu = NSMenu()
+        menu.delegate = context.coordinator
+        tableView.menu = menu
+
         scrollView.documentView = tableView
         context.coordinator.tableView = tableView
         context.coordinator.scrollView = scrollView
@@ -88,13 +94,50 @@ struct CommitLogTableView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource {
+    final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSMenuDelegate {
         var parent: CommitLogTableView
         var commits: [CommitEntry] = []
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
         var isProgrammaticSelection = false
         nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            guard let tableView else { return }
+            let row = tableView.clickedRow
+            guard row >= 0 && row < commits.count else { return }
+            let commit = commits[row]
+
+            let copyHash = NSMenuItem(title: "复制 Hash (\(commit.shortHash))", action: #selector(copyClickedCommitHash(_:)), keyEquivalent: "")
+            copyHash.target = self
+            copyHash.representedObject = commit.hash
+            menu.addItem(copyHash)
+
+            if row == 0 && parent.canUndoHeadCommit && parent.onUndoHeadCommit != nil {
+                menu.addItem(.separator())
+                let undoItem = NSMenuItem(
+                    title: "撤销此提交（保留更改到工作区）",
+                    action: #selector(undoHeadCommitAction(_:)),
+                    keyEquivalent: ""
+                )
+                undoItem.target = self
+                undoItem.representedObject = commit
+                menu.addItem(undoItem)
+            }
+        }
+
+        @objc private func copyClickedCommitHash(_ sender: NSMenuItem) {
+            guard let hash = sender.representedObject as? String else { return }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(hash, forType: .string)
+        }
+
+        @objc private func undoHeadCommitAction(_ sender: NSMenuItem) {
+            guard let commit = sender.representedObject as? CommitEntry else { return }
+            parent.onUndoHeadCommit?(commit)
+        }
 
         init(_ parent: CommitLogTableView) {
             self.parent = parent

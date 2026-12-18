@@ -30,12 +30,14 @@ final class AppState {
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
+    private let showPerfMetricsDefaultsKey = "vibegit.showPerfMetrics"
 
     static let logPageSize = 300
 
     // Layout toggles, popovers, split reset & editor font size
     var showRepoSwitcherPopover: Bool = false
     var showLogPanel: Bool = true
+    var showPerfMetrics: Bool = true
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
 
@@ -76,14 +78,19 @@ final class AppState {
     var diffTarget: DiffTarget?
     var diffResult: DiffSideResult?
     var diffDisplayMode: DiffDisplayMode = .sideBySide
+    var preferredDiffDisplayMode: DiffDisplayMode = .sideBySide
     var editedRightContent: String = ""
     var hasUnsavedDiffEdits: Bool = false
     var diffClearToken: Int = 0
+    var hunkJumpToken: Int = 0
+    var hunkJumpOffset: Int = 0
 
-    // Unsaved edits confirmation
+    // Confirmation alerts
     var showUnsavedChangesAlert: Bool = false
     var selectionSyncToken: Int = 0
     private var pendingUnsavedAction: (() async -> Void)?
+    var pendingDiscardFile: FileChange?
+    var pendingUndoLastCommit: CommitEntry?
 
     // Missing file alert (e.g. commit file deleted from working tree)
     var missingFileAlertMessage: String?
@@ -129,13 +136,49 @@ final class AppState {
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showLogPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
+        if UserDefaults.standard.object(forKey: showPerfMetricsDefaultsKey) != nil {
+            showPerfMetrics = UserDefaults.standard.bool(forKey: showPerfMetricsDefaultsKey)
+        }
         if let savedFontSize = UserDefaults.standard.object(forKey: editorFontSizeDefaultsKey) as? Double {
             editorFontSize = min(max(CGFloat(savedFontSize), XcodeTheme.minCodeFontSize), XcodeTheme.maxCodeFontSize)
         }
-        startMemoryMonitor()
+        if showPerfMetrics {
+            startMemoryMonitor()
+        }
         Task {
             await loadSavedRepos()
         }
+    }
+
+    func setShowPerfMetrics(_ enabled: Bool) {
+        showPerfMetrics = enabled
+        UserDefaults.standard.set(enabled, forKey: showPerfMetricsDefaultsKey)
+        if enabled {
+            startMemoryMonitor()
+        } else {
+            stopMemoryMonitor()
+        }
+    }
+
+    func handleAppDidResignActive() {
+        stopMemoryMonitor()
+    }
+
+    func handleAppDidBecomeActive() {
+        if showPerfMetrics {
+            startMemoryMonitor()
+        }
+        refreshActiveRepoOnActivate()
+    }
+
+    func setUserDiffDisplayMode(_ mode: DiffDisplayMode) {
+        preferredDiffDisplayMode = mode
+        diffDisplayMode = mode
+    }
+
+    func triggerHunkJump(offset: Int) {
+        hunkJumpOffset = offset
+        hunkJumpToken += 1
     }
 
     func toggleRepoSwitcherPopover() {
@@ -174,12 +217,18 @@ final class AppState {
     }
 
     private func startMemoryMonitor() {
+        stopMemoryMonitor()
         perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
         memoryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
             }
         }
+    }
+
+    private func stopMemoryMonitor() {
+        memoryTimer?.invalidate()
+        memoryTimer = nil
     }
 
     private func reportError(_ error: Error, title: String = "操作失败") {
@@ -621,11 +670,15 @@ final class AppState {
             async let branchTask = git.currentBranch(at: repoPath)
             async let abTask = git.aheadBehind(at: repoPath)
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            var freshChanges = try await git.status(at: repoPath)
+            let statusResult = try await git.statusWithGuard(at: repoPath)
+            var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
                 if let wasChecked = previousChecked[freshChanges[idx].path] {
                     freshChanges[idx].isChecked = wasChecked
                 }
+            }
+            if statusResult.collapsedUntrackedDirs {
+                statusBanner = "检测到大量未跟踪文件，已按目录折叠显示"
             }
             let branch = await branchTask
             let ab = await abTask
@@ -686,11 +739,15 @@ final class AppState {
             async let headTask = git.headHash(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            var freshChanges = try await git.status(at: repoPath)
+            let statusResult = try await git.statusWithGuard(at: repoPath)
+            var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
                 if let wasChecked = previousChecked[freshChanges[idx].path] {
                     freshChanges[idx].isChecked = wasChecked
                 }
+            }
+            if statusResult.collapsedUntrackedDirs {
+                statusBanner = "检测到大量未跟踪文件，已按目录折叠显示"
             }
 
             let branch = await branchTask
@@ -1041,8 +1098,15 @@ final class AppState {
         }
     }
 
-    func performCommit() async {
-        guard let repo = activeRepo else { return }
+    var canCommit: Bool {
+        activeRepo?.isGitRepo == true &&
+        !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (isAmend || workingChanges.contains(where: \.isChecked))
+    }
+
+    @discardableResult
+    func performCommit() async -> Bool {
+        guard let repo = activeRepo, canCommit else { return false }
         let selectedFiles = workingChanges.filter(\.isChecked).map(\.path)
         do {
             try await git.commit(
@@ -1055,9 +1119,59 @@ final class AppState {
             isAmend = false
             statusBanner = "提交成功"
             await refreshActiveRepo(forceReloadLog: true)
+            return true
         } catch {
             reportError(error, title: "提交失败")
+            return false
         }
+    }
+
+    func performCommitAndPush() async {
+        let committed = await performCommit()
+        if committed {
+            await pushActiveRepo()
+        }
+    }
+
+    func requestDiscardFile(_ file: FileChange) {
+        pendingDiscardFile = file
+    }
+
+    func confirmDiscardFile() async {
+        guard let file = pendingDiscardFile else { return }
+        pendingDiscardFile = nil
+        await revertFile(file)
+    }
+
+    func cancelDiscardFile() {
+        pendingDiscardFile = nil
+    }
+
+    func requestUndoLastCommit(_ commit: CommitEntry) {
+        pendingUndoLastCommit = commit
+    }
+
+    func confirmUndoLastCommit() async {
+        guard let repo = activeRepo, pendingUndoLastCommit != nil else { return }
+        pendingUndoLastCommit = nil
+        clearError()
+        do {
+            let restoredMessage = try await git.undoLastCommitSoft(at: repo.path)
+            if let restoredMessage, !restoredMessage.isEmpty {
+                commitMessage = restoredMessage
+            }
+            selectedCommitID = nil
+            selectedCommitDetail = nil
+            commitFiles = []
+            statusBanner = "已撤销最近一次提交（更改已保留在工作区）"
+            await refreshActiveRepo(forceReloadLog: true)
+        } catch {
+            reportError(error, title: "撤销提交失败")
+        }
+    }
+
+    func cancelUndoLastCommit() {
+        pendingUndoLastCommit = nil
     }
 
     func revertFile(_ file: FileChange) async {
@@ -1098,6 +1212,11 @@ final class AppState {
         diffTarget = .workingFile(file)
         if let preferredMode {
             diffDisplayMode = preferredMode
+        } else if file.status == .untracked || file.status == .added || file.status == .deleted {
+            // Pure add/delete files have one empty side; auto-switch to single-column to avoid half-empty screen
+            diffDisplayMode = .unified
+        } else {
+            diffDisplayMode = preferredDiffDisplayMode
         }
 
         let task = Task { [weak self] in

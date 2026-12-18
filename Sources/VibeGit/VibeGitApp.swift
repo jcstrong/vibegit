@@ -39,6 +39,32 @@ struct VibeGitApp: App {
                 .keyboardShortcut("r", modifiers: .command)
             }
 
+            CommandMenu("Git") {
+                Button("提交 (Commit)") {
+                    Task { await appState.performCommit() }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!appState.canCommit)
+
+                Button("提交并推送 (Commit & Push)") {
+                    Task { await appState.performCommitAndPush() }
+                }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(!appState.canCommit || appState.isRemoteOperating)
+
+                Divider()
+
+                Button("下一个差异块") {
+                    appState.triggerHunkJump(offset: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: .option)
+
+                Button("上一个差异块") {
+                    appState.triggerHunkJump(offset: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: .option)
+            }
+
             CommandMenu("视图") {
                 Button("快速切换仓库") {
                     appState.toggleRepoSwitcherPopover()

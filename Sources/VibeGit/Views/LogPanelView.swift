@@ -11,6 +11,11 @@ struct LogPanelView: View {
         return nil
     }
 
+    private var isUnfilteredLog: Bool {
+        !appState.isFullHistorySearchActive &&
+        appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         @Bindable var state = appState
 
@@ -58,7 +63,7 @@ struct LogPanelView: View {
 
             Divider()
 
-            // Full-width 3-column horizontal split: Commit Table (50%) | Commit Detail (27%) | Changed Files (23%)
+            // Full-width 3-column horizontal split: Commit Table (50%) | Changed Files (23%) | Commit Detail (27%)
             PersistentThreeSplitView(
                 axis: .horizontal,
                 autosaveName: "log.threeColumns",
@@ -69,12 +74,12 @@ struct LogPanelView: View {
                     holdingPriority: .defaultLow
                 ),
                 secondSpec: SplitPaneSpec(
-                    minSize: 180,
-                    defaultSizing: .fraction(0.27),
+                    minSize: 170,
+                    defaultSizing: .fraction(0.23),
                     holdingPriority: .defaultHigh
                 ),
                 thirdSpec: SplitPaneSpec(
-                    minSize: 170,
+                    minSize: 180,
                     defaultSizing: .flexible,
                     holdingPriority: .defaultHigh
                 )
@@ -85,10 +90,14 @@ struct LogPanelView: View {
                         commits: appState.filteredCommits,
                         selectedCommitID: appState.selectedCommitID,
                         selectionSyncToken: appState.selectionSyncToken,
+                        canUndoHeadCommit: isUnfilteredLog,
                         onSelectCommit: { hash in
                             appState.requestNavigationWithUnsavedGuard {
                                 await appState.selectCommit(hash: hash)
                             }
+                        },
+                        onUndoHeadCommit: { commit in
+                            appState.requestUndoLastCommit(commit)
                         },
                         onNearBottom: {
                             Task { await appState.loadMoreCommits() }
@@ -102,18 +111,18 @@ struct LogPanelView: View {
                                 ProgressView()
                                     .controlSize(.mini)
                                 Text("正在加载更多提交...")
-                                    .font(.caption2)
+                                    .font(XcodeTheme.sidebarSecondary)
                                     .foregroundStyle(.secondary)
                             } else {
                                 Text("已加载 \(appState.commits.count) 条提交")
-                                    .font(.caption2)
+                                    .font(XcodeTheme.sidebarSecondary)
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Button("加载更多") {
                                     Task { await appState.loadMoreCommits() }
                                 }
                                 .buttonStyle(.borderless)
-                                .font(.caption2)
+                                .font(XcodeTheme.sidebarSecondary)
                             }
                         }
                         .padding(.horizontal, 8)
@@ -122,13 +131,7 @@ struct LogPanelView: View {
                     }
                 }
             } second: {
-                // Middle (27%): Full Multiline Commit Detail
-                CommitDetailView(
-                    detail: appState.selectedCommitDetail,
-                    isLoading: appState.isLoadingCommitDetail
-                )
-            } third: {
-                // Right (23%): Changed Files Tree
+                // Middle (23%): Changed Files Tree
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
                         Text("变更文件 (\(appState.commitFiles.count))")
@@ -157,7 +160,7 @@ struct LogPanelView: View {
                         VStack {
                             Spacer()
                             Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
-                                .font(.caption2)
+                                .font(XcodeTheme.sidebarSecondary)
                                 .foregroundStyle(.tertiary)
                             Spacer()
                         }
@@ -196,6 +199,12 @@ struct LogPanelView: View {
                         )
                     }
                 }
+            } third: {
+                // Right (27%): Full Multiline Commit Detail
+                CommitDetailView(
+                    detail: appState.selectedCommitDetail,
+                    isLoading: appState.isLoadingCommitDetail
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

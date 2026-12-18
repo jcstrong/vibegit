@@ -41,17 +41,16 @@ struct ChangeFileTreeView: View {
     @State private var collapsedDirectoryIDs: Set<String> = []
     @State private var lastTappedPath: String?
     @State private var lastTapTimestamp: TimeInterval = 0
-
-    private var treeNodes: [ChangeTreeNode] {
-        ChangeFileTree.build(from: files, compactFolders: true)
-    }
+    @State private var cachedTreeNodes: [ChangeTreeNode] = []
+    @State private var cachedSortedFlatFiles: [FileChange] = []
 
     private var checkedPathSet: Set<String> {
         Set(files.filter(\.isChecked).map(\.path))
     }
 
-    private var sortedFlatFiles: [FileChange] {
-        files.sorted { lhs, rhs in
+    private func rebuildCaches() {
+        cachedTreeNodes = ChangeFileTree.build(from: files, compactFolders: true)
+        cachedSortedFlatFiles = files.sorted { lhs, rhs in
             let cmp = lhs.fileName.localizedStandardCompare(rhs.fileName)
             if cmp != .orderedSame { return cmp == .orderedAscending }
             return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
@@ -70,7 +69,7 @@ struct ChangeFileTreeView: View {
                         }
                     }
                 } else {
-                    ForEach(sortedFlatFiles) { file in
+                    ForEach(cachedSortedFlatFiles) { file in
                         fileRow(file: file, depth: 0, showDirectorySuffix: true)
                     }
                 }
@@ -79,6 +78,12 @@ struct ChangeFileTreeView: View {
             .padding(.horizontal, 4)
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .onAppear {
+            rebuildCaches()
+        }
+        .onChange(of: files) { _, _ in
+            rebuildCaches()
+        }
     }
 
     private struct VisibleRow {
@@ -96,7 +101,7 @@ struct ChangeFileTreeView: View {
                 }
             }
         }
-        walk(treeNodes, depth: 0)
+        walk(cachedTreeNodes, depth: 0)
         return rows
     }
 

@@ -124,6 +124,8 @@ enum DiffParser {
         let hunks = parseHunks(from: unifiedDiff)
         var leftHighlights: [Int: SideLineHighlight] = [:]
         var rightHighlights: [Int: SideLineHighlight] = [:]
+        var leftInlineRanges: [Int: [NSRange]] = [:]
+        var rightInlineRanges: [Int: [NSRange]] = [:]
 
         if hunks.isEmpty && leftContent.isEmpty && !rightContent.isEmpty {
             // Untracked or newly added file without unified diff
@@ -157,6 +159,39 @@ enum DiffParser {
                         break
                     }
                 }
+
+                // Pair adjacent deleted/added runs within this hunk for inline word-level diff
+                if modifiedMode {
+                    var idx = 0
+                    while idx < hunk.lines.count {
+                        var deletedRun: [DiffLine] = []
+                        while idx < hunk.lines.count && hunk.lines[idx].kind == .deleted {
+                            deletedRun.append(hunk.lines[idx])
+                            idx += 1
+                        }
+                        var addedRun: [DiffLine] = []
+                        while idx < hunk.lines.count && hunk.lines[idx].kind == .added {
+                            addedRun.append(hunk.lines[idx])
+                            idx += 1
+                        }
+                        if !deletedRun.isEmpty && !addedRun.isEmpty {
+                            let pairCount = min(deletedRun.count, addedRun.count)
+                            for p in 0..<pairCount {
+                                let oldLine = deletedRun[p]
+                                let newLine = addedRun[p]
+                                let inline = computeInlineWordDiff(oldLine: oldLine.text, newLine: newLine.text)
+                                if let oldNum = oldLine.oldLineNumber, !inline.oldRanges.isEmpty {
+                                    leftInlineRanges[oldNum] = inline.oldRanges
+                                }
+                                if let newNum = newLine.newLineNumber, !inline.newRanges.isEmpty {
+                                    rightInlineRanges[newNum] = inline.newRanges
+                                }
+                            }
+                        } else if deletedRun.isEmpty && addedRun.isEmpty {
+                            idx += 1
+                        }
+                    }
+                }
             }
         }
 
@@ -176,6 +211,8 @@ enum DiffParser {
             rightContent: rightContent,
             leftHighlights: leftHighlights,
             rightHighlights: rightHighlights,
+            leftInlineRanges: leftInlineRanges,
+            rightInlineRanges: rightInlineRanges,
             sideLines: [],
             hunks: hunks,
             unifiedDiff: effectiveUnified,
@@ -184,6 +221,195 @@ enum DiffParser {
             fileSizeBytes: fileSizeBytes,
             detectedEncodingName: detectedEncodingName
         )
+    }
+
+    // MARK: - Hunk Scroll Anchor Mapping
+
+    /// Builds monotonically non-decreasing (leftLine, rightLine) anchors from hunks.
+    static func buildScrollAnchors(from hunks: [DiffHunk]) -> [DiffScrollAnchor] {
+        guard !hunks.isEmpty else { return [] }
+        var anchors: [DiffScrollAnchor] = [DiffScrollAnchor(leftLine: 1, rightLine: 1)]
+        anchors.reserveCapacity(hunks.count * 2 + 1)
+
+        for hunk in hunks {
+            let startL = max(1, hunk.oldStart)
+            let startR = max(1, hunk.newStart)
+            if let last = anchors.last, last.leftLine < startL || last.rightLine < startR {
+                anchors.append(DiffScrollAnchor(leftLine: startL, rightLine: startR))
+            }
+
+            let endL = max(startL, hunk.oldStart + max(0, hunk.oldCount))
+            let endR = max(startR, hunk.newStart + max(0, hunk.newCount))
+            if let last = anchors.last, last.leftLine < endL || last.rightLine < endR {
+                anchors.append(DiffScrollAnchor(leftLine: endL, rightLine: endR))
+            }
+        }
+        return anchors
+    }
+
+    /// Piecewise-linearly maps a 1-based line number from one pane to the corresponding line in the other pane.
+    static func mapLine(_ line: Double, fromLeft: Bool, anchors: [DiffScrollAnchor]) -> Double {
+        guard !anchors.isEmpty else { return max(1.0, line) }
+        let clamped = max(1.0, line)
+
+        func source(_ a: DiffScrollAnchor) -> Double {
+            Double(fromLeft ? a.leftLine : a.rightLine)
+        }
+        func target(_ a: DiffScrollAnchor) -> Double {
+            Double(fromLeft ? a.rightLine : a.leftLine)
+        }
+
+        if clamped <= source(anchors[0]) {
+            return max(1.0, target(anchors[0]) + (clamped - source(anchors[0])))
+        }
+
+        for i in 0..<(anchors.count - 1) {
+            let a = anchors[i]
+            let b = anchors[i + 1]
+            let s0 = source(a)
+            let s1 = source(b)
+            if clamped >= s0 && clamped <= s1 {
+                let t0 = target(a)
+                let t1 = target(b)
+                if s1 == s0 {
+                    return t0
+                }
+                let ratio = (clamped - s0) / (s1 - s0)
+                return max(1.0, t0 + ratio * (t1 - t0))
+            }
+        }
+
+        // Beyond the last hunk: 1:1 offset preservation
+        let last = anchors[anchors.count - 1]
+        return max(1.0, target(last) + (clamped - source(last)))
+    }
+
+    // MARK: - Inline Word-Level Diff (Lightweight Token LCS)
+
+    private struct WordToken {
+        let text: String
+        let utf16Range: NSRange
+    }
+
+    static let maxInlineDiffLineLength = 500
+
+    /// Computes UTF-16 ranges (relative to each line) of words/tokens that differ between `oldLine` and `newLine`.
+    static func computeInlineWordDiff(
+        oldLine: String,
+        newLine: String
+    ) -> (oldRanges: [NSRange], newRanges: [NSRange]) {
+        guard oldLine != newLine,
+              !oldLine.isEmpty,
+              !newLine.isEmpty,
+              oldLine.count <= maxInlineDiffLineLength,
+              newLine.count <= maxInlineDiffLineLength else {
+            return ([], [])
+        }
+
+        let oldTokens = tokenizeWords(oldLine)
+        let newTokens = tokenizeWords(newLine)
+        let m = oldTokens.count
+        let n = newTokens.count
+        // Guard worst-case DP table size
+        guard m > 0, n > 0, m * n <= 40_000 else {
+            return ([], [])
+        }
+
+        // Standard bottom-up LCS length table
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in stride(from: m - 1, through: 0, by: -1) {
+            for j in stride(from: n - 1, through: 0, by: -1) {
+                if oldTokens[i].text == newTokens[j].text {
+                    dp[i][j] = dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+
+        var oldMatched = Array(repeating: false, count: m)
+        var newMatched = Array(repeating: false, count: n)
+        var i = 0
+        var j = 0
+        while i < m && j < n {
+            if oldTokens[i].text == newTokens[j].text {
+                oldMatched[i] = true
+                newMatched[j] = true
+                i += 1
+                j += 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+
+        let oldRanges = mergeAdjacentRanges(
+            zip(oldTokens, oldMatched).compactMap { $0.1 ? nil : $0.0.utf16Range }
+        )
+        let newRanges = mergeAdjacentRanges(
+            zip(newTokens, newMatched).compactMap { $0.1 ? nil : $0.0.utf16Range }
+        )
+        return (oldRanges, newRanges)
+    }
+
+    private static func tokenizeWords(_ line: String) -> [WordToken] {
+        var tokens: [WordToken] = []
+        let utf16 = line.utf16
+        var idx = utf16.startIndex
+        var offset = 0
+
+        func classify(_ unit: UInt16) -> Int {
+            // 0 = word/identifier, 1 = whitespace, 2 = punctuation/symbol
+            if (unit >= 48 && unit <= 57) || // 0-9
+                (unit >= 65 && unit <= 90) || // A-Z
+                (unit >= 97 && unit <= 122) || // a-z
+                unit == 95 || // _
+                unit >= 0x80 { // non-ASCII (e.g. CJK)
+                return 0
+            }
+            if unit == 32 || unit == 9 { // space / tab
+                return 1
+            }
+            return 2
+        }
+
+        while idx < utf16.endIndex {
+            let startIdx = idx
+            let startOffset = offset
+            let cls = classify(utf16[idx])
+            idx = utf16.index(after: idx)
+            offset += 1
+
+            // Keep punctuation tokens single-char for finer diff granularity; group word/whitespace runs
+            if cls != 2 {
+                while idx < utf16.endIndex && classify(utf16[idx]) == cls {
+                    idx = utf16.index(after: idx)
+                    offset += 1
+                }
+            }
+
+            let slice = String(utf16[startIdx..<idx]) ?? ""
+            tokens.append(WordToken(
+                text: slice,
+                utf16Range: NSRange(location: startOffset, length: offset - startOffset)
+            ))
+        }
+        return tokens
+    }
+
+    private static func mergeAdjacentRanges(_ ranges: [NSRange]) -> [NSRange] {
+        guard !ranges.isEmpty else { return [] }
+        var merged: [NSRange] = [ranges[0]]
+        for r in ranges.dropFirst() {
+            let last = merged[merged.count - 1]
+            if NSMaxRange(last) == r.location {
+                merged[merged.count - 1] = NSRange(location: last.location, length: last.length + r.length)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
     }
 
     private static func countDisplayLines(in text: String) -> Int {

@@ -89,7 +89,10 @@ struct DiffWorkspaceView: View {
 
                 if let target = appState.diffTarget {
                     // Display Mode Picker: Side-by-Side / Unified / Source
-                    Picker("", selection: $state.diffDisplayMode) {
+                    Picker("", selection: Binding(
+                        get: { appState.diffDisplayMode },
+                        set: { appState.setUserDiffDisplayMode($0) }
+                    )) {
                         ForEach(DiffDisplayMode.allCases) { mode in
                             Label(mode.title, systemImage: mode.systemImage)
                                 .tag(mode)
@@ -255,7 +258,10 @@ struct DiffWorkspaceView: View {
                             displayMode: appState.diffDisplayMode,
                             fontSize: appState.editorFontSize,
                             clearToken: appState.diffClearToken,
-                            scrollTarget: scrollTarget
+                            scrollTarget: scrollTarget,
+                            onRevertHunk: target.isEditable ? { hunk in
+                                Task { await appState.revertHunk(hunk) }
+                            } : nil
                         ) { updatedText in
                             appState.updateEditedRightContent(updatedText)
                         }
@@ -265,6 +271,11 @@ struct DiffWorkspaceView: View {
                     .onChange(of: appState.diffTarget) { _, _ in
                         currentHunkIndex = 0
                         scrollTarget = nil
+                    }
+                    .onChange(of: appState.hunkJumpToken) { _, _ in
+                        if let hunks = appState.diffResult?.hunks, !hunks.isEmpty {
+                            jumpToHunk(offset: appState.hunkJumpOffset, in: hunks)
+                        }
                     }
                 }
             } else {

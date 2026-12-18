@@ -816,6 +816,117 @@ struct VibeGitTests {
         #expect(PersistentSplitDefaults.loadPositions(for: testKey) == nil)
     }
 
+    @Test("DiffParser computes inline word diffs and skips lines over 500 chars")
+    func diffParserInlineWordDiff() {
+        let oldLine = "let timeout = 30 // old comment"
+        let newLine = "let timeout = 60 // new comment"
+        let result = DiffParser.computeInlineWordDiff(oldLine: oldLine, newLine: newLine)
+        #expect(!result.oldRanges.isEmpty)
+        #expect(!result.newRanges.isEmpty)
+
+        let oldNS = oldLine as NSString
+        let newNS = newLine as NSString
+        let oldChanged = result.oldRanges.map { oldNS.substring(with: $0) }
+        let newChanged = result.newRanges.map { newNS.substring(with: $0) }
+        #expect(oldChanged.contains("30"))
+        #expect(oldChanged.contains("old"))
+        #expect(newChanged.contains("60"))
+        #expect(newChanged.contains("new"))
+
+        // Lines > 500 chars should be skipped for performance
+        let longA = String(repeating: "a", count: 550)
+        let longB = String(repeating: "b", count: 550)
+        let skipped = DiffParser.computeInlineWordDiff(oldLine: longA, newLine: longB)
+        #expect(skipped.oldRanges.isEmpty && skipped.newRanges.isEmpty)
+    }
+
+    @Test("DiffParser maps scroll lines piecewise-linearly across large Hunk insertions")
+    func diffParserScrollAnchorMapping() {
+        // Simulate a hunk inserting 50 lines at line 20
+        let hunk = DiffHunk(
+            id: 0,
+            header: "@@ -20,2 +20,52 @@",
+            oldStart: 20,
+            oldCount: 2,
+            newStart: 20,
+            newCount: 52,
+            rawPatch: "",
+            lines: []
+        )
+        let anchors = DiffParser.buildScrollAnchors(from: [hunk])
+        // Before hunk: 1:1
+        #expect(DiffParser.mapLine(10, fromLeft: true, anchors: anchors) == 10.0)
+        // Start of hunk: 20 -> 20
+        #expect(DiffParser.mapLine(20, fromLeft: true, anchors: anchors) == 20.0)
+        // End of hunk: left 22 -> right 72
+        #expect(DiffParser.mapLine(22, fromLeft: true, anchors: anchors) == 72.0)
+        // After hunk: left 30 -> right 80 (+50 offset preserved)
+        #expect(DiffParser.mapLine(30, fromLeft: true, anchors: anchors) == 80.0)
+        // Reverse direction: right 80 -> left 30
+        #expect(DiffParser.mapLine(80, fromLeft: false, anchors: anchors) == 30.0)
+    }
+
+    @Test("GitRunner.undoLastCommitSoft restores message and guards root commit")
+    func gitRunnerUndoLastCommitSoft() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-undo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let fileA = tempDir.appendingPathComponent("a.txt")
+        try "v1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "first commit"], in: repoPath)
+
+        let runner = GitRunner()
+        // Root commit cannot be undone
+        await #expect(throws: GitError.self) {
+            _ = try await runner.undoLastCommitSoft(at: repoPath)
+        }
+
+        // Second commit can be soft-undone, preserving changes and returning message
+        try "v2\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "second commit\n\ndetails here"], in: repoPath)
+
+        let restored = try await runner.undoLastCommitSoft(at: repoPath)
+        #expect(restored == "second commit\n\ndetails here")
+        let commitsAfter = try await runner.log(at: repoPath, limit: 10)
+        #expect(commitsAfter.count == 1)
+        #expect(commitsAfter[0].subject == "first commit")
+        let changesAfter = try await runner.status(at: repoPath)
+        #expect(changesAfter.count == 1)
+        #expect(changesAfter[0].path == "a.txt")
+    }
+
+    @Test("GitRunner.statusWithGuard collapses untracked directories when exceeding threshold")
+    func gitRunnerStatusWithGuardCollapsesUntracked() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-statusguard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+
+        let bulkDir = tempDir.appendingPathComponent("fake_node_modules")
+        try FileManager.default.createDirectory(at: bulkDir, withIntermediateDirectories: true)
+        for i in 0..<12 {
+            try "x".write(to: bulkDir.appendingPathComponent("f\(i).js"), atomically: true, encoding: .utf8)
+        }
+
+        let runner = GitRunner()
+        let result = try await runner.statusWithGuard(at: repoPath, maxUntrackedFiles: 5)
+        #expect(result.collapsedUntrackedDirs == true)
+        #expect(result.changes.count == 1)
+        #expect(result.changes[0].path == "fake_node_modules/")
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

@@ -142,7 +142,7 @@ struct CommitPanelView: View {
                                 appState.setPathsChecked(paths, checked: checked)
                             },
                             onDiscardFile: { file in
-                                Task { await appState.revertFile(file) }
+                                appState.requestDiscardFile(file)
                             }
                         )
                     }
@@ -208,17 +208,23 @@ struct CommitPanelView: View {
                                 .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
                         )
 
-                    HStack {
-                        Button("提交 (Commit)") {
+                    HStack(spacing: 6) {
+                        Button("提交") {
                             Task { await appState.performCommit() }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(
-                            appState.activeRepo == nil ||
-                            appState.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            (!appState.isAmend && appState.workingChanges.filter(\.isChecked).isEmpty)
-                        )
+                        .disabled(!appState.canCommit)
+                        .help("提交已勾选更改 (⌘⏎)")
+
+                        Button("提交并推送") {
+                            Task { await appState.performCommitAndPush() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!appState.canCommit || appState.isRemoteOperating)
+                        .help("提交并推送到远程 (⌘⇧⏎)")
+
                         Spacer()
                     }
                 }

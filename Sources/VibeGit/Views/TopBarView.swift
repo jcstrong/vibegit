@@ -194,23 +194,25 @@ struct TopBarView: View {
 
             Spacer()
 
-            // Performance Probe Metrics
-            HStack(spacing: 8) {
-                MetricBadge(
-                    label: "内存",
-                    value: String(format: "%.1f MB", appState.perfMetrics.memoryMB),
-                    color: appState.perfMetrics.memoryMB < 120 ? .green : (appState.perfMetrics.memoryMB < 150 ? .orange : .red)
-                )
-                MetricBadge(
-                    label: "Status",
-                    value: String(format: "%.0f ms", appState.perfMetrics.statusDurationMs),
-                    color: .blue
-                )
-                MetricBadge(
-                    label: "Log(\(appState.perfMetrics.logCount))",
-                    value: String(format: "%.0f ms", appState.perfMetrics.logDurationMs),
-                    color: .purple
-                )
+            // Optional Performance Probe Metrics
+            if appState.showPerfMetrics {
+                HStack(spacing: 8) {
+                    MetricBadge(
+                        label: "内存",
+                        value: String(format: "%.1f MB", appState.perfMetrics.memoryMB),
+                        color: appState.perfMetrics.memoryMB < 120 ? .green : (appState.perfMetrics.memoryMB < 150 ? .orange : .red)
+                    )
+                    MetricBadge(
+                        label: "Status",
+                        value: String(format: "%.0f ms", appState.perfMetrics.statusDurationMs),
+                        color: .blue
+                    )
+                    MetricBadge(
+                        label: "Log(\(appState.perfMetrics.logCount))",
+                        value: String(format: "%.0f ms", appState.perfMetrics.logDurationMs),
+                        color: .purple
+                    )
+                }
             }
 
             Button {

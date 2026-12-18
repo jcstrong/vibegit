@@ -223,4 +223,18 @@ enum XcodeTheme {
         case .unchanged: return .clear
         }
     }
+
+    // MARK: - Inline Word-Level Diff Highlights (Higher Contrast Local Accents)
+
+    static func diffAddedInline(isDark: Bool) -> NSColor {
+        isDark ? hex(0x2EA043, alpha: 0.38) : hex(0x28A745, alpha: 0.30)
+    }
+
+    static func diffDeletedInline(isDark: Bool) -> NSColor {
+        isDark ? hex(0xF85149, alpha: 0.40) : hex(0xD73A49, alpha: 0.30)
+    }
+
+    static func diffModifiedInline(isDark: Bool) -> NSColor {
+        isDark ? hex(0xD29922, alpha: 0.38) : hex(0xDBAB09, alpha: 0.34)
+    }
 }

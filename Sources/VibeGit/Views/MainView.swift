@@ -63,8 +63,51 @@ struct MainView: View {
         } message: {
             Text(appState.missingFileAlertMessage ?? "")
         }
+        .alert(
+            "确认回滚更改？",
+            isPresented: Binding(
+                get: { appState.pendingDiscardFile != nil },
+                set: { if !$0 { appState.cancelDiscardFile() } }
+            )
+        ) {
+            Button("确认回滚", role: .destructive) {
+                Task { await appState.confirmDiscardFile() }
+            }
+            Button("取消", role: .cancel) {
+                appState.cancelDiscardFile()
+            }
+        } message: {
+            if let file = appState.pendingDiscardFile {
+                if file.status == .untracked || file.status == .added {
+                    Text("文件「\(file.path)」将被移至废纸篓，确定继续吗？")
+                } else {
+                    Text("文件「\(file.path)」将丢弃所有未提交修改并恢复到 HEAD，此操作不可撤销。")
+                }
+            }
+        }
+        .alert(
+            "撤销最近一次提交？",
+            isPresented: Binding(
+                get: { appState.pendingUndoLastCommit != nil },
+                set: { if !$0 { appState.cancelUndoLastCommit() } }
+            )
+        ) {
+            Button("撤销提交", role: .destructive) {
+                Task { await appState.confirmUndoLastCommit() }
+            }
+            Button("取消", role: .cancel) {
+                appState.cancelUndoLastCommit()
+            }
+        } message: {
+            if let commit = appState.pendingUndoLastCommit {
+                Text("将执行 git reset --soft HEAD~1 撤销「\(commit.subject)」（\(commit.shortHash)），所有改动将保留在工作区，原提交信息会自动回填。")
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            appState.refreshActiveRepoOnActivate()
+            appState.handleAppDidBecomeActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appState.handleAppDidResignActive()
         }
     }
 

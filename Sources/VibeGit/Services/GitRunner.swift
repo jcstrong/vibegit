@@ -467,7 +467,21 @@ struct GitRunner: Sendable {
         return result
     }
 
+    struct StatusGuardResult: Sendable {
+        let changes: [FileChange]
+        let collapsedUntrackedDirs: Bool
+    }
+
+    static let maxUntrackedFilesBeforeCollapse = 1_000
+
     func status(at path: String) async throws -> [FileChange] {
+        try await statusWithGuard(at: path).changes
+    }
+
+    func statusWithGuard(
+        at path: String,
+        maxUntrackedFiles: Int = maxUntrackedFilesBeforeCollapse
+    ) async throws -> StatusGuardResult {
         // -z avoids path quoting/escaping issues with non-ASCII or space-containing filenames
         let output = try await run(in: path, arguments: ["status", "--porcelain=v1", "-uall", "-z"])
         if output.exitCode != 0 {
@@ -476,6 +490,21 @@ struct GitRunner: Sendable {
         }
 
         let raw = String(data: output.stdout, encoding: .utf8) ?? ""
+        let parsed = parsePorcelainStatus(raw)
+        let untrackedCount = parsed.reduce(0) { $0 + ($1.status == .untracked ? 1 : 0) }
+
+        if untrackedCount > maxUntrackedFiles {
+            // Fall back to -unormal directory aggregation so unignored node_modules/.venv cannot blow up memory/UI
+            let normalOutput = try await run(in: path, arguments: ["status", "--porcelain=v1", "-unormal", "-z"])
+            if normalOutput.exitCode == 0 {
+                let normalRaw = String(data: normalOutput.stdout, encoding: .utf8) ?? ""
+                return StatusGuardResult(changes: parsePorcelainStatus(normalRaw), collapsedUntrackedDirs: true)
+            }
+        }
+        return StatusGuardResult(changes: parsed, collapsedUntrackedDirs: false)
+    }
+
+    private func parsePorcelainStatus(_ raw: String) -> [FileChange] {
         let entries = raw.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
         var changes: [FileChange] = []
         var idx = 0
@@ -976,5 +1005,17 @@ struct GitRunner: Sendable {
             arguments: ["apply", "-R", "--unidiff-zero", "-"],
             stdinData: data
         )
+    }
+
+    /// Soft-resets HEAD to HEAD~1 (keeping all changes in the working tree / index)
+    /// and returns the undone commit's full message so it can be restored into the commit box.
+    func undoLastCommitSoft(at path: String) async throws -> String? {
+        let parentCheck = try await run(in: path, arguments: ["rev-parse", "--verify", "HEAD~1"])
+        guard parentCheck.exitCode == 0 else {
+            throw GitError.invalidInput("当前提交为仓库首次提交，无法撤销到上一版本")
+        }
+        let previousMessage = await latestCommitMessage(at: path)
+        _ = try await runString(in: path, arguments: ["reset", "--soft", "HEAD~1"])
+        return previousMessage
     }
 }

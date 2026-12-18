@@ -1,8 +1,9 @@
 import Foundation
+import CoreFoundation
 import Testing
 @testable import VibeGit
 
-@Suite("VibeGit Day 1 Probe Tests")
+@Suite("VibeGit MVP v1 Tests")
 struct VibeGitTests {
     @Test("MemoryMonitor reports positive memory footprint")
     func memoryMonitorReportsPositive() {
@@ -42,6 +43,57 @@ struct VibeGitTests {
         #expect(result.leftHighlights[2] == .modified)
         #expect(result.rightHighlights[2] == .modified)
         #expect(result.rightHighlights[3] == .modified)
+        #expect(result.unifiedDiff.contains("+line2_modified"))
+    }
+
+    @Test("LineIndex performs O(log N) line lookup accurately")
+    func lineIndexBinarySearchAccuracy() {
+        let emptyIndex = LineIndex(text: "")
+        #expect(emptyIndex.lineCount == 1)
+        #expect(emptyIndex.lineNumber(forUTF16Offset: 0) == 1)
+
+        let sample = "alpha\nbeta\ngamma\n"
+        let idx = LineIndex(text: sample)
+        #expect(idx.lineNumber(forUTF16Offset: 0) == 1) // 'a'
+        #expect(idx.lineNumber(forUTF16Offset: 5) == 1) // '\n'
+        #expect(idx.lineNumber(forUTF16Offset: 6) == 2) // 'b'
+        #expect(idx.lineNumber(forUTF16Offset: 11) == 3) // 'g'
+        #expect(idx.utf16Offset(forLine: 2) == 6)
+        #expect(idx.utf16Offset(forLine: 3) == 11)
+
+        // Large 10,000-line file check
+        let manyLines = (1...10_000).map { "line \($0)" }.joined(separator: "\n")
+        let bigIdx = LineIndex(text: manyLines)
+        #expect(bigIdx.lineCount == 10_000)
+        let offsetFor5000 = bigIdx.utf16Offset(forLine: 5000)
+        #expect(bigIdx.lineNumber(forUTF16Offset: offsetFor5000) == 5000)
+        #expect(bigIdx.lineNumber(forUTF16Offset: offsetFor5000 + 3) == 5000)
+    }
+
+    @Test("ChangeFileTree compacts single-child folders and computes tri-state checkboxes")
+    func changeFileTreeCompactFoldersAndTriState() {
+        let changes = [
+            FileChange(path: "Sources/VibeGit/Views/MainView.swift", status: .modified, isChecked: true),
+            FileChange(path: "Sources/VibeGit/Views/LogPanelView.swift", status: .added, isChecked: false),
+            FileChange(path: "README.md", status: .modified, isChecked: true)
+        ]
+
+        let tree = ChangeFileTree.build(from: changes, compactFolders: true)
+        #expect(tree.count == 2)
+        // Folder comes before file
+        #expect(tree[0].isDirectory == true)
+        #expect(tree[0].name == "Sources/VibeGit/Views")
+        #expect(tree[0].children.count == 2)
+        #expect(tree[1].isDirectory == false)
+        #expect(tree[1].name == "README.md")
+
+        let checkedPaths = Set(changes.filter(\.isChecked).map(\.path))
+        #expect(tree[0].checkState(checkedPaths: checkedPaths) == .mixed)
+        #expect(tree[1].checkState(checkedPaths: checkedPaths) == .checked)
+
+        let allChecked = Set(changes.map(\.path))
+        #expect(tree[0].checkState(checkedPaths: allChecked) == .checked)
+        #expect(tree[0].checkState(checkedPaths: []) == .unchecked)
     }
 
     @Test("GitRunner inspects status, log, workingDiff, and worktrees in temp repo")
@@ -76,15 +128,255 @@ struct VibeGitTests {
         let commits = try await runner.log(at: repoPath, limit: 100)
         #expect(commits.count == 1)
         #expect(commits[0].subject == "initial commit")
+        #expect(commits[0].hasBody == false)
 
-        let diff = try await runner.workingDiff(at: repoPath, filePath: "main.swift", isUntracked: false)
-        #expect(diff.headContent.contains("hello"))
-        #expect(diff.workingContent.contains("vibegit"))
+        let diff = try await runner.workingDiff(at: repoPath, filePath: "main.swift", status: .modified)
+        #expect(diff.guardReason == nil)
+        #expect(diff.leftContent.contains("hello"))
+        #expect(diff.rightContent.contains("vibegit"))
         #expect(diff.unifiedDiff.contains("+print(\"hello vibegit\")"))
 
         let worktrees = await runner.listWorktrees(at: repoPath)
         #expect(worktrees.count == 1)
         #expect(worktrees[0].isMain == true)
+    }
+
+    @Test("GitRunner handles -z commitFiles with Chinese/space paths, multiline commitDetail, and log pagination")
+    func gitRunnerCommitFilesUnicodeAndMultilineDetail() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-unicode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let chineseDir = tempDir.appendingPathComponent("中文目录")
+        try FileManager.default.createDirectory(at: chineseDir, withIntermediateDirectories: true)
+        let unicodeFile = chineseDir.appendingPathComponent("测试 文件.swift")
+        try "let greeting = \"你好\"\n".write(to: unicodeFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+
+        let multilineMsg = """
+        feat: 支持多行提交信息与中文路径
+
+        - 第一条详细说明
+        - 第二条详细说明
+          - 缩进子项
+        """
+        try runSyncGit(["commit", "-m", multilineMsg], in: repoPath)
+
+        let secondFile = tempDir.appendingPathComponent("second.txt")
+        try "two\n".write(to: secondFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "second.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "chore: second commit"], in: repoPath)
+
+        let runner = GitRunner()
+        let page1 = try await runner.log(at: repoPath, limit: 1, skip: 0)
+        #expect(page1.count == 1)
+        #expect(page1[0].subject == "chore: second commit")
+        #expect(page1[0].hasBody == false)
+
+        let page2 = try await runner.log(at: repoPath, limit: 1, skip: 1)
+        #expect(page2.count == 1)
+        #expect(page2[0].subject == "feat: 支持多行提交信息与中文路径")
+        #expect(page2[0].hasBody == true)
+
+        let detail = try await runner.commitDetail(at: repoPath, commitHash: page2[0].hash)
+        #expect(detail.subject == "feat: 支持多行提交信息与中文路径")
+        #expect(detail.body.contains("- 第一条详细说明"))
+        #expect(detail.body.contains("  - 缩进子项"))
+
+        let files = try await runner.commitFiles(at: repoPath, commitHash: page2[0].hash)
+        #expect(files.count == 1)
+        #expect(files[0].path == "中文目录/测试 文件.swift")
+        #expect(files[0].status == .added)
+
+        let commitDiff = try await runner.commitFileDiff(
+            at: repoPath,
+            commitHash: page2[0].hash,
+            filePath: files[0].path
+        )
+        #expect(commitDiff.guardReason == nil)
+        #expect(commitDiff.rightContent.contains("你好"))
+
+        let grepResults = try await runner.log(at: repoPath, limit: 10, skip: 0, grep: "中文路径")
+        #expect(grepResults.count == 1)
+        #expect(grepResults[0].hash == page2[0].hash)
+    }
+
+    @Test("GitRunner workingDiff guards binary, >1MB, long-line files and handles unborn HEAD & non-UTF8")
+    func gitRunnerWorkingDiffGuardsAndEncodings() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-guards-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+
+        // 1. Unborn HEAD newly staged file + empty file
+        let newFile = tempDir.appendingPathComponent("new.swift")
+        try "line1\nline2\n".write(to: newFile, atomically: true, encoding: .utf8)
+        let emptyFile = tempDir.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyFile)
+        try runSyncGit(["add", "new.swift", "empty.txt"], in: repoPath)
+
+        let runner = GitRunner()
+        let addedDiff = try await runner.workingDiff(at: repoPath, filePath: "new.swift", status: .added)
+        #expect(addedDiff.guardReason == nil)
+        #expect(addedDiff.leftContent.isEmpty)
+        #expect(addedDiff.rightContent == "line1\nline2\n")
+        #expect(addedDiff.rightHighlights[1] == .added)
+        #expect(addedDiff.rightHighlights[2] == .added)
+
+        let emptyDiff = try await runner.workingDiff(at: repoPath, filePath: "empty.txt", status: .added)
+        #expect(emptyDiff.guardReason == nil)
+        #expect(emptyDiff.rightContent == "")
+
+        // 2. Binary file guard
+        let binFile = tempDir.appendingPathComponent("image.bin")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]).write(to: binFile)
+        let binDiff = try await runner.workingDiff(at: repoPath, filePath: "image.bin", status: .untracked)
+        #expect(binDiff.guardReason == .binary)
+
+        // 3. Large >1MB file guard + forced 200KB preview
+        let largeFile = tempDir.appendingPathComponent("big.log")
+        let chunk = String(repeating: "log line 1234567890\n", count: 60_000) // ~1.2 MB
+        try chunk.write(to: largeFile, atomically: true, encoding: .utf8)
+        let largeDiff = try await runner.workingDiff(at: repoPath, filePath: "big.log", status: .untracked)
+        if case let .tooLarge(bytes) = largeDiff.guardReason {
+            #expect(bytes > GitRunner.maxDiffFileSizeBytes)
+        } else {
+            Issue.record("Expected .tooLarge guard reason")
+        }
+
+        let previewDiff = try await runner.workingDiff(
+            at: repoPath,
+            filePath: "big.log",
+            status: .untracked,
+            forcePreview: true
+        )
+        #expect(previewDiff.guardReason == nil)
+        #expect(previewDiff.isTruncatedPreview == true)
+        #expect(previewDiff.rightContent.utf8.count <= GitRunner.forcePreviewMaxBytes)
+
+        // 4. Long single-line file guard (minified JS)
+        let minifiedFile = tempDir.appendingPathComponent("bundle.min.js")
+        try String(repeating: "a", count: 5000).write(to: minifiedFile, atomically: true, encoding: .utf8)
+        let minDiff = try await runner.workingDiff(at: repoPath, filePath: "bundle.min.js", status: .untracked)
+        if case let .longLine(maxLen) = minDiff.guardReason {
+            #expect(maxLen == 5000)
+        } else {
+            Issue.record("Expected .longLine guard reason")
+        }
+
+        // 5. GB18030 non-UTF8 text decoding
+        let gbFile = tempDir.appendingPathComponent("gbk.txt")
+        let cfEnc = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let nsEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+        if let gbData = "中文GB18030内容\n".data(using: nsEnc) {
+            try gbData.write(to: gbFile)
+            let gbDiff = try await runner.workingDiff(at: repoPath, filePath: "gbk.txt", status: .untracked)
+            #expect(gbDiff.guardReason == nil)
+            #expect(gbDiff.detectedEncodingName == "GB18030")
+            #expect(gbDiff.isNonUTF8 == true)
+            #expect(gbDiff.rightContent.contains("中文GB18030内容"))
+        }
+    }
+
+    @Test("AppState protects non-UTF-8 files from UTF-8 overwrite and syncs selection on cancelled navigation")
+    @MainActor
+    func appStateNonUTF8ReadOnlyAndUnsavedCancelGuard() async throws {
+        let savedKey = "vibegit.savedRepoPaths"
+        let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: savedKey)
+        defer {
+            if let previousSaved {
+                UserDefaults.standard.set(previousSaved, forKey: savedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-nonutf8-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+
+        let gbFile = tempDir.appendingPathComponent("legacy.txt")
+        let cfEnc = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let nsEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+        let originalBytes = try #require("旧编码内容\n".data(using: nsEnc))
+        try originalBytes.write(to: gbFile)
+
+        let utf8File = tempDir.appendingPathComponent("utf8.txt")
+        try "hello\n".write(to: utf8File, atomically: true, encoding: .utf8)
+
+        let state = AppState()
+        await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
+
+        // Open GB18030 file and verify edits/saves are blocked
+        await state.openWorkingDiff(for: FileChange(path: "legacy.txt", status: .untracked))
+        #expect(state.diffResult?.isNonUTF8 == true)
+        state.updateEditedRightContent("attempted overwrite")
+        #expect(state.hasUnsavedDiffEdits == false)
+        let didSaveGB = await state.saveEditedRightContent()
+        #expect(didSaveGB == false)
+        let diskBytesAfter = try Data(contentsOf: gbFile)
+        #expect(diskBytesAfter == originalBytes)
+
+        // Open UTF-8 file, make unsaved edit, trigger guarded navigation, and cancel
+        await state.openWorkingDiff(for: FileChange(path: "utf8.txt", status: .untracked))
+        state.updateEditedRightContent("modified\n")
+        #expect(state.hasUnsavedDiffEdits == true)
+
+        var navigated = false
+        let tokenBefore = state.selectionSyncToken
+        state.requestNavigationWithUnsavedGuard {
+            navigated = true
+        }
+        #expect(state.showUnsavedChangesAlert == true)
+        state.cancelPendingNavigation()
+        #expect(state.showUnsavedChangesAlert == false)
+        #expect(navigated == false)
+        #expect(state.selectionSyncToken == tokenBefore + 1)
+    }
+
+    @Test("GitRunner creates, lists, and switches branches")
+    func gitRunnerBranchOperations() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-branch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        try "init\n".write(to: tempDir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        let runner = GitRunner()
+        let initialBranch = await runner.currentBranch(at: repoPath)
+        try await runner.createBranch(at: repoPath, name: "feature/mvp")
+        #expect(await runner.currentBranch(at: repoPath) == "feature/mvp")
+
+        let branches = await runner.listBranches(at: repoPath)
+        #expect(branches.contains { $0.name == "feature/mvp" && $0.isCurrent })
+        #expect(branches.contains { $0.name == initialBranch && !$0.isCurrent })
+
+        if let original = branches.first(where: { $0.name == initialBranch }) {
+            try await runner.switchBranch(at: repoPath, branch: original)
+            #expect(await runner.currentBranch(at: repoPath) == initialBranch)
+        }
     }
 
     @Test("AppState batch-imports multiple folders and parent directories containing child repos")
@@ -318,7 +610,7 @@ struct VibeGitTests {
         #expect(SyntaxHighlighter.tokenize(text: oversized, language: .swift).isEmpty)
     }
 
-    @Test("DiffParser, FileTypeIcon, and SyntaxHighlighter stay well under 100 MB footprint")
+    @Test("DiffParser, FileTypeIcon, SyntaxHighlighter, and LineIndex stay well under 100 MB footprint")
     func memoryBudgetUnder100MB() {
         let sampleLeft = String(repeating: "let oldValue = 123 // old\n", count: 400)
         let sampleRight = String(repeating: "let newValue = 456 // new\n", count: 400)
@@ -326,6 +618,7 @@ struct VibeGitTests {
             _ = FileTypeIcon.descriptor(for: "Sources/File\(idx).swift")
             _ = DiffParser.buildSideBySide(leftContent: sampleLeft, rightContent: sampleRight, unifiedDiff: "")
             _ = SyntaxHighlighter.tokenize(text: sampleRight, language: .swift)
+            _ = LineIndex(text: sampleRight)
         }
         let footprintMB = MemoryMonitor.currentMemoryMB()
         #expect(footprintMB > 0)

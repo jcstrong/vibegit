@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 enum GitError: LocalizedError, Sendable {
     case commandFailed(command: String, code: Int32, stderr: String)
@@ -19,10 +20,27 @@ enum GitError: LocalizedError, Sendable {
             return msg
         }
     }
+
+    var fullDetail: String {
+        switch self {
+        case let .commandFailed(command, code, stderr):
+            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "$ \(command)\nExit code: \(code)\n\n\(trimmed.isEmpty ? "(无 stderr 输出)" : trimmed)"
+        case let .invalidInput(msg):
+            return msg
+        case let .fileIOFailed(msg):
+            return msg
+        }
+    }
 }
 
 struct GitRunner: Sendable {
     let gitExecutable: String
+
+    static let maxDiffFileSizeBytes = 1_048_576 // 1 MB
+    static let maxSingleLineLength = 4_000
+    static let forcePreviewMaxBytes = 200_000 // 200 KB
+    static let binaryProbeBytes = 8_192 // 8 KB
 
     init(gitExecutable: String = "/usr/bin/git") {
         self.gitExecutable = gitExecutable
@@ -126,6 +144,140 @@ struct GitRunner: Sendable {
         return String(data: output.stdout, encoding: .utf8) ?? ""
     }
 
+    // MARK: - Safe Text Decoding & Guard Helpers
+
+    private enum DecodedDataResult: Sendable {
+        case text(String, encodingName: String?)
+        case guarded(DiffGuardReason)
+    }
+
+    static func decodeTextSafely(
+        _ data: Data,
+        checkLongLines: Bool
+    ) -> (text: String?, encodingName: String?, guardReason: DiffGuardReason?) {
+        if data.isEmpty {
+            return ("", nil, nil)
+        }
+
+        // Detect UTF-16 BOM before NUL-byte binary check (UTF-16 contains NUL bytes for ASCII).
+        let hasUTF16LEBOM = data.count >= 2 && data[data.startIndex] == 0xFF && data[data.startIndex + 1] == 0xFE
+        let hasUTF16BEBOM = data.count >= 2 && data[data.startIndex] == 0xFE && data[data.startIndex + 1] == 0xFF
+        let hasUTF16BOM = hasUTF16LEBOM || hasUTF16BEBOM
+
+        if !hasUTF16BOM {
+            let probe = data.prefix(binaryProbeBytes)
+            if probe.contains(0) {
+                return (nil, nil, .binary)
+            }
+        }
+
+        let decoded: String
+        let encodingName: String?
+
+        if hasUTF16BOM, let utf16 = String(data: data, encoding: .utf16) {
+            decoded = utf16
+            encodingName = "UTF-16"
+        } else if let utf8 = String(data: data, encoding: .utf8) {
+            decoded = utf8
+            encodingName = nil
+        } else if let gb18030 = decodeGB18030(data) {
+            decoded = gb18030
+            encodingName = "GB18030"
+        } else if let latin1 = String(data: data, encoding: .isoLatin1) {
+            decoded = latin1
+            encodingName = "ISO-Latin-1"
+        } else {
+            return (nil, nil, .unreadable("不支持的文件字符编码"))
+        }
+
+        if checkLongLines {
+            let maxLineLen = maxLineLength(in: decoded)
+            if maxLineLen > maxSingleLineLength {
+                return (nil, encodingName, .longLine(maxLineLength: maxLineLen))
+            }
+        }
+
+        return (decoded, encodingName, nil)
+    }
+
+    private static func decodeGB18030(_ data: Data) -> String? {
+        let cfEncoding = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        return String(data: data, encoding: String.Encoding(rawValue: nsEncoding))
+    }
+
+    private static func maxLineLength(in text: String) -> Int {
+        var maxLen = 0
+        var currentLen = 0
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
+                if currentLen > maxLen { maxLen = currentLen }
+                currentLen = 0
+            } else {
+                currentLen += 1
+            }
+        }
+        return max(maxLen, currentLen)
+    }
+
+    private func readWorkingFileSafely(
+        at fullURL: URL,
+        forcePreview: Bool
+    ) -> (data: Data?, sizeBytes: Int, guardReason: DiffGuardReason?) {
+        let path = fullURL.path
+        guard FileManager.default.fileExists(atPath: path) else {
+            return (nil, 0, .unreadable("文件在磁盘上不存在"))
+        }
+
+        do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: path)
+            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            if !forcePreview && size > Self.maxDiffFileSizeBytes {
+                return (nil, size, .tooLarge(bytes: size))
+            }
+
+            if forcePreview && size > Self.forcePreviewMaxBytes {
+                let handle = try FileHandle(forReadingFrom: fullURL)
+                defer { try? handle.close() }
+                let chunk = try handle.read(upToCount: Self.forcePreviewMaxBytes) ?? Data()
+                return (chunk, size, nil)
+            } else {
+                let data = try Data(contentsOf: fullURL)
+                return (data, size, nil)
+            }
+        } catch {
+            return (nil, 0, .unreadable("读取文件失败: \(error.localizedDescription)"))
+        }
+    }
+
+    private func gitObjectSize(in directory: String, spec: String) async -> Int? {
+        let output = try? await run(in: directory, arguments: ["cat-file", "-s", spec])
+        guard let output, output.exitCode == 0 else { return nil }
+        let str = String(data: output.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Int(str)
+    }
+
+    private func readGitBlobSafely(
+        in directory: String,
+        spec: String,
+        forcePreview: Bool
+    ) async -> (data: Data?, sizeBytes: Int, exists: Bool, guardReason: DiffGuardReason?) {
+        guard let size = await gitObjectSize(in: directory, spec: spec) else {
+            return (nil, 0, false, nil)
+        }
+        if !forcePreview && size > Self.maxDiffFileSizeBytes {
+            return (nil, size, true, .tooLarge(bytes: size))
+        }
+        guard let output = try? await run(in: directory, arguments: ["cat-file", "-p", spec]),
+              output.exitCode == 0 else {
+            return (nil, size, false, nil)
+        }
+        if forcePreview && output.stdout.count > Self.forcePreviewMaxBytes {
+            return (Data(output.stdout.prefix(Self.forcePreviewMaxBytes)), size, true, nil)
+        }
+        return (output.stdout, size, true, nil)
+    }
+
     // MARK: - Repository Inspection
 
     func initRepo(at path: String) async throws {
@@ -142,6 +294,15 @@ struct GitRunner: Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    func headHash(at path: String) async -> String? {
+        guard let output = try? await run(in: path, arguments: ["rev-parse", "--verify", "HEAD"]),
+              output.exitCode == 0 else {
+            return nil
+        }
+        let trimmed = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     func currentBranch(at path: String) async -> String {
         if let branch = try? await runString(in: path, arguments: ["symbolic-ref", "--short", "HEAD"]) {
             let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -152,6 +313,110 @@ struct GitRunner: Sendable {
             if !trimmed.isEmpty { return "HEAD (\(trimmed))" }
         }
         return "unborn"
+    }
+
+    func aheadBehind(at path: String) async -> AheadBehind {
+        guard let output = try? await run(
+            in: path,
+            arguments: ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]
+        ), output.exitCode == 0 else {
+            return .zero
+        }
+        let raw = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = raw.split(whereSeparator: { $0.isWhitespace })
+        guard parts.count >= 2, let ahead = Int(parts[0]), let behind = Int(parts[1]) else {
+            return .zero
+        }
+        return AheadBehind(ahead: ahead, behind: behind)
+    }
+
+    func listBranches(at path: String) async -> [BranchInfo] {
+        guard let output = try? await run(
+            in: path,
+            arguments: [
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)",
+                "refs/heads",
+                "refs/remotes"
+            ]
+        ), output.exitCode == 0 else {
+            return []
+        }
+
+        let raw = String(data: output.stdout, encoding: .utf8) ?? ""
+        var branches: [BranchInfo] = []
+        for line in raw.components(separatedBy: .newlines) where !line.isEmpty {
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 4 else { continue }
+            let isCurrent = fields[0] == "*"
+            let fullRef = fields[1]
+            let shortName = fields[2]
+            let upstream = fields[3].isEmpty ? nil : fields[3]
+
+            // Skip symbolic HEAD refs like origin/HEAD
+            if fullRef.hasSuffix("/HEAD") { continue }
+            let isRemote = fullRef.hasPrefix("refs/remotes/")
+            branches.append(BranchInfo(
+                name: shortName,
+                isCurrent: isCurrent,
+                isRemote: isRemote,
+                upstream: upstream
+            ))
+        }
+        return branches
+    }
+
+    func switchBranch(at path: String, branch: BranchInfo) async throws {
+        if branch.isRemote {
+            // e.g. "origin/feature/x" -> local name "feature/x"
+            let parts = branch.name.split(separator: "/", maxSplits: 1)
+            let localName = parts.count == 2 ? String(parts[1]) : branch.name
+            // If local branch already exists, switch directly; otherwise track remote
+            let verify = try await run(in: path, arguments: ["show-ref", "--verify", "--quiet", "refs/heads/\(localName)"])
+            if verify.exitCode == 0 {
+                _ = try await runString(in: path, arguments: ["switch", localName])
+            } else {
+                _ = try await runString(in: path, arguments: ["switch", "--track", branch.name])
+            }
+        } else {
+            _ = try await runString(in: path, arguments: ["switch", branch.name])
+        }
+    }
+
+    func createBranch(at path: String, name: String, startPoint: String? = nil) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitError.invalidInput("分支名称不能为空")
+        }
+        var args = ["switch", "-c", trimmed]
+        if let start = startPoint?.trimmingCharacters(in: .whitespacesAndNewlines), !start.isEmpty {
+            args.append(start)
+        }
+        _ = try await runString(in: path, arguments: args)
+    }
+
+    func fetch(at path: String) async throws {
+        _ = try await runString(in: path, arguments: ["fetch", "--all", "--prune"])
+    }
+
+    func pull(at path: String) async throws {
+        _ = try await runString(in: path, arguments: ["pull"])
+    }
+
+    func push(at path: String) async throws {
+        // Check if current branch has an upstream; if not, push with -u origin <branch>
+        let upstreamCheck = try await run(in: path, arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+        if upstreamCheck.exitCode == 0 {
+            _ = try await runString(in: path, arguments: ["push"])
+        } else {
+            let branch = await currentBranch(at: path)
+            if branch != "unborn" && !branch.hasPrefix("HEAD (") {
+                _ = try await runString(in: path, arguments: ["push", "-u", "origin", branch])
+            } else {
+                _ = try await runString(in: path, arguments: ["push"])
+            }
+        }
     }
 
     func listWorktrees(at path: String) async -> [WorktreeInfo] {
@@ -263,12 +528,15 @@ struct GitRunner: Sendable {
         return changes
     }
 
-    func log(at path: String, limit: Int = 5000) async throws -> [CommitEntry] {
-        let format = "%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1e"
-        let output = try await run(
-            in: path,
-            arguments: ["log", "-n", "\(limit)", "--format=\(format)"]
-        )
+    func log(at path: String, limit: Int = 300, skip: Int = 0, grep: String? = nil) async throws -> [CommitEntry] {
+        let format = "%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%b%x1e"
+        var args = ["log", "-n", "\(limit)", "--skip=\(skip)", "--format=\(format)"]
+        if let query = grep?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            args.append("--regexp-ignore-case")
+            args.append("--grep=\(query)")
+        }
+
+        let output = try await run(in: path, arguments: args)
 
         // Empty repository with no commits returns exit 128 ("your current branch 'main' does not have any commits yet")
         if output.exitCode != 0 {
@@ -289,16 +557,50 @@ struct GitRunner: Sendable {
             let fields = cleaned.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
             guard fields.count >= 6 else { continue }
             let parents = fields[2].split(separator: " ").map(String.init)
+            let hasBody = fields.count >= 7 && !fields[6].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             commits.append(CommitEntry(
                 hash: fields[0],
                 shortHash: fields[1],
                 parents: parents,
                 author: fields[3],
                 relativeDate: fields[4],
-                subject: fields[5]
+                subject: fields[5],
+                hasBody: hasBody
             ))
         }
         return commits
+    }
+
+    func commitDetail(at path: String, commitHash: String) async throws -> CommitDetail {
+        let format = "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ai%x1f%B"
+        let raw = try await runString(
+            in: path,
+            arguments: ["show", "-s", "--format=\(format)", commitHash]
+        )
+        let fields = raw.split(separator: "\u{1f}", maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
+        guard fields.count >= 7 else {
+            throw GitError.invalidInput("无法解析提交详情: \(commitHash)")
+        }
+        let parents = fields[2].split(separator: " ").map(String.init)
+        let fullMessage = fields[6].trimmingCharacters(in: .newlines)
+        return CommitDetail(
+            hash: fields[0],
+            shortHash: fields[1],
+            parents: parents,
+            author: fields[3],
+            authorEmail: fields[4],
+            dateISO: fields[5],
+            fullMessage: fullMessage
+        )
+    }
+
+    func latestCommitMessage(at path: String) async -> String? {
+        guard let output = try? await run(in: path, arguments: ["log", "-1", "--format=%B"]),
+              output.exitCode == 0 else {
+            return nil
+        }
+        let msg = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .newlines)
+        return msg.isEmpty ? nil : msg
     }
 
     // MARK: - Diff Inspection
@@ -306,60 +608,145 @@ struct GitRunner: Sendable {
     func workingDiff(
         at path: String,
         filePath: String,
-        isUntracked: Bool
-    ) async throws -> (headContent: String, workingContent: String, unifiedDiff: String) {
+        status: FileChangeStatus = .modified,
+        forcePreview: Bool = false
+    ) async throws -> DiffSideResult {
         let fullURL = URL(fileURLWithPath: path).appendingPathComponent(filePath)
-        let workingContent = (try? String(contentsOf: fullURL, encoding: .utf8)) ?? ""
 
-        if isUntracked {
-            return ("", workingContent, "")
-        }
-
-        async let headTask = runString(
-            in: path,
-            arguments: ["show", "HEAD:\(filePath)"],
-            allowNonZeroExit: true
-        )
-        // Diff against HEAD so both staged and unstaged changes appear uniformly (IDEA mental model)
-        async let diffTask = runString(
-            in: path,
-            arguments: ["diff", "--no-color", "HEAD", "--", filePath],
-            allowNonZeroExit: true
-        )
-
-        let headContent = (try? await headTask) ?? ""
-        var unifiedDiff = (try? await diffTask) ?? ""
-        if unifiedDiff.isEmpty {
-            unifiedDiff = (try? await runString(
+        // Deleted file: right side is empty, left side comes from HEAD
+        if status == .deleted {
+            let headBlob = await readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+            if let reason = headBlob.guardReason {
+                return .largeOrBinary(reason: reason, fileSizeBytes: headBlob.sizeBytes)
+            }
+            let decodedHead = Self.decodeTextSafely(headBlob.data ?? Data(), checkLongLines: !forcePreview)
+            if let reason = decodedHead.guardReason {
+                return .largeOrBinary(reason: reason, fileSizeBytes: headBlob.sizeBytes)
+            }
+            let unifiedDiff = (try? await runString(
                 in: path,
-                arguments: ["diff", "--no-color", "--", filePath],
+                arguments: ["diff", "--no-color", "HEAD", "--", filePath],
                 allowNonZeroExit: true
             )) ?? ""
+            return DiffParser.buildSideBySide(
+                leftContent: decodedHead.text ?? "",
+                rightContent: "",
+                unifiedDiff: unifiedDiff,
+                isTruncatedPreview: forcePreview && headBlob.sizeBytes > Self.forcePreviewMaxBytes,
+                fileSizeBytes: headBlob.sizeBytes,
+                detectedEncodingName: decodedHead.encodingName
+            )
         }
-        return (headContent, workingContent, unifiedDiff)
+
+        // Read working tree file safely with size, binary, encoding, and long-line guards
+        let workingRead = readWorkingFileSafely(at: fullURL, forcePreview: forcePreview)
+        if let reason = workingRead.guardReason {
+            return .largeOrBinary(reason: reason, fileSizeBytes: workingRead.sizeBytes)
+        }
+        let decodedWorking = Self.decodeTextSafely(workingRead.data ?? Data(), checkLongLines: !forcePreview)
+        if let reason = decodedWorking.guardReason {
+            return .largeOrBinary(reason: reason, fileSizeBytes: workingRead.sizeBytes)
+        }
+        let workingContent = decodedWorking.text ?? ""
+        let isTruncated = forcePreview && workingRead.sizeBytes > Self.forcePreviewMaxBytes
+
+        // Untracked or newly added (including unborn HEAD): left is empty, all right lines are added
+        if status == .untracked || status == .added {
+            return DiffParser.buildSideBySide(
+                leftContent: "",
+                rightContent: workingContent,
+                unifiedDiff: "",
+                isTruncatedPreview: isTruncated,
+                fileSizeBytes: workingRead.sizeBytes,
+                detectedEncodingName: decodedWorking.encodingName
+            )
+        }
+
+        // Check HEAD blob safely (may not exist on unborn HEAD or newly staged file)
+        let headBlob = await readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
+        if let reason = headBlob.guardReason {
+            return .largeOrBinary(reason: reason, fileSizeBytes: max(workingRead.sizeBytes, headBlob.sizeBytes))
+        }
+
+        let headContent: String
+        if headBlob.exists, let headData = headBlob.data {
+            let decodedHead = Self.decodeTextSafely(headData, checkLongLines: !forcePreview)
+            if let reason = decodedHead.guardReason {
+                return .largeOrBinary(reason: reason, fileSizeBytes: max(workingRead.sizeBytes, headBlob.sizeBytes))
+            }
+            headContent = decodedHead.text ?? ""
+        } else {
+            headContent = ""
+        }
+
+        var unifiedDiff = ""
+        if !forcePreview {
+            if headBlob.exists {
+                unifiedDiff = (try? await runString(
+                    in: path,
+                    arguments: ["diff", "--no-color", "HEAD", "--", filePath],
+                    allowNonZeroExit: true
+                )) ?? ""
+            }
+            if unifiedDiff.isEmpty {
+                unifiedDiff = (try? await runString(
+                    in: path,
+                    arguments: ["diff", "--no-color", "--", filePath],
+                    allowNonZeroExit: true
+                )) ?? ""
+            }
+        }
+
+        return DiffParser.buildSideBySide(
+            leftContent: headContent,
+            rightContent: workingContent,
+            unifiedDiff: unifiedDiff,
+            isTruncatedPreview: isTruncated || (forcePreview && headBlob.sizeBytes > Self.forcePreviewMaxBytes),
+            fileSizeBytes: workingRead.sizeBytes,
+            detectedEncodingName: decodedWorking.encodingName
+        )
     }
 
     func commitFiles(at path: String, commitHash: String) async throws -> [FileChange] {
-        let raw = try await runString(
+        // Use -z so filenames containing spaces, quotes, or non-ASCII (Chinese) characters are never escaped.
+        let output = try await run(
             in: path,
-            arguments: ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", commitHash]
+            arguments: ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", "-z", commitHash]
         )
+        if output.exitCode != 0 {
+            let errText = String(data: output.stderr, encoding: .utf8) ?? ""
+            throw GitError.commandFailed(command: "git diff-tree", code: output.exitCode, stderr: errText)
+        }
 
+        let raw = String(data: output.stdout, encoding: .utf8) ?? ""
+        let tokens = raw.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
         var files: [FileChange] = []
-        for line in raw.components(separatedBy: .newlines) where !line.isEmpty {
-            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count >= 2 else { continue }
-            let code = parts[0].first ?? "M"
-            let status: FileChangeStatus
-            switch code {
-            case "A": status = .added
-            case "D": status = .deleted
-            case "R": status = .renamed
-            case "C": status = .copied
-            default: status = .modified
+        var idx = 0
+
+        while idx < tokens.count {
+            let statusToken = tokens[idx]
+            let code = statusToken.first ?? "M"
+
+            if code == "R" || code == "C" {
+                guard idx + 2 < tokens.count else { break }
+                let oldPath = tokens[idx + 1]
+                let newPath = tokens[idx + 2]
+                let status: FileChangeStatus = (code == "R") ? .renamed : .copied
+                files.append(FileChange(path: newPath, status: status, isChecked: false, oldPath: oldPath))
+                idx += 3
+            } else {
+                guard idx + 1 < tokens.count else { break }
+                let filePath = tokens[idx + 1]
+                let status: FileChangeStatus
+                switch code {
+                case "A": status = .added
+                case "D": status = .deleted
+                case "U": status = .unmerged
+                default: status = .modified
+                }
+                files.append(FileChange(path: filePath, status: status, isChecked: false))
+                idx += 2
             }
-            let targetPath = parts.last ?? parts[1]
-            files.append(FileChange(path: targetPath, status: status, isChecked: false))
         }
         return files
     }
@@ -367,28 +754,68 @@ struct GitRunner: Sendable {
     func commitFileDiff(
         at path: String,
         commitHash: String,
-        filePath: String
-    ) async throws -> (parentContent: String, commitContent: String, unifiedDiff: String) {
-        async let parentTask = runString(
-            in: path,
-            arguments: ["show", "\(commitHash)^:\(filePath)"],
-            allowNonZeroExit: true
-        )
-        async let currentTask = runString(
-            in: path,
-            arguments: ["show", "\(commitHash):\(filePath)"],
-            allowNonZeroExit: true
-        )
-        async let diffTask = runString(
-            in: path,
-            arguments: ["show", "--no-color", "--format=", commitHash, "--", filePath],
-            allowNonZeroExit: true
-        )
+        filePath: String,
+        oldPath: String? = nil,
+        forcePreview: Bool = false
+    ) async throws -> DiffSideResult {
+        let parentPath = oldPath ?? filePath
+        async let parentBlobTask = readGitBlobSafely(in: path, spec: "\(commitHash)^:\(parentPath)", forcePreview: forcePreview)
+        async let currentBlobTask = readGitBlobSafely(in: path, spec: "\(commitHash):\(filePath)", forcePreview: forcePreview)
 
-        let parentContent = (try? await parentTask) ?? ""
-        let commitContent = (try? await currentTask) ?? ""
-        let unifiedDiff = (try? await diffTask) ?? ""
-        return (parentContent, commitContent, unifiedDiff)
+        let parentBlob = await parentBlobTask
+        let currentBlob = await currentBlobTask
+        let maxBytes = max(parentBlob.sizeBytes, currentBlob.sizeBytes)
+
+        if let reason = currentBlob.guardReason {
+            return .largeOrBinary(reason: reason, fileSizeBytes: maxBytes)
+        }
+        if let reason = parentBlob.guardReason {
+            return .largeOrBinary(reason: reason, fileSizeBytes: maxBytes)
+        }
+
+        let parentContent: String
+        if parentBlob.exists, let data = parentBlob.data {
+            let decoded = Self.decodeTextSafely(data, checkLongLines: !forcePreview)
+            if let reason = decoded.guardReason {
+                return .largeOrBinary(reason: reason, fileSizeBytes: maxBytes)
+            }
+            parentContent = decoded.text ?? ""
+        } else {
+            parentContent = ""
+        }
+
+        let commitContent: String
+        var encodingName: String?
+        if currentBlob.exists, let data = currentBlob.data {
+            let decoded = Self.decodeTextSafely(data, checkLongLines: !forcePreview)
+            if let reason = decoded.guardReason {
+                return .largeOrBinary(reason: reason, fileSizeBytes: maxBytes)
+            }
+            commitContent = decoded.text ?? ""
+            encodingName = decoded.encodingName
+        } else {
+            commitContent = ""
+        }
+
+        let unifiedDiff: String
+        if !forcePreview {
+            unifiedDiff = (try? await runString(
+                in: path,
+                arguments: ["show", "--no-color", "--format=", commitHash, "--", filePath],
+                allowNonZeroExit: true
+            )) ?? ""
+        } else {
+            unifiedDiff = ""
+        }
+
+        return DiffParser.buildSideBySide(
+            leftContent: parentContent,
+            rightContent: commitContent,
+            unifiedDiff: unifiedDiff,
+            isTruncatedPreview: forcePreview && maxBytes > Self.forcePreviewMaxBytes,
+            fileSizeBytes: maxBytes,
+            detectedEncodingName: encodingName
+        )
     }
 
     func commitDiffContext(
@@ -406,15 +833,7 @@ struct GitRunner: Sendable {
 
         var previousMessage: String?
         if amend && hasHEAD {
-            let msg = try? await runString(
-                in: path,
-                arguments: ["log", "-1", "--format=%B"],
-                allowNonZeroExit: true
-            )
-            let trimmed = msg?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !trimmed.isEmpty {
-                previousMessage = trimmed
-            }
+            previousMessage = await latestCommitMessage(at: path)
         }
 
         var sections: [String] = []
@@ -514,6 +933,16 @@ struct GitRunner: Sendable {
                 try FileManager.default.trashItem(at: fullURL, resultingItemURL: nil)
             } catch {
                 throw GitError.fileIOFailed("无法将未跟踪文件移至废纸篓: \(error.localizedDescription)")
+            }
+            return
+        }
+
+        if file.status == .added {
+            // Unstage newly added file (may not exist in HEAD)
+            _ = try await runString(in: path, arguments: ["reset", "HEAD", "--", file.path], allowNonZeroExit: true)
+            let fullURL = URL(fileURLWithPath: path).appendingPathComponent(file.path)
+            if FileManager.default.fileExists(atPath: fullURL.path) {
+                try FileManager.default.trashItem(at: fullURL, resultingItemURL: nil)
             }
             return
         }

@@ -26,7 +26,10 @@ enum DiffTarget: Equatable {
 final class AppState {
     private let git = GitRunner()
     private let commitMessageGenerator = CommitMessageGenerator()
+    private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
+
+    static let logPageSize = 300
 
     var repos: [RepoItem] = []
     var activeRepoID: String?
@@ -34,9 +37,19 @@ final class AppState {
     // Active repo working state (cleared on repo switch to keep memory minimal)
     var workingChanges: [FileChange] = []
     var commits: [CommitEntry] = []
+    var hasMoreCommits: Bool = false
+    var isLoadingMoreCommits: Bool = false
     var logSearchText: String = ""
+    var isFullHistorySearchActive: Bool = false
     var selectedCommitID: String?
+    var selectedCommitDetail: CommitDetail?
+    var isLoadingCommitDetail: Bool = false
     var commitFiles: [FileChange] = []
+
+    // Branches & Remotes
+    var branches: [BranchInfo] = []
+    var isBranchLoading: Bool = false
+    var isRemoteOperating: Bool = false
 
     // Commit form
     var commitMessage: String = ""
@@ -46,26 +59,55 @@ final class AppState {
     var showAISettingsSheet: Bool = false
     private var generateMessageTask: Task<Void, Never>?
 
+    // External Editor Settings
+    var installedEditors: [ExternalEditor] = ExternalEditorService.installedEditors()
+    var defaultExternalEditorID: String = ExternalEditorService.defaultEditorID
+    var doubleClickOpensExternal: Bool = ExternalEditorService.doubleClickOpensExternal
+
     // Diff state
     var diffTarget: DiffTarget?
     var diffResult: DiffSideResult?
+    var diffDisplayMode: DiffDisplayMode = .sideBySide
     var editedRightContent: String = ""
     var hasUnsavedDiffEdits: Bool = false
+    var diffClearToken: Int = 0
 
-    // Status & Metrics
+    // Unsaved edits confirmation
+    var showUnsavedChangesAlert: Bool = false
+    var selectionSyncToken: Int = 0
+    private var pendingUnsavedAction: (() async -> Void)?
+
+    // Missing file alert (e.g. commit file deleted from working tree)
+    var missingFileAlertMessage: String?
+
+    // Status, Errors & Metrics
     var perfMetrics = PerfMetrics()
     var isLoading = false
     var errorMessage: String?
+    var errorInfo: RepoErrorInfo?
+    var showErrorDetailSheet: Bool = false
     var statusBanner: String?
 
     private var memoryTimer: Timer?
     private var lastAutoRefreshTime: Date = .distantPast
+    private var suppressFileWatcherUntil: Date = .distantPast
+    private var lastKnownHeadHash: String?
+    private var diffLoadTask: Task<Void, Never>?
+    private var commitDetailTask: Task<Void, Never>?
 
     var activeRepo: RepoItem? {
         repos.first { $0.id == activeRepoID }
     }
 
+    var defaultExternalEditor: ExternalEditor {
+        installedEditors.first(where: { $0.id == defaultExternalEditorID })
+            ?? ExternalEditorService.resolvedDefaultEditor(from: installedEditors)
+    }
+
     var filteredCommits: [CommitEntry] {
+        if isFullHistorySearchActive {
+            return commits
+        }
         let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return commits }
         return commits.filter {
@@ -88,6 +130,108 @@ final class AppState {
             Task { @MainActor in
                 self?.perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
             }
+        }
+    }
+
+    private func reportError(_ error: Error, title: String = "操作失败") {
+        if let gitErr = error as? GitError {
+            let short = gitErr.errorDescription ?? title
+            errorMessage = short
+            errorInfo = RepoErrorInfo(title: title, detail: gitErr.fullDetail)
+        } else {
+            let desc = error.localizedDescription
+            errorMessage = desc
+            errorInfo = RepoErrorInfo(title: title, detail: desc)
+        }
+    }
+
+    func clearError() {
+        errorMessage = nil
+        errorInfo = nil
+        showErrorDetailSheet = false
+    }
+
+    // MARK: - Unsaved Edits Guard
+
+    func requestNavigationWithUnsavedGuard(_ action: @escaping () async -> Void) {
+        if hasUnsavedDiffEdits {
+            pendingUnsavedAction = action
+            showUnsavedChangesAlert = true
+        } else {
+            Task { await action() }
+        }
+    }
+
+    func confirmSaveAndProceed() async {
+        showUnsavedChangesAlert = false
+        let action = pendingUnsavedAction
+        pendingUnsavedAction = nil
+        let saved = await saveEditedRightContent()
+        if saved, let action {
+            await action()
+        }
+    }
+
+    func confirmDiscardAndProceed() async {
+        showUnsavedChangesAlert = false
+        hasUnsavedDiffEdits = false
+        if let original = diffResult?.rightContent {
+            editedRightContent = original
+        }
+        let action = pendingUnsavedAction
+        pendingUnsavedAction = nil
+        if let action {
+            await action()
+        }
+    }
+
+    func cancelPendingNavigation() {
+        showUnsavedChangesAlert = false
+        pendingUnsavedAction = nil
+        selectionSyncToken += 1
+    }
+
+    // MARK: - External Editor Settings & Actions
+
+    func saveExternalEditorSettings(editorID: String, doubleClickExternal: Bool) {
+        defaultExternalEditorID = editorID
+        doubleClickOpensExternal = doubleClickExternal
+        ExternalEditorService.defaultEditorID = editorID
+        ExternalEditorService.doubleClickOpensExternal = doubleClickExternal
+        statusBanner = "已保存外部编辑器设置"
+    }
+
+    func refreshInstalledEditors() {
+        installedEditors = ExternalEditorService.installedEditors()
+    }
+
+    func openInExternalEditor(relativePath: String, editor: ExternalEditor? = nil) {
+        guard let repo = activeRepo else { return }
+        let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(relativePath)
+        if let err = ExternalEditorService.open(fileURL: fileURL, with: editor ?? defaultExternalEditor) {
+            missingFileAlertMessage = err
+        }
+    }
+
+    func revealInFinder(relativePath: String) {
+        guard let repo = activeRepo else { return }
+        let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(relativePath)
+        if let err = ExternalEditorService.revealInFinder(fileURL: fileURL) {
+            missingFileAlertMessage = err
+        }
+    }
+
+    func openWorkingCopyFromHistory(file: FileChange) {
+        guard let repo = activeRepo else { return }
+        let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(file.path)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            missingFileAlertMessage = "文件「\(file.path)」已在当前工作区中被删除，无法打开工作区版本。"
+            return
+        }
+        let workingFile = workingChanges.first(where: { $0.path == file.path })
+            ?? FileChange(path: file.path, status: .modified, isChecked: false)
+        requestNavigationWithUnsavedGuard { [weak self] in
+            await self?.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly)
         }
     }
 
@@ -133,7 +277,7 @@ final class AppState {
 
     func addRepos(urls: [URL]) async {
         guard !urls.isEmpty else { return }
-        errorMessage = nil
+        clearError()
 
         var discoveredPaths: [String] = []
         var seenPaths = Set<String>()
@@ -228,10 +372,12 @@ final class AppState {
             async let branchTask = git.currentBranch(at: rootPath)
             async let worktreesTask = git.listWorktrees(at: rootPath)
             async let statusTask = try? git.status(at: rootPath)
+            async let aheadBehindTask = git.aheadBehind(at: rootPath)
 
             let branch = await branchTask
             let worktrees = await worktreesTask
             let changes = await statusTask ?? []
+            let ab = await aheadBehindTask
 
             let item = RepoItem(
                 name: URL(fileURLWithPath: rootPath).lastPathComponent,
@@ -241,7 +387,8 @@ final class AppState {
                 worktrees: worktrees,
                 isWorktree: false,
                 parentRepoPath: nil,
-                isGitRepo: true
+                isGitRepo: true,
+                aheadBehind: ab
             )
             repos.append(item)
 
@@ -310,6 +457,7 @@ final class AppState {
         repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
         if activeRepoID == id {
+            fileWatcher.stop()
             clearActiveCaches()
             activeRepoID = repos.first?.id
             if let nextID = activeRepoID {
@@ -326,23 +474,70 @@ final class AppState {
     func selectRepo(id: String) async {
         guard activeRepoID != id else { return }
         // Release heavy caches from previous repo to keep memory flat across many repos
+        fileWatcher.stop()
         clearActiveCaches()
         activeRepoID = id
-        await refreshActiveRepo()
+        await refreshActiveRepo(forceReloadLog: true)
+        startWatchingActiveRepo()
+    }
+
+    private func startWatchingActiveRepo() {
+        guard let repo = activeRepo, repo.isGitRepo else {
+            fileWatcher.stop()
+            return
+        }
+        let repoPath = repo.path
+        fileWatcher.watch(path: repoPath) { [weak self] scope in
+            guard let self, self.activeRepoID == repoPath, !self.isLoading else { return }
+            if scope == .workingTreeOnly && Date() < self.suppressFileWatcherUntil {
+                return
+            }
+            Task { @MainActor in
+                switch scope {
+                case .workingTreeOnly:
+                    await self.refreshWorkingStatusOnly()
+                case .gitMetadataChanged:
+                    await self.smartRefreshActiveRepo()
+                }
+            }
+        }
     }
 
     private func clearActiveCaches() {
         generateMessageTask?.cancel()
         generateMessageTask = nil
+        diffLoadTask?.cancel()
+        diffLoadTask = nil
+        commitDetailTask?.cancel()
+        commitDetailTask = nil
         isGeneratingCommitMessage = false
         workingChanges = []
         commits = []
+        hasMoreCommits = false
+        isLoadingMoreCommits = false
+        isFullHistorySearchActive = false
+        logSearchText = ""
         selectedCommitID = nil
+        selectedCommitDetail = nil
+        isLoadingCommitDetail = false
         commitFiles = []
+        branches = []
+        lastKnownHeadHash = nil
         diffTarget = nil
         diffResult = nil
         editedRightContent = ""
         hasUnsavedDiffEdits = false
+        diffClearToken += 1
+    }
+
+    func closeDiff() {
+        diffLoadTask?.cancel()
+        diffLoadTask = nil
+        diffTarget = nil
+        diffResult = nil
+        editedRightContent = ""
+        hasUnsavedDiffEdits = false
+        diffClearToken += 1
     }
 
     // MARK: - Refresh Active Repository
@@ -352,20 +547,77 @@ final class AppState {
         let now = Date()
         guard now.timeIntervalSince(lastAutoRefreshTime) >= 0.5 else { return }
         lastAutoRefreshTime = now
-        Task { await refreshActiveRepo() }
+        Task {
+            await smartRefreshActiveRepo()
+        }
     }
 
-    func refreshActiveRepo() async {
+    /// Compares HEAD hash and working status without blindly reloading full git log.
+    private func smartRefreshActiveRepo() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        let currentHead = await git.headHash(at: repo.path)
+        let headChanged = (currentHead != lastKnownHeadHash)
+        if headChanged {
+            await refreshActiveRepo(forceReloadLog: true)
+        } else {
+            await refreshWorkingStatusOnly()
+        }
+    }
+
+    func refreshWorkingStatusOnly() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        let repoPath = repo.path
+        let statusStart = DispatchTime.now()
+        do {
+            async let branchTask = git.currentBranch(at: repoPath)
+            async let abTask = git.aheadBehind(at: repoPath)
+            let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
+            var freshChanges = try await git.status(at: repoPath)
+            for idx in freshChanges.indices {
+                if let wasChecked = previousChecked[freshChanges[idx].path] {
+                    freshChanges[idx].isChecked = wasChecked
+                }
+            }
+            let branch = await branchTask
+            let ab = await abTask
+            let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
+
+            guard activeRepoID == repoPath else { return }
+
+            workingChanges = freshChanges
+            perfMetrics.statusDurationMs = statusElapsedMs
+            perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
+
+            if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
+                repos[idx].branch = branch
+                repos[idx].dirtyCount = freshChanges.count
+                repos[idx].aheadBehind = ab
+            }
+
+            if case let .workingFile(file) = diffTarget, !hasUnsavedDiffEdits {
+                if let updated = freshChanges.first(where: { $0.path == file.path }) {
+                    await openWorkingDiff(for: updated, forcePreview: diffResult?.isTruncatedPreview == true)
+                } else {
+                    closeDiff()
+                }
+            }
+        } catch {
+            // Silent ignore on background auto-refresh unless user explicitly triggered
+        }
+    }
+
+    func refreshActiveRepo(forceReloadLog: Bool = true) async {
         guard let repo = activeRepo else { return }
         let repoPath = repo.path
         isLoading = true
-        errorMessage = nil
+        clearError()
 
         if !repo.isGitRepo {
             if await git.validateRepo(at: repoPath) != nil {
                 if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
                     repos[idx].isGitRepo = true
                 }
+                startWatchingActiveRepo()
             } else {
                 clearActiveCaches()
                 perfMetrics.statusDurationMs = 0
@@ -379,8 +631,11 @@ final class AppState {
 
         let statusStart = DispatchTime.now()
         do {
-            let branch = await git.currentBranch(at: repoPath)
-            let worktrees = await git.listWorktrees(at: repoPath)
+            async let branchTask = git.currentBranch(at: repoPath)
+            async let worktreesTask = git.listWorktrees(at: repoPath)
+            async let abTask = git.aheadBehind(at: repoPath)
+            async let headTask = git.headHash(at: repoPath)
+
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
             var freshChanges = try await git.status(at: repoPath)
             for idx in freshChanges.indices {
@@ -388,43 +643,60 @@ final class AppState {
                     freshChanges[idx].isChecked = wasChecked
                 }
             }
+
+            let branch = await branchTask
+            let worktrees = await worktreesTask
+            let ab = await abTask
+            let headHash = await headTask
             let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
 
-            let logStart = DispatchTime.now()
-            let freshCommits = try await git.log(at: repoPath, limit: 5000)
-            let logElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
+            let shouldReloadLog = forceReloadLog || (headHash != lastKnownHeadHash) || commits.isEmpty
+            if shouldReloadLog {
+                let logStart = DispatchTime.now()
+                let grepQuery = isFullHistorySearchActive ? logSearchText : nil
+                let freshCommits = try await git.log(
+                    at: repoPath,
+                    limit: Self.logPageSize,
+                    skip: 0,
+                    grep: grepQuery
+                )
+                let logElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
 
-            // Ensure active repo did not switch mid-flight
+                guard activeRepoID == repoPath else { return }
+                commits = freshCommits
+                hasMoreCommits = freshCommits.count >= Self.logPageSize
+                perfMetrics.logDurationMs = logElapsedMs
+                perfMetrics.logCount = freshCommits.count
+            }
+
             guard activeRepoID == repoPath else { return }
 
+            lastKnownHeadHash = headHash
             workingChanges = freshChanges
-            commits = freshCommits
             perfMetrics.statusDurationMs = statusElapsedMs
-            perfMetrics.logDurationMs = logElapsedMs
-            perfMetrics.logCount = freshCommits.count
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
             if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
                 repos[idx].branch = branch
                 repos[idx].dirtyCount = freshChanges.count
                 repos[idx].worktrees = worktrees
+                repos[idx].aheadBehind = ab
             }
 
             // Refresh currently open diff if still relevant
             if case let .workingFile(file) = diffTarget {
                 if !hasUnsavedDiffEdits {
                     if let updated = freshChanges.first(where: { $0.path == file.path }) {
-                        await openWorkingDiff(for: updated)
+                        await openWorkingDiff(for: updated, forcePreview: diffResult?.isTruncatedPreview == true)
                     } else {
-                        diffTarget = nil
-                        diffResult = nil
+                        closeDiff()
                     }
                 }
             } else if diffTarget == nil, let firstChange = freshChanges.first {
                 await openWorkingDiff(for: firstChange)
             }
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error, title: "刷新仓库失败")
         }
         isLoading = false
     }
@@ -437,10 +709,171 @@ final class AppState {
             repos[idx].isGitRepo = true
             statusBanner = "已初始化 Git 仓库: \(repo.name)"
             if activeRepoID == repoID {
-                await refreshActiveRepo()
+                await refreshActiveRepo(forceReloadLog: true)
+                startWatchingActiveRepo()
             }
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error, title: "初始化 Git 失败")
+        }
+    }
+
+    // MARK: - Paginated Commit Log & Full-History Search
+
+    func loadMoreCommits() async {
+        guard let repo = activeRepo,
+              repo.isGitRepo,
+              hasMoreCommits,
+              !isLoadingMoreCommits else { return }
+        let repoPath = repo.path
+        let currentCount = commits.count
+        let grepQuery = isFullHistorySearchActive ? logSearchText : nil
+        isLoadingMoreCommits = true
+        defer { isLoadingMoreCommits = false }
+
+        do {
+            let nextPage = try await git.log(
+                at: repoPath,
+                limit: Self.logPageSize,
+                skip: currentCount,
+                grep: grepQuery
+            )
+            guard activeRepoID == repoPath else { return }
+            commits.append(contentsOf: nextPage)
+            hasMoreCommits = nextPage.count >= Self.logPageSize
+            perfMetrics.logCount = commits.count
+            perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
+        } catch {
+            reportError(error, title: "加载更多提交失败")
+        }
+    }
+
+    func searchFullHistory() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        let query = logSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty {
+            await clearFullHistorySearch()
+            return
+        }
+        let repoPath = repo.path
+        isFullHistorySearchActive = true
+        isLoadingMoreCommits = true
+        defer { isLoadingMoreCommits = false }
+
+        let logStart = DispatchTime.now()
+        do {
+            let results = try await git.log(
+                at: repoPath,
+                limit: Self.logPageSize,
+                skip: 0,
+                grep: query
+            )
+            guard activeRepoID == repoPath else { return }
+            commits = results
+            hasMoreCommits = results.count >= Self.logPageSize
+            perfMetrics.logDurationMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
+            perfMetrics.logCount = results.count
+            statusBanner = "全量历史匹配 \(results.count) 条提交"
+        } catch {
+            reportError(error, title: "搜索历史提交失败")
+        }
+    }
+
+    func clearFullHistorySearch() async {
+        guard isFullHistorySearchActive else { return }
+        isFullHistorySearchActive = false
+        logSearchText = ""
+        await refreshActiveRepo(forceReloadLog: true)
+    }
+
+    // MARK: - Branch & Remote Operations
+
+    func loadBranches() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        isBranchLoading = true
+        let list = await git.listBranches(at: repo.path)
+        if activeRepoID == repo.path {
+            branches = list
+        }
+        isBranchLoading = false
+    }
+
+    func switchBranch(_ branch: BranchInfo) async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        isBranchLoading = true
+        clearError()
+        do {
+            try await git.switchBranch(at: repo.path, branch: branch)
+            statusBanner = "已切换到分支 \(branch.name)"
+            await refreshActiveRepo(forceReloadLog: true)
+            await loadBranches()
+        } catch {
+            reportError(error, title: "切换分支失败")
+        }
+        isBranchLoading = false
+    }
+
+    func createBranch(name: String, startPoint: String? = nil) async -> Bool {
+        guard let repo = activeRepo, repo.isGitRepo else { return false }
+        isBranchLoading = true
+        clearError()
+        defer { isBranchLoading = false }
+        do {
+            try await git.createBranch(at: repo.path, name: name, startPoint: startPoint)
+            statusBanner = "已创建并切换到分支 \(name)"
+            await refreshActiveRepo(forceReloadLog: true)
+            await loadBranches()
+            return true
+        } catch {
+            reportError(error, title: "创建分支失败")
+            return false
+        }
+    }
+
+    func fetchActiveRepo() async {
+        guard let repo = activeRepo, repo.isGitRepo, !isRemoteOperating else { return }
+        isRemoteOperating = true
+        clearError()
+        statusBanner = "正在 Fetch..."
+        defer { isRemoteOperating = false }
+        do {
+            try await git.fetch(at: repo.path)
+            statusBanner = "Fetch 完成"
+            await refreshActiveRepo(forceReloadLog: false)
+        } catch {
+            statusBanner = nil
+            reportError(error, title: "Fetch 失败")
+        }
+    }
+
+    func pullActiveRepo() async {
+        guard let repo = activeRepo, repo.isGitRepo, !isRemoteOperating else { return }
+        isRemoteOperating = true
+        clearError()
+        statusBanner = "正在 Pull..."
+        defer { isRemoteOperating = false }
+        do {
+            try await git.pull(at: repo.path)
+            statusBanner = "Pull 完成"
+            await refreshActiveRepo(forceReloadLog: true)
+        } catch {
+            statusBanner = nil
+            reportError(error, title: "Pull 失败")
+        }
+    }
+
+    func pushActiveRepo() async {
+        guard let repo = activeRepo, repo.isGitRepo, !isRemoteOperating else { return }
+        isRemoteOperating = true
+        clearError()
+        statusBanner = "正在 Push..."
+        defer { isRemoteOperating = false }
+        do {
+            try await git.push(at: repo.path)
+            statusBanner = "Push 完成"
+            await refreshActiveRepo(forceReloadLog: false)
+        } catch {
+            statusBanner = nil
+            reportError(error, title: "Push 失败")
         }
     }
 
@@ -451,9 +884,33 @@ final class AppState {
         workingChanges[idx].isChecked.toggle()
     }
 
+    func setPathsChecked(_ paths: [String], checked: Bool) {
+        let pathSet = Set(paths)
+        for idx in workingChanges.indices where pathSet.contains(workingChanges[idx].path) {
+            workingChanges[idx].isChecked = checked
+        }
+    }
+
     func setAllChecked(_ checked: Bool) {
         for idx in workingChanges.indices {
             workingChanges[idx].isChecked = checked
+        }
+    }
+
+    func setAmend(_ enabled: Bool) {
+        isAmend = enabled
+        guard enabled,
+              let repo = activeRepo,
+              repo.isGitRepo,
+              commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let repoPath = repo.path
+        Task {
+            if let latest = await git.latestCommitMessage(at: repoPath),
+               activeRepoID == repoPath,
+               isAmend,
+               commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                commitMessage = latest
+            }
         }
     }
 
@@ -494,7 +951,7 @@ final class AppState {
         }
 
         isGeneratingCommitMessage = true
-        errorMessage = nil
+        clearError()
         statusBanner = "正在生成提交信息..."
 
         generateMessageTask = Task { [weak self] in
@@ -520,11 +977,11 @@ final class AppState {
                 self.commitMessage = generated
                 self.statusBanner = "已生成提交信息"
             } catch is CancellationError {
-                // Cancellation status is handled by cancelGenerateCommitMessage() / repo switch.
+                // Handled by cancelGenerateCommitMessage() / repo switch.
             } catch {
                 guard self.activeRepoID == repoID else { return }
                 self.statusBanner = nil
-                self.errorMessage = error.localizedDescription
+                self.reportError(error, title: "生成提交信息失败")
             }
         }
     }
@@ -542,9 +999,9 @@ final class AppState {
             commitMessage = ""
             isAmend = false
             statusBanner = "提交成功"
-            await refreshActiveRepo()
+            await refreshActiveRepo(forceReloadLog: true)
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error, title: "提交失败")
         }
     }
 
@@ -552,10 +1009,13 @@ final class AppState {
         guard let repo = activeRepo else { return }
         do {
             try await git.revertFile(at: repo.path, file: file)
+            if case let .workingFile(openFile) = diffTarget, openFile.path == file.path {
+                closeDiff()
+            }
             statusBanner = "已回滚 \(file.path)"
-            await refreshActiveRepo()
+            await refreshActiveRepo(forceReloadLog: false)
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error, title: "回滚文件失败")
         }
     }
 
@@ -564,90 +1024,152 @@ final class AppState {
         do {
             try await git.applyReversePatch(at: repo.path, patch: hunk.rawPatch)
             statusBanner = "已回滚代码块 \(hunk.summary)"
-            await refreshActiveRepo()
+            await refreshActiveRepo(forceReloadLog: false)
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error, title: "回滚代码块失败")
         }
     }
 
     // MARK: - Diff & Log Selection
 
-    func openWorkingDiff(for file: FileChange) async {
+    func openWorkingDiff(
+        for file: FileChange,
+        preferredMode: DiffDisplayMode? = nil,
+        forcePreview: Bool = false
+    ) async {
         guard let repo = activeRepo else { return }
+        let repoPath = repo.path
+        diffLoadTask?.cancel()
         diffTarget = .workingFile(file)
-        do {
-            let result = try await git.workingDiff(
-                at: repo.path,
-                filePath: file.path,
-                isUntracked: file.status == .untracked
-            )
-            let parsed = DiffParser.buildSideBySide(
-                leftContent: result.headContent,
-                rightContent: result.workingContent,
-                unifiedDiff: result.unifiedDiff
-            )
-            diffResult = parsed
-            editedRightContent = parsed.rightContent
-            hasUnsavedDiffEdits = false
-        } catch {
-            errorMessage = error.localizedDescription
+        if let preferredMode {
+            diffDisplayMode = preferredMode
         }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let parsed = try await self.git.workingDiff(
+                    at: repoPath,
+                    filePath: file.path,
+                    status: file.status,
+                    forcePreview: forcePreview
+                )
+                guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
+                self.diffResult = parsed
+                self.editedRightContent = parsed.rightContent
+                self.hasUnsavedDiffEdits = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.reportError(error, title: "加载 Diff 失败")
+            }
+        }
+        diffLoadTask = task
+        await task.value
     }
 
     func selectCommit(hash: String) async {
         guard let repo = activeRepo else { return }
+        let repoPath = repo.path
         selectedCommitID = hash
-        do {
-            commitFiles = try await git.commitFiles(at: repo.path, commitHash: hash)
-            if let first = commitFiles.first {
-                await openCommitDiff(commitHash: hash, file: first)
-            } else {
-                diffTarget = nil
-                diffResult = nil
+        commitDetailTask?.cancel()
+        isLoadingCommitDetail = true
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                async let filesTask = self.git.commitFiles(at: repoPath, commitHash: hash)
+                async let detailTask = self.git.commitDetail(at: repoPath, commitHash: hash)
+                let (files, detail) = try await (filesTask, detailTask)
+                guard !Task.isCancelled, self.activeRepoID == repoPath, self.selectedCommitID == hash else { return }
+                self.commitFiles = files
+                self.selectedCommitDetail = detail
+                self.isLoadingCommitDetail = false
+                if let first = files.first {
+                    await self.openCommitDiff(commitHash: hash, file: first)
+                } else {
+                    self.closeDiff()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLoadingCommitDetail = false
+                self.reportError(error, title: "加载提交详情失败")
             }
-        } catch {
-            errorMessage = error.localizedDescription
         }
+        commitDetailTask = task
+        await task.value
     }
 
-    func openCommitDiff(commitHash: String, file: FileChange) async {
+    func openCommitDiff(commitHash: String, file: FileChange, forcePreview: Bool = false) async {
         guard let repo = activeRepo else { return }
+        let repoPath = repo.path
+        diffLoadTask?.cancel()
         diffTarget = .commitFile(commitHash: commitHash, file: file)
-        do {
-            let result = try await git.commitFileDiff(
-                at: repo.path,
-                commitHash: commitHash,
-                filePath: file.path
-            )
-            let parsed = DiffParser.buildSideBySide(
-                leftContent: result.parentContent,
-                rightContent: result.commitContent,
-                unifiedDiff: result.unifiedDiff
-            )
-            diffResult = parsed
-            editedRightContent = parsed.rightContent
-            hasUnsavedDiffEdits = false
-        } catch {
-            errorMessage = error.localizedDescription
+        if diffDisplayMode == .sourceOnly {
+            diffDisplayMode = .sideBySide
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let parsed = try await self.git.commitFileDiff(
+                    at: repoPath,
+                    commitHash: commitHash,
+                    filePath: file.path,
+                    oldPath: file.oldPath,
+                    forcePreview: forcePreview
+                )
+                guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
+                self.diffResult = parsed
+                self.editedRightContent = parsed.rightContent
+                self.hasUnsavedDiffEdits = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.reportError(error, title: "加载历史 Diff 失败")
+            }
+        }
+        diffLoadTask = task
+        await task.value
+    }
+
+    func forcePreviewCurrentDiff() async {
+        guard let target = diffTarget else { return }
+        switch target {
+        case let .workingFile(file):
+            await openWorkingDiff(for: file, forcePreview: true)
+        case let .commitFile(commitHash, file):
+            await openCommitDiff(commitHash: commitHash, file: file, forcePreview: true)
         }
     }
 
     func updateEditedRightContent(_ newText: String) {
+        guard let result = diffResult,
+              result.guardReason == nil,
+              !result.isTruncatedPreview,
+              !result.isNonUTF8 else { return }
         editedRightContent = newText
-        hasUnsavedDiffEdits = (newText != diffResult?.rightContent)
+        hasUnsavedDiffEdits = (newText != result.rightContent)
     }
 
-    func saveEditedRightContent() async {
+    @discardableResult
+    func saveEditedRightContent() async -> Bool {
         guard let repo = activeRepo,
-              case let .workingFile(file) = diffTarget else { return }
+              case let .workingFile(file) = diffTarget,
+              let result = diffResult,
+              result.guardReason == nil,
+              !result.isTruncatedPreview,
+              !result.isNonUTF8 else { return false }
         let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(file.path)
         do {
+            // Suppress self-triggered FSEvents working-tree refresh for 800ms
+            suppressFileWatcherUntil = Date().addingTimeInterval(0.8)
             try editedRightContent.write(to: fileURL, atomically: true, encoding: .utf8)
             hasUnsavedDiffEdits = false
             statusBanner = "已保存 \(file.path)"
-            await refreshActiveRepo()
+            await refreshWorkingStatusOnly()
+            return true
         } catch {
-            errorMessage = "保存文件失败: \(error.localizedDescription)"
+            reportError(error, title: "保存文件失败")
+            return false
         }
     }
 }

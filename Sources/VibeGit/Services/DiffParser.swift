@@ -39,7 +39,7 @@ enum DiffParser {
             currentParsedLines = []
         }
 
-        for line in rawLines {
+        for (index, line) in rawLines.enumerated() {
             if line.hasPrefix("diff --git") ||
                 line.hasPrefix("index ") ||
                 line.hasPrefix("--- ") ||
@@ -68,8 +68,7 @@ enum DiffParser {
             guard currentHeader != nil else { continue }
 
             // Avoid trailing empty split artifact at EOF
-            if line.isEmpty && rawLines.last == "" {
-                // Keep empty context lines inside hunk if prefixed; bare "" at very end is EOF split
+            if line.isEmpty && index == rawLines.count - 1 {
                 continue
             }
 
@@ -117,7 +116,10 @@ enum DiffParser {
     static func buildSideBySide(
         leftContent: String,
         rightContent: String,
-        unifiedDiff: String
+        unifiedDiff: String,
+        isTruncatedPreview: Bool = false,
+        fileSizeBytes: Int = 0,
+        detectedEncodingName: String? = nil
     ) -> DiffSideResult {
         let hunks = parseHunks(from: unifiedDiff)
         var leftHighlights: [Int: SideLineHighlight] = [:]
@@ -125,9 +127,15 @@ enum DiffParser {
 
         if hunks.isEmpty && leftContent.isEmpty && !rightContent.isEmpty {
             // Untracked or newly added file without unified diff
-            let rightLineCount = max(1, rightContent.components(separatedBy: "\n").count)
+            let rightLineCount = countDisplayLines(in: rightContent)
             for lineNum in 1...rightLineCount {
                 rightHighlights[lineNum] = .added
+            }
+        } else if hunks.isEmpty && !leftContent.isEmpty && rightContent.isEmpty {
+            // Deleted file without unified diff
+            let leftLineCount = countDisplayLines(in: leftContent)
+            for lineNum in 1...leftLineCount {
+                leftHighlights[lineNum] = .deleted
             }
         } else {
             for hunk in hunks {
@@ -152,14 +160,39 @@ enum DiffParser {
             }
         }
 
+        var effectiveUnified = unifiedDiff
+        if effectiveUnified.isEmpty && leftContent.isEmpty && !rightContent.isEmpty {
+            let lines = rightContent.components(separatedBy: "\n")
+            let body = lines.map { "+\($0)" }.joined(separator: "\n")
+            effectiveUnified = "@@ -0,0 +1,\(lines.count) @@\n\(body)"
+        } else if effectiveUnified.isEmpty && !leftContent.isEmpty && rightContent.isEmpty {
+            let lines = leftContent.components(separatedBy: "\n")
+            let body = lines.map { "-\($0)" }.joined(separator: "\n")
+            effectiveUnified = "@@ -1,\(lines.count) +0,0 @@\n\(body)"
+        }
+
         return DiffSideResult(
             leftContent: leftContent,
             rightContent: rightContent,
             leftHighlights: leftHighlights,
             rightHighlights: rightHighlights,
             sideLines: [],
-            hunks: hunks
+            hunks: hunks,
+            unifiedDiff: effectiveUnified,
+            guardReason: nil,
+            isTruncatedPreview: isTruncatedPreview,
+            fileSizeBytes: fileSizeBytes,
+            detectedEncodingName: detectedEncodingName
         )
+    }
+
+    private static func countDisplayLines(in text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var lines = text.components(separatedBy: "\n")
+        if lines.last == "" && lines.count > 1 {
+            lines.removeLast()
+        }
+        return max(1, lines.count)
     }
 
     private static func parseHunkHeader(_ header: String) -> (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int) {

@@ -1,0 +1,423 @@
+import SwiftUI
+import AppKit
+
+struct TopBarView: View {
+    @Environment(AppState.self) private var appState
+    @State private var showBranchPopover = false
+
+    var body: some View {
+        @Bindable var state = appState
+
+        HStack(spacing: 10) {
+            if let repo = appState.activeRepo {
+                Label(repo.name, systemImage: "folder.fill")
+                    .font(.headline)
+                    .lineLimit(1)
+
+                // Interactive Branch Selector Badge
+                Button {
+                    if repo.isGitRepo {
+                        showBranchPopover.toggle()
+                        Task { await appState.loadBranches() }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: repo.isGitRepo ? "arrow.triangle.branch" : "exclamationmark.triangle")
+                            .font(.caption)
+                        Text(repo.branch)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .lineLimit(1)
+                        if repo.isGitRepo {
+                            if repo.aheadBehind.ahead > 0 || repo.aheadBehind.behind > 0 {
+                                HStack(spacing: 3) {
+                                    if repo.aheadBehind.ahead > 0 {
+                                        Text("↑\(repo.aheadBehind.ahead)")
+                                            .foregroundStyle(.green)
+                                    }
+                                    if repo.aheadBehind.behind > 0 {
+                                        Text("↓\(repo.aheadBehind.behind)")
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((repo.isGitRepo ? Color.accentColor : Color.orange).opacity(0.14))
+                    .foregroundStyle(repo.isGitRepo ? Color.primary : Color.orange)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help(repo.isGitRepo ? "点击切换或新建分支" : "尚未初始化 Git")
+                .popover(isPresented: $showBranchPopover, arrowEdge: .bottom) {
+                    BranchPopoverView(isPresented: $showBranchPopover)
+                        .environment(appState)
+                }
+
+                // Compact Fetch / Pull / Push Controls
+                if repo.isGitRepo {
+                    HStack(spacing: 2) {
+                        Button {
+                            Task { await appState.fetchActiveRepo() }
+                        } label: {
+                            Label("Fetch", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help("git fetch --all --prune")
+
+                        Button {
+                            Task { await appState.pullActiveRepo() }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.down")
+                                Text(repo.aheadBehind.behind > 0 ? "Pull (\(repo.aheadBehind.behind))" : "Pull")
+                            }
+                            .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help("git pull")
+
+                        Button {
+                            Task { await appState.pushActiveRepo() }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.up")
+                                Text(repo.aheadBehind.ahead > 0 ? "Push (\(repo.aheadBehind.ahead))" : "Push")
+                            }
+                            .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help("git push")
+                    }
+                }
+            } else {
+                Text("未选择 Git 仓库")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let banner = appState.statusBanner {
+                Text(banner)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+            }
+
+            if let error = appState.errorMessage {
+                Button {
+                    appState.showErrorDetailSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                        Text(error)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text("详情")
+                            .font(.caption2.weight(.semibold))
+                            .underline()
+                    }
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.red.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("点击查看完整错误输出 (stderr)")
+            }
+
+            Spacer()
+
+            // Performance Probe Metrics
+            HStack(spacing: 8) {
+                MetricBadge(
+                    label: "内存",
+                    value: String(format: "%.1f MB", appState.perfMetrics.memoryMB),
+                    color: appState.perfMetrics.memoryMB < 120 ? .green : (appState.perfMetrics.memoryMB < 150 ? .orange : .red)
+                )
+                MetricBadge(
+                    label: "Status",
+                    value: String(format: "%.0f ms", appState.perfMetrics.statusDurationMs),
+                    color: .blue
+                )
+                MetricBadge(
+                    label: "Log(\(appState.perfMetrics.logCount))",
+                    value: String(format: "%.0f ms", appState.perfMetrics.logDurationMs),
+                    color: .purple
+                )
+            }
+
+            Button {
+                appState.openRepoPicker()
+            } label: {
+                Label("添加仓库", systemImage: "plus")
+                    .font(.caption)
+            }
+            .controlSize(.small)
+
+            Button {
+                Task { await appState.refreshActiveRepo(forceReloadLog: true) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .controlSize(.small)
+            .help("刷新当前仓库 (⌘R)")
+            .disabled(appState.isLoading)
+
+            Button {
+                appState.refreshInstalledEditors()
+                appState.showAISettingsSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .controlSize(.small)
+            .help("设置（外部编辑器与 AI 提交信息）")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $state.showErrorDetailSheet) {
+            if let info = appState.errorInfo {
+                ErrorDetailSheet(info: info) {
+                    appState.clearError()
+                }
+            }
+        }
+    }
+}
+
+private struct MetricBadge: View {
+    let label: String
+    let value: String
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(color.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+private struct BranchPopoverView: View {
+    @Environment(AppState.self) private var appState
+    @Binding var isPresented: Bool
+
+    @State private var searchText: String = ""
+    @State private var newBranchName: String = ""
+    @State private var isCreatingBranch: Bool = false
+
+    private var localBranches: [BranchInfo] {
+        filterBranches(appState.branches.filter { !$0.isRemote })
+    }
+
+    private var remoteBranches: [BranchInfo] {
+        filterBranches(appState.branches.filter(\.isRemote))
+    }
+
+    private func filterBranches(_ list: [BranchInfo]) -> [BranchInfo] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return list }
+        return list.filter { $0.name.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("分支管理")
+                    .font(.headline)
+                Spacer()
+                if appState.isBranchLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            TextField("搜索本地 / 远程分支...", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+
+            // Create new branch inline
+            HStack(spacing: 6) {
+                TextField("基于当前分支新建分支...", text: $newBranchName)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit {
+                        submitNewBranch()
+                    }
+                Button("新建") {
+                    submitNewBranch()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(newBranchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreatingBranch)
+            }
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if !localBranches.isEmpty {
+                        Text("本地分支 (\(localBranches.count))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                            .padding(.bottom, 2)
+
+                        ForEach(localBranches) { branch in
+                            branchRow(branch)
+                        }
+                    }
+
+                    if !remoteBranches.isEmpty {
+                        Text("远程分支 (\(remoteBranches.count))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+                            .padding(.bottom, 2)
+
+                        ForEach(remoteBranches) { branch in
+                            branchRow(branch)
+                        }
+                    }
+
+                    if localBranches.isEmpty && remoteBranches.isEmpty {
+                        Text("无匹配分支")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(12)
+        .frame(width: 310)
+    }
+
+    @ViewBuilder
+    private func branchRow(_ branch: BranchInfo) -> some View {
+        Button {
+            guard !branch.isCurrent else {
+                isPresented = false
+                return
+            }
+            isPresented = false
+            appState.requestNavigationWithUnsavedGuard {
+                await appState.switchBranch(branch)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: branch.isCurrent ? "checkmark.circle.fill" : (branch.isRemote ? "cloud" : "arrow.triangle.branch"))
+                    .font(.caption)
+                    .foregroundStyle(branch.isCurrent ? Color.accentColor : Color.secondary)
+                    .frame(width: 14)
+
+                Text(branch.name)
+                    .font(.system(size: 12, weight: branch.isCurrent ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer()
+
+                if let upstream = branch.upstream {
+                    Text(upstream)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(branch.isCurrent ? Color.accentColor.opacity(0.12) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func submitNewBranch() {
+        let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        isPresented = false
+        appState.requestNavigationWithUnsavedGuard {
+            isCreatingBranch = true
+            let ok = await appState.createBranch(name: name)
+            isCreatingBranch = false
+            if ok {
+                newBranchName = ""
+            }
+        }
+    }
+}
+
+private struct ErrorDetailSheet: View {
+    let info: RepoErrorInfo
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(info.title, systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.red)
+                Spacer()
+                Button("复制错误详情") {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(info.detail, forType: .string)
+                }
+                .controlSize(.small)
+            }
+
+            ScrollView {
+                Text(info.detail)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+            )
+            .frame(minHeight: 160, maxHeight: 340)
+
+            HStack {
+                Spacer()
+                Button("关闭") {
+                    onDismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 540)
+    }
+}

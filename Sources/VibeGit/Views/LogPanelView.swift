@@ -1,0 +1,180 @@
+import SwiftUI
+
+struct LogPanelView: View {
+    @Environment(AppState.self) private var appState
+    @State private var commitFilesViewMode: FileListViewMode = .tree
+
+    private var selectedCommitFilePath: String? {
+        if case let .commitFile(_, file) = appState.diffTarget {
+            return file.path
+        }
+        return nil
+    }
+
+    var body: some View {
+        @Bindable var state = appState
+
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Git 日志")
+                    .font(.caption.weight(.semibold))
+
+                TextField("筛选提交信息 / 哈希 / 作者...", text: $state.logSearchText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit {
+                        Task { await appState.searchFullHistory() }
+                    }
+
+                if !appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("搜全量历史") {
+                        Task { await appState.searchFullHistory() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .help("使用 git log --grep 在完整历史中按需搜索")
+                }
+
+                if appState.isFullHistorySearchActive {
+                    Button {
+                        Task { await appState.clearFullHistorySearch() }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("清除全量历史搜索")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            HSplitView {
+                // Left: Paginated Commit Table
+                VStack(spacing: 0) {
+                    CommitLogTableView(
+                        commits: appState.filteredCommits,
+                        selectedCommitID: appState.selectedCommitID,
+                        selectionSyncToken: appState.selectionSyncToken,
+                        onSelectCommit: { hash in
+                            appState.requestNavigationWithUnsavedGuard {
+                                await appState.selectCommit(hash: hash)
+                            }
+                        },
+                        onNearBottom: {
+                            Task { await appState.loadMoreCommits() }
+                        }
+                    )
+
+                    if appState.isLoadingMoreCommits || appState.hasMoreCommits {
+                        Divider()
+                        HStack(spacing: 6) {
+                            if appState.isLoadingMoreCommits {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("正在加载更多提交...")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("已加载 \(appState.commits.count) 条提交")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("加载更多") {
+                                    Task { await appState.loadMoreCommits() }
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                    }
+                }
+                .frame(minWidth: 250, idealWidth: 320)
+
+                // Right: Commit Detail (top) + Commit Changed Files Tree (bottom)
+                VSplitView {
+                    CommitDetailView(
+                        detail: appState.selectedCommitDetail,
+                        isLoading: appState.isLoadingCommitDetail
+                    )
+                    .frame(minHeight: 100, idealHeight: 145)
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text("变更文件 (\(appState.commitFiles.count))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("", selection: $commitFilesViewMode) {
+                                ForEach(FileListViewMode.allCases, id: \.self) { mode in
+                                    Image(systemName: mode.systemImage)
+                                        .help(mode.helpText)
+                                        .tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.mini)
+                            .frame(width: 52)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(nsColor: .controlBackgroundColor))
+
+                        Divider()
+
+                        if appState.commitFiles.isEmpty {
+                            VStack {
+                                Spacer()
+                                Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(nsColor: .textBackgroundColor))
+                        } else {
+                            ChangeFileTreeView(
+                                files: appState.commitFiles,
+                                viewMode: commitFilesViewMode,
+                                isWorkingTree: false,
+                                selectedFilePath: selectedCommitFilePath,
+                                installedEditors: appState.installedEditors,
+                                defaultEditorName: appState.defaultExternalEditor.name,
+                                onSelectFile: { file in
+                                    if let hash = appState.selectedCommitID {
+                                        appState.requestNavigationWithUnsavedGuard {
+                                            await appState.openCommitDiff(commitHash: hash, file: file)
+                                        }
+                                    }
+                                },
+                                onDoubleClickFile: { file in
+                                    appState.openWorkingCopyFromHistory(file: file)
+                                },
+                                onOpenInBuiltInEditor: { file in
+                                    appState.openWorkingCopyFromHistory(file: file)
+                                },
+                                onOpenInExternalEditor: { file, editor in
+                                    appState.openInExternalEditor(relativePath: file.path, editor: editor)
+                                },
+                                onRevealInFinder: { file in
+                                    appState.revealInFinder(relativePath: file.path)
+                                },
+                                onOpenWorkingCopy: { file in
+                                    appState.openWorkingCopyFromHistory(file: file)
+                                }
+                            )
+                        }
+                    }
+                    .frame(minHeight: 90, idealHeight: 155)
+                }
+                .frame(minWidth: 180, idealWidth: 230, maxWidth: 360)
+            }
+        }
+    }
+}

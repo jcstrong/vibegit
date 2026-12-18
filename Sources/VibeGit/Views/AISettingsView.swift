@@ -12,10 +12,13 @@ struct AISettingsView: View {
     @State private var useConventionalCommits: Bool = true
     @State private var customPrompt: String = ""
 
+    @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
+    @State private var doubleClickExternal: Bool = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("AI 提交信息设置", systemImage: "sparkles")
+                Label("VibeGit 设置", systemImage: "gearshape")
                     .font(.headline)
                 Spacer()
                 HStack(spacing: 6) {
@@ -38,44 +41,56 @@ struct AISettingsView: View {
             }
 
             Form {
-                TextField("Base URL", text: $baseURL, prompt: Text("https://api.openai.com/v1"))
-                    .textFieldStyle(.roundedBorder)
-
-                TextField("Model", text: $model, prompt: Text("gpt-4o-mini"))
-                    .textFieldStyle(.roundedBorder)
-
-                HStack {
-                    if showAPIKey {
-                        TextField("API Key", text: $apiKey, prompt: Text("sk-..."))
-                            .textFieldStyle(.roundedBorder)
-                    } else {
-                        SecureField("API Key", text: $apiKey, prompt: Text("sk-..."))
-                            .textFieldStyle(.roundedBorder)
+                Section("外部编辑器") {
+                    Picker("默认外部编辑器", selection: $selectedEditorID) {
+                        ForEach(appState.installedEditors) { editor in
+                            Text(editor.name).tag(editor.id)
+                        }
                     }
-                    Button {
-                        showAPIKey.toggle()
-                    } label: {
-                        Image(systemName: showAPIKey ? "eye.slash" : "eye")
-                    }
-                    .buttonStyle(.borderless)
-                    .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+
+                    Toggle("双击工作区文件直接用外部编辑器打开（关闭则切至内置源码编辑）", isOn: $doubleClickExternal)
                 }
 
-                Text("本地 Ollama 接口可留空 API Key；未填写时也会自动回退读取环境变量 OPENAI_API_KEY。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Section("AI 提交信息生成") {
+                    TextField("Base URL", text: $baseURL, prompt: Text("https://api.openai.com/v1"))
+                        .textFieldStyle(.roundedBorder)
 
-                Picker("生成语言", selection: $language) {
-                    ForEach(CommitMessageLanguage.allCases) { item in
-                        Text(item.displayName).tag(item)
+                    TextField("Model", text: $model, prompt: Text("gpt-4o-mini"))
+                        .textFieldStyle(.roundedBorder)
+
+                    HStack {
+                        if showAPIKey {
+                            TextField("API Key", text: $apiKey, prompt: Text("sk-..."))
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("API Key", text: $apiKey, prompt: Text("sk-..."))
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Button {
+                            showAPIKey.toggle()
+                        } label: {
+                            Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
                     }
+
+                    Text("本地 Ollama 接口可留空 API Key；未填写时也会自动回退读取环境变量 OPENAI_API_KEY。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Picker("生成语言", selection: $language) {
+                        ForEach(CommitMessageLanguage.allCases) { item in
+                            Text(item.displayName).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("遵循 Conventional Commits 规范 (feat/fix/...)", isOn: $useConventionalCommits)
+
+                    TextField("附加提示词（可选）", text: $customPrompt, prompt: Text("例如：控制在 50 字以内"))
+                        .textFieldStyle(.roundedBorder)
                 }
-                .pickerStyle(.segmented)
-
-                Toggle("遵循 Conventional Commits 规范 (feat/fix/...)", isOn: $useConventionalCommits)
-
-                TextField("附加提示词（可选）", text: $customPrompt, prompt: Text("例如：控制在 50 字以内"))
-                    .textFieldStyle(.roundedBorder)
             }
             .formStyle(.grouped)
 
@@ -96,6 +111,10 @@ struct AISettingsView: View {
                         customPrompt: customPrompt
                     )
                     appState.saveAIConfig(updated)
+                    appState.saveExternalEditorSettings(
+                        editorID: selectedEditorID,
+                        doubleClickExternal: doubleClickExternal
+                    )
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -103,7 +122,7 @@ struct AISettingsView: View {
             }
         }
         .padding(16)
-        .frame(width: 480)
+        .frame(width: 520)
         .onAppear {
             let current = appState.aiConfig
             baseURL = current.baseURL
@@ -112,6 +131,9 @@ struct AISettingsView: View {
             language = current.language
             useConventionalCommits = current.useConventionalCommits
             customPrompt = current.customPrompt
+
+            selectedEditorID = appState.defaultExternalEditorID
+            doubleClickExternal = appState.doubleClickOpensExternal
         }
     }
 }

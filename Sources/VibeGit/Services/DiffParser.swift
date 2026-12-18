@@ -152,33 +152,12 @@ enum DiffParser {
             }
         }
 
-        let leftLines = leftContent.components(separatedBy: "\n")
-        let rightLines = rightContent.components(separatedBy: "\n")
-        let maxCount = max(leftLines.count, rightLines.count)
-        var sideLines: [DiffSideLine] = []
-        sideLines.reserveCapacity(maxCount)
-
-        for idx in 0..<maxCount {
-            let lineNum = idx + 1
-            let lText = idx < leftLines.count ? leftLines[idx] : ""
-            let rText = idx < rightLines.count ? rightLines[idx] : ""
-            let kind = rightHighlights[lineNum] ?? leftHighlights[lineNum] ?? .unchanged
-            sideLines.append(DiffSideLine(
-                id: lineNum,
-                leftLineNumber: idx < leftLines.count ? lineNum : nil,
-                leftText: lText,
-                rightLineNumber: idx < rightLines.count ? lineNum : nil,
-                rightText: rText,
-                kind: kind
-            ))
-        }
-
         return DiffSideResult(
             leftContent: leftContent,
             rightContent: rightContent,
             leftHighlights: leftHighlights,
             rightHighlights: rightHighlights,
-            sideLines: sideLines,
+            sideLines: [],
             hunks: hunks
         )
     }

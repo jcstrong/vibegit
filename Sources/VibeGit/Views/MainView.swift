@@ -83,7 +83,7 @@ private struct TopProbeBar: View {
                 MetricBadge(
                     label: "内存",
                     value: String(format: "%.1f MB", appState.perfMetrics.memoryMB),
-                    color: appState.perfMetrics.memoryMB < 150 ? .green : .orange
+                    color: appState.perfMetrics.memoryMB < 100 ? .green : .orange
                 )
                 MetricBadge(
                     label: "Status",
@@ -309,6 +309,8 @@ private struct CommitPanelView: View {
                             .foregroundStyle(statusColor(file.status))
                             .frame(width: 14)
 
+                        FileIconView(path: file.path)
+
                         Text(file.path)
                             .font(.system(size: 12))
                             .lineLimit(1)
@@ -450,6 +452,7 @@ private struct LogPanelView: View {
                             Text(file.status.label)
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                            FileIconView(path: file.path)
                             Text(file.path)
                                 .font(.system(size: 11))
                                 .lineLimit(1)
@@ -474,15 +477,31 @@ private struct LogPanelView: View {
 
 private struct DiffWorkspaceView: View {
     @Environment(AppState.self) private var appState
+    @State private var currentHunkIndex: Int = 0
+    @State private var scrollToken: Int = 0
+    @State private var scrollTarget: SideBySideDiffScrollTarget?
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if let target = appState.diffTarget {
+                    let descriptor = FileTypeIcon.descriptor(for: target.filePath)
+                    FileIconView(path: target.filePath)
+
                     Text(target.filePath)
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
+
+                    if descriptor.language != .plain {
+                        Text(descriptor.language.displayName)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
 
                     Text(target.isEditable ? "右侧可编辑工作区" : "历史只读对比")
                         .font(.caption2)
@@ -491,6 +510,24 @@ private struct DiffWorkspaceView: View {
                         .padding(.vertical, 2)
                         .background(Color.secondary.opacity(0.12))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                    if let result = appState.diffResult {
+                        let stats = diffStats(for: result)
+                        if stats.added > 0 || stats.deleted > 0 {
+                            HStack(spacing: 4) {
+                                if stats.added > 0 {
+                                    Text("+\(stats.added)")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.green)
+                                }
+                                if stats.deleted > 0 {
+                                    Text("-\(stats.deleted)")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                    }
                 } else {
                     Text("Diff 对比视图")
                         .font(.caption)
@@ -498,6 +535,33 @@ private struct DiffWorkspaceView: View {
                 }
 
                 Spacer()
+
+                if let result = appState.diffResult, !result.hunks.isEmpty {
+                    HStack(spacing: 2) {
+                        Button {
+                            jumpToHunk(offset: -1, in: result.hunks)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .help("上一个差异块")
+
+                        Text("\(min(currentHunkIndex + 1, result.hunks.count))/\(result.hunks.count)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 26)
+
+                        Button {
+                            jumpToHunk(offset: 1, in: result.hunks)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .help("下一个差异块")
+                    }
+                }
 
                 if let result = appState.diffResult, !result.hunks.isEmpty,
                    case .workingFile = appState.diffTarget {
@@ -517,6 +581,8 @@ private struct DiffWorkspaceView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .help("保存右侧修改 (⌘S)")
                 }
             }
             .padding(.horizontal, 10)
@@ -555,9 +621,15 @@ private struct DiffWorkspaceView: View {
             } else if let result = appState.diffResult, let target = appState.diffTarget {
                 SideBySideDiffView(
                     diffResult: result,
-                    isEditable: target.isEditable
+                    filePath: target.filePath,
+                    isEditable: target.isEditable,
+                    scrollTarget: scrollTarget
                 ) { updatedText in
                     appState.updateEditedRightContent(updatedText)
+                }
+                .onChange(of: appState.diffTarget) { _, _ in
+                    currentHunkIndex = 0
+                    scrollTarget = nil
                 }
             } else {
                 VStack(spacing: 8) {
@@ -573,5 +645,32 @@ private struct DiffWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private func diffStats(for result: DiffSideResult) -> (added: Int, deleted: Int) {
+        if result.hunks.isEmpty {
+            return (result.rightHighlights.count, result.leftHighlights.count)
+        }
+        var added = 0
+        var deleted = 0
+        for hunk in result.hunks {
+            for line in hunk.lines {
+                switch line.kind {
+                case .added: added += 1
+                case .deleted: deleted += 1
+                case .context: break
+                }
+            }
+        }
+        return (added, deleted)
+    }
+
+    private func jumpToHunk(offset: Int, in hunks: [DiffHunk]) {
+        guard !hunks.isEmpty else { return }
+        let nextIndex = (currentHunkIndex + offset + hunks.count) % hunks.count
+        currentHunkIndex = nextIndex
+        scrollToken += 1
+        let targetLine = max(1, hunks[nextIndex].newStart)
+        scrollTarget = SideBySideDiffScrollTarget(line: targetLine, token: scrollToken)
     }
 }

@@ -275,6 +275,63 @@ struct VibeGitTests {
         #expect(state.editedRightContent == "user-unsaved-edit\n")
     }
 
+    @Test("FileTypeIcon recognizes common source, config, and special filenames")
+    func fileTypeIconRecognition() {
+        #expect(FileTypeIcon.descriptor(for: "Sources/App.swift").language == .swift)
+        #expect(FileTypeIcon.descriptor(for: "web/index.tsx").language == .typescript)
+        #expect(FileTypeIcon.descriptor(for: "scripts/train.py").language == .python)
+        #expect(FileTypeIcon.descriptor(for: "package.json").language == .json)
+        #expect(FileTypeIcon.descriptor(for: "README.md").language == .markdown)
+        #expect(FileTypeIcon.descriptor(for: "Dockerfile").symbolName == "shippingbox.fill")
+        #expect(FileTypeIcon.descriptor(for: "package-lock.json").symbolName == "lock.doc.fill")
+        #expect(FileTypeIcon.descriptor(for: "unknown.bin").language == .plain)
+    }
+
+    @Test("SyntaxHighlighter tokenizes Swift, JSON, Markdown and skips >250KB files")
+    func syntaxHighlighterTokenizationAndSizeGuard() {
+        let swiftCode = """
+        // Comment
+        struct Demo {
+            let count = 42
+            let title = "hello"
+        }
+        """
+        let swiftTokens = SyntaxHighlighter.tokenize(text: swiftCode, language: .swift)
+        #expect(swiftTokens.contains { $0.kind == .comment })
+        #expect(swiftTokens.contains { $0.kind == .keyword })
+        #expect(swiftTokens.contains { $0.kind == .number })
+        #expect(swiftTokens.contains { $0.kind == .string })
+
+        let jsonText = #"{"enabled": true, "count": 10}"#
+        let jsonTokens = SyntaxHighlighter.tokenize(text: jsonText, language: .json)
+        #expect(jsonTokens.contains { $0.kind == .property })
+        #expect(jsonTokens.contains { $0.kind == .keyword })
+        #expect(jsonTokens.contains { $0.kind == .number })
+
+        let mdText = "# Heading\nUse `code` here\n"
+        let mdTokens = SyntaxHighlighter.tokenize(text: mdText, language: .markdown)
+        #expect(mdTokens.contains { $0.kind == .heading })
+        #expect(mdTokens.contains { $0.kind == .string })
+
+        let oversized = String(repeating: "let x = 1\n", count: 30_000)
+        #expect(oversized.utf8.count > SyntaxHighlighter.maxHighlightBytes)
+        #expect(SyntaxHighlighter.tokenize(text: oversized, language: .swift).isEmpty)
+    }
+
+    @Test("DiffParser, FileTypeIcon, and SyntaxHighlighter stay well under 100 MB footprint")
+    func memoryBudgetUnder100MB() {
+        let sampleLeft = String(repeating: "let oldValue = 123 // old\n", count: 400)
+        let sampleRight = String(repeating: "let newValue = 456 // new\n", count: 400)
+        for idx in 0..<20 {
+            _ = FileTypeIcon.descriptor(for: "Sources/File\(idx).swift")
+            _ = DiffParser.buildSideBySide(leftContent: sampleLeft, rightContent: sampleRight, unifiedDiff: "")
+            _ = SyntaxHighlighter.tokenize(text: sampleRight, language: .swift)
+        }
+        let footprintMB = MemoryMonitor.currentMemoryMB()
+        #expect(footprintMB > 0)
+        #expect(footprintMB < 100.0)
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

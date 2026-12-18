@@ -142,7 +142,10 @@ struct CommitLogTableView: NSViewRepresentable {
                 cell = NSTableCellView()
                 cell.identifier = id
                 let tf = NSTextField(labelWithString: "")
+                tf.usesSingleLineMode = true
+                tf.maximumNumberOfLines = 1
                 tf.lineBreakMode = .byTruncatingTail
+                tf.cell?.truncatesLastVisibleLine = true
                 tf.translatesAutoresizingMaskIntoConstraints = false
                 cell.addSubview(tf)
                 cell.textField = tf
@@ -156,28 +159,11 @@ struct CommitLogTableView: NSViewRepresentable {
             if let tf = cell.textField {
                 switch id.rawValue {
                 case "subject":
-                    if commit.hasBody {
-                        let attr = NSMutableAttributedString(
-                            string: commit.subject + " ",
-                            attributes: [
-                                .font: NSFont.systemFont(ofSize: 12),
-                                .foregroundColor: NSColor.labelColor
-                            ]
-                        )
-                        attr.append(NSAttributedString(
-                            string: "¶",
-                            attributes: [
-                                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                                .foregroundColor: NSColor.controlAccentColor
-                            ]
-                        ))
-                        tf.attributedStringValue = attr
-                    } else {
-                        tf.stringValue = commit.subject
-                        tf.font = .systemFont(ofSize: 12)
-                        tf.textColor = .labelColor
-                    }
+                    tf.stringValue = commit.subject
+                    tf.font = .systemFont(ofSize: 12)
+                    tf.textColor = .labelColor
                     tf.alignment = .left
+                    tf.toolTip = commit.hasBody ? "\(commit.subject)\n（点击查看完整多行提交信息）" : commit.subject
                 case "author":
                     tf.stringValue = commit.author
                     tf.font = .systemFont(ofSize: 11)

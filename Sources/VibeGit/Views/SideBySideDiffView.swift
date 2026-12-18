@@ -70,14 +70,19 @@ struct SideBySideDiffView: NSViewRepresentable {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> NSView {
-        let container = NSView()
-        container.wantsLayer = true
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        CGSize(
+            width: max(proposal.width ?? 600, 200),
+            height: max(proposal.height ?? 400, 120)
+        )
+    }
 
-        let splitView = BalancedDiffSplitView()
+    func makeNSView(context: Context) -> NSView {
+        let container = DiffRootView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+
+        let splitView = BalancedDiffSplitView(frame: container.bounds)
         splitView.isVertical = true
         splitView.dividerStyle = .thin
-        splitView.translatesAutoresizingMaskIntoConstraints = false
 
         let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
 
@@ -96,27 +101,20 @@ struct SideBySideDiffView: NSViewRepresentable {
             editable: false,
             delegate: nil
         )
-        unifiedPane.container.translatesAutoresizingMaskIntoConstraints = false
+        unifiedPane.container.frame = container.bounds
         unifiedPane.container.isHidden = true
 
+        leftPane.container.frame = NSRect(x: 0, y: 0, width: 299, height: 400)
+        rightPane.container.frame = NSRect(x: 300, y: 0, width: 300, height: 400)
         splitView.addArrangedSubview(leftPane.container)
         splitView.addArrangedSubview(rightPane.container)
 
+        container.splitView = splitView
+        container.unifiedContainer = unifiedPane.container
         container.addSubview(splitView)
         container.addSubview(unifiedPane.container)
 
-        NSLayoutConstraint.activate([
-            splitView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            splitView.topAnchor.constraint(equalTo: container.topAnchor),
-            splitView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-
-            unifiedPane.container.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            unifiedPane.container.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            unifiedPane.container.topAnchor.constraint(equalTo: container.topAnchor),
-            unifiedPane.container.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-
+        context.coordinator.lastClearToken = clearToken
         context.coordinator.splitView = splitView
         context.coordinator.leftContainer = leftPane.container
         context.coordinator.rightContainer = rightPane.container
@@ -193,39 +191,14 @@ struct SideBySideDiffView: NSViewRepresentable {
         editable: Bool,
         delegate: NSTextViewDelegate?
     ) -> PaneComponents {
-        let container = EditablePaneContainerView()
-        container.wantsLayer = true
-
-        let headerBar = NSView()
-        headerBar.wantsLayer = true
-        headerBar.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
-        headerBar.translatesAutoresizingMaskIntoConstraints = false
-
-        let headerLabel = NSTextField(labelWithString: title)
-        headerLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        headerLabel.textColor = .secondaryLabelColor
-        headerLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let editableBadge = NSTextField(labelWithString: editable ? "● 可直接编辑" : "只读")
-        editableBadge.font = .systemFont(ofSize: 10, weight: .medium)
-        editableBadge.textColor = editable ? .systemGreen : .tertiaryLabelColor
-        editableBadge.translatesAutoresizingMaskIntoConstraints = false
-
-        let separator = NSBox()
-        separator.boxType = .separator
-        separator.translatesAutoresizingMaskIntoConstraints = false
-
-        headerBar.addSubview(headerLabel)
-        headerBar.addSubview(editableBadge)
-
-        let scrollView = AutoSizingDiffScrollView()
+        let scrollView = AutoSizingDiffScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 377))
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = NSRect(x: 0, y: 0, width: 300, height: 377)
         textView.isEditable = editable
         textView.isSelectable = true
         textView.isRichText = false
@@ -239,11 +212,11 @@ struct SideBySideDiffView: NSViewRepresentable {
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         textView.textContainerInset = NSSize(width: 8, height: 8)
-        textView.minSize = NSSize(width: 200, height: 200)
+        textView.minSize = NSSize(width: 180, height: 180)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
-        textView.autoresizingMask = [.width, .height]
+        textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.delegate = delegate
@@ -255,39 +228,12 @@ struct SideBySideDiffView: NSViewRepresentable {
         scrollView.hasVerticalRuler = true
         scrollView.rulersVisible = true
 
-        container.addSubview(headerBar)
-        container.addSubview(separator)
-        container.addSubview(scrollView)
-
-        NSLayoutConstraint.activate([
-            headerBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            headerBar.topAnchor.constraint(equalTo: container.topAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: 22),
-
-            headerLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 8),
-            headerLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-
-            editableBadge.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -8),
-            editableBadge.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-
-            separator.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            separator.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            separator.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            separator.heightAnchor.constraint(equalToConstant: 1),
-
-            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-
-        container.setEditableAccent(editable)
+        let container = EditablePaneContainerView(title: title, editable: editable, scrollView: scrollView)
 
         return PaneComponents(
             container: container,
-            headerLabel: headerLabel,
-            editableBadge: editableBadge,
+            headerLabel: container.headerLabel,
+            editableBadge: container.editableBadge,
             scrollView: scrollView,
             textView: textView,
             ruler: ruler
@@ -873,7 +819,94 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
 }
 
 @MainActor
+fileprivate final class DiffRootView: NSView {
+    weak var splitView: BalancedDiffSplitView?
+    weak var unifiedContainer: NSView?
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0 && bounds.height > 0 else { return }
+        if let splitView, splitView.frame != bounds {
+            splitView.frame = bounds
+            splitView.scheduleEqualSplitIfNeeded()
+        }
+        if let unifiedContainer, unifiedContainer.frame != bounds {
+            unifiedContainer.frame = bounds
+        }
+    }
+}
+
+@MainActor
 fileprivate final class EditablePaneContainerView: NSView {
+    let headerBar = NSView()
+    let headerLabel: NSTextField
+    let editableBadge: NSTextField
+    let separator = NSBox()
+    let scrollView: AutoSizingDiffScrollView
+
+    override var isFlipped: Bool { true }
+
+    init(title: String, editable: Bool, scrollView: AutoSizingDiffScrollView) {
+        self.headerLabel = NSTextField(labelWithString: title)
+        self.editableBadge = NSTextField(labelWithString: editable ? "● 可直接编辑" : "只读")
+        self.scrollView = scrollView
+        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+
+        wantsLayer = true
+        headerBar.wantsLayer = true
+        headerBar.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
+
+        headerLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        headerLabel.textColor = .secondaryLabelColor
+        headerLabel.usesSingleLineMode = true
+        headerLabel.maximumNumberOfLines = 1
+        headerLabel.lineBreakMode = .byTruncatingTail
+
+        editableBadge.font = .systemFont(ofSize: 10, weight: .medium)
+        editableBadge.textColor = editable ? .systemGreen : .tertiaryLabelColor
+        editableBadge.usesSingleLineMode = true
+        editableBadge.maximumNumberOfLines = 1
+        editableBadge.alignment = .right
+
+        separator.boxType = .separator
+
+        headerBar.addSubview(headerLabel)
+        headerBar.addSubview(editableBadge)
+        addSubview(headerBar)
+        addSubview(separator)
+        addSubview(scrollView)
+        setEditableAccent(editable)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0 && h > 0 else { return }
+
+        let headerHeight: CGFloat = 22
+        let sepHeight: CGFloat = 1
+        headerBar.frame = NSRect(x: 0, y: 0, width: w, height: headerHeight)
+
+        let badgeWidth = min(max(editableBadge.intrinsicContentSize.width + 4, 40), max(40, w * 0.55))
+        let labelWidth = max(0, w - badgeWidth - 20)
+        let labelHeight: CGFloat = 15
+        let labelY = floor((headerHeight - labelHeight) / 2)
+        headerLabel.frame = NSRect(x: 8, y: labelY, width: labelWidth, height: labelHeight)
+        editableBadge.frame = NSRect(x: w - badgeWidth - 8, y: labelY, width: badgeWidth, height: labelHeight)
+
+        separator.frame = NSRect(x: 0, y: headerHeight, width: w, height: sepHeight)
+        scrollView.frame = NSRect(x: 0, y: headerHeight + sepHeight, width: w, height: max(0, h - headerHeight - sepHeight))
+        scrollView.syncDocumentMinSize()
+    }
+
     func setEditableAccent(_ editable: Bool) {
         wantsLayer = true
         layer?.borderWidth = editable ? 1.0 : 0.0

@@ -19,7 +19,8 @@ struct DiffWorkspaceView: View {
                     Text(target.filePath)
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.head)
+                        .layoutPriority(1)
                         .help(target.filePath)
 
                     if appState.hasUnsavedDiffEdits {
@@ -31,6 +32,7 @@ struct DiffWorkspaceView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.red)
                         }
+                        .fixedSize()
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
                         .background(Color.red.opacity(0.12))
@@ -41,6 +43,7 @@ struct DiffWorkspaceView: View {
                         Text(descriptor.language.displayName)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.10))
@@ -51,6 +54,7 @@ struct DiffWorkspaceView: View {
                         Text(encoding)
                             .font(.caption2)
                             .foregroundStyle(.orange)
+                            .fixedSize()
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(Color.orange.opacity(0.12))
@@ -72,6 +76,7 @@ struct DiffWorkspaceView: View {
                                         .foregroundStyle(.red)
                                 }
                             }
+                            .fixedSize()
                         }
                     }
                 } else {

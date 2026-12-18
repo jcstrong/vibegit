@@ -82,6 +82,7 @@ struct RepoSidebarView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color.accentColor, lineWidth: isDropTargeted ? 2 : 0)

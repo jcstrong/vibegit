@@ -1,5 +1,7 @@
 import Foundation
 import CoreFoundation
+import AppKit
+import SwiftUI
 import Testing
 @testable import VibeGit
 
@@ -623,6 +625,95 @@ struct VibeGitTests {
         let footprintMB = MemoryMonitor.currentMemoryMB()
         #expect(footprintMB > 0)
         #expect(footprintMB < 100.0)
+    }
+
+    @Test("SideBySideDiffView lays out both panes visibly and accepts text input in NSWindow")
+    @MainActor
+    func sideBySideDiffViewLayoutAndEditingInWindow() async throws {
+        _ = NSApplication.shared
+        let diff = DiffParser.buildSideBySide(
+            leftContent: "let a = 1\n",
+            rightContent: "let a = 2\n",
+            unifiedDiff: ""
+        )
+        var latestText = ""
+        let view = SideBySideDiffView(
+            diffResult: diff,
+            filePath: "test.swift",
+            isEditable: true,
+            displayMode: .sideBySide,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { updated in
+            latestText = updated
+        }
+        .frame(width: 800, height: 500)
+
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        // Yield to main runloop so DispatchQueue.main.async split positioning runs
+        try await Task.sleep(for: .milliseconds(100))
+        window.layoutIfNeeded()
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        let splits = findViews(of: BalancedDiffSplitView.self, in: hosting)
+        #expect(splits.count == 1)
+        let split = try #require(splits.first)
+
+        let textViews = findViews(of: NSTextView.self, in: split)
+        #expect(textViews.count == 2)
+
+        let rightTV = textViews[1]
+        #expect(split.frame.width >= 700)
+        #expect(split.arrangedSubviews[0].frame.width >= 180)
+        #expect(split.arrangedSubviews[1].frame.width >= 180)
+        #expect(rightTV.frame.width >= 180)
+        #expect(rightTV.frame.height >= 200)
+        #expect(rightTV.isEditable == true)
+
+        let becameFirst = window.makeFirstResponder(rightTV)
+        #expect(becameFirst == true)
+
+        rightTV.insertText("// typed\n", replacementRange: NSRange(location: 0, length: 0))
+        #expect(rightTV.string.hasPrefix("// typed\n"))
+        #expect(latestText.hasPrefix("// typed\n"))
+
+        // Also render full MainView in a 1380x860 NSWindow to verify real layout end-to-end
+        let appState = AppState()
+        let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
+        await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
+        let mainHosting = NSHostingView(rootView: MainView().environment(appState).frame(width: 1380, height: 860))
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.contentView = mainHosting
+        mainWindow.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        mainWindow.layoutIfNeeded()
+
+        let mainSplits = findViews(of: BalancedDiffSplitView.self, in: mainHosting)
+        #expect(mainSplits.count == 1)
+        if let ms = mainSplits.first {
+            #expect(ms.frame.width >= 360)
+            #expect(ms.arrangedSubviews[0].frame.width >= 150)
+            #expect(ms.arrangedSubviews[1].frame.width >= 150)
+        }
     }
 
     private func runSyncGit(_ args: [String], in directory: String) throws {

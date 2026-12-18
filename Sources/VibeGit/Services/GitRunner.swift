@@ -558,13 +558,17 @@ struct GitRunner: Sendable {
             guard fields.count >= 6 else { continue }
             let parents = fields[2].split(separator: " ").map(String.init)
             let hasBody = fields.count >= 7 && !fields[6].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let singleLineSubject = fields[5]
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
             commits.append(CommitEntry(
                 hash: fields[0],
                 shortHash: fields[1],
                 parents: parents,
                 author: fields[3],
                 relativeDate: fields[4],
-                subject: fields[5],
+                subject: singleLineSubject,
                 hasBody: hasBody
             ))
         }

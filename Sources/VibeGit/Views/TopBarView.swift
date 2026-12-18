@@ -9,9 +9,19 @@ struct TopBarView: View {
         @Bindable var state = appState
 
         HStack(spacing: 10) {
+            Button {
+                appState.toggleRepoSidebar()
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .foregroundStyle(appState.showRepoSidebar ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .help("收起/展开仓库侧边栏 (⌘\\)")
+
             if let repo = appState.activeRepo {
                 Label(repo.name, systemImage: "folder.fill")
-                    .font(.headline)
+                    .font(XcodeTheme.toolbarTitle)
                     .lineLimit(1)
 
                 // Interactive Branch Selector Badge
@@ -23,9 +33,9 @@ struct TopBarView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: repo.isGitRepo ? "arrow.triangle.branch" : "exclamationmark.triangle")
-                            .font(.caption)
+                            .font(XcodeTheme.sidebarSecondary)
                         Text(repo.branch)
-                            .font(.system(.subheadline, design: .monospaced))
+                            .font(XcodeTheme.monoBadge)
                             .lineLimit(1)
                         if repo.isGitRepo {
                             if repo.aheadBehind.ahead > 0 || repo.aheadBehind.behind > 0 {
@@ -39,10 +49,10 @@ struct TopBarView: View {
                                             .foregroundStyle(.orange)
                                     }
                                 }
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .font(XcodeTheme.monoBadgeBold)
                             }
                             Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -179,6 +189,15 @@ struct TopBarView: View {
             .disabled(appState.isLoading)
 
             Button {
+                appState.toggleLogPanel()
+            } label: {
+                Image(systemName: "rectangle.bottomthird.inset.filled")
+                    .foregroundStyle(appState.showLogPanel ? Color.accentColor : Color.secondary)
+            }
+            .controlSize(.small)
+            .help("显示/隐藏 Git 日志底栏 (⌘J)")
+
+            Button {
                 appState.refreshInstalledEditors()
                 appState.showAISettingsSheet = true
             } label: {
@@ -208,10 +227,10 @@ private struct MetricBadge: View {
     var body: some View {
         HStack(spacing: 4) {
             Text(label)
-                .font(.caption2)
+                .font(XcodeTheme.sidebarSecondary)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .font(XcodeTheme.monoBadgeBold)
                 .foregroundStyle(color)
         }
         .padding(.horizontal, 6)

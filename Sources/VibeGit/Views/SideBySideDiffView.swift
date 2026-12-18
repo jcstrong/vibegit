@@ -62,6 +62,7 @@ struct SideBySideDiffView: NSViewRepresentable {
     let filePath: String
     let isEditable: Bool
     let displayMode: DiffDisplayMode
+    let fontSize: CGFloat
     let clearToken: Int
     var scrollTarget: SideBySideDiffScrollTarget?
     var onRightTextChanged: (String) -> Void
@@ -89,16 +90,19 @@ struct SideBySideDiffView: NSViewRepresentable {
         let leftPane = makePane(
             title: "旧版本 (只读)",
             editable: false,
+            showsCurrentLine: false,
             delegate: nil
         )
         let rightPane = makePane(
             title: effectiveEditable ? "工作区版本" : "提交版本",
             editable: effectiveEditable,
+            showsCurrentLine: true,
             delegate: context.coordinator
         )
         let unifiedPane = makePane(
             title: "单栏统一 Diff (只读)",
             editable: false,
+            showsCurrentLine: false,
             delegate: nil
         )
         unifiedPane.container.frame = container.bounds
@@ -114,62 +118,95 @@ struct SideBySideDiffView: NSViewRepresentable {
         container.addSubview(splitView)
         container.addSubview(unifiedPane.container)
 
-        context.coordinator.lastClearToken = clearToken
-        context.coordinator.splitView = splitView
-        context.coordinator.leftContainer = leftPane.container
-        context.coordinator.rightContainer = rightPane.container
-        context.coordinator.unifiedContainer = unifiedPane.container
-        context.coordinator.rightHeaderLabel = rightPane.headerLabel
-        context.coordinator.rightEditableBadge = rightPane.editableBadge
-        context.coordinator.leftScroll = leftPane.scrollView
-        context.coordinator.rightScroll = rightPane.scrollView
-        context.coordinator.unifiedScroll = unifiedPane.scrollView
-        context.coordinator.leftTextView = leftPane.textView
-        context.coordinator.rightTextView = rightPane.textView
-        context.coordinator.unifiedTextView = unifiedPane.textView
-        context.coordinator.leftRuler = leftPane.ruler
-        context.coordinator.rightRuler = rightPane.ruler
-        context.coordinator.unifiedRuler = unifiedPane.ruler
-        context.coordinator.installScrollSync()
+        let coordinator = context.coordinator
+        coordinator.rootView = container
+        coordinator.lastClearToken = clearToken
+        coordinator.lastFontSize = fontSize
+        coordinator.lastIsDark = XcodeTheme.isDarkAppearance(container.effectiveAppearance)
+        coordinator.splitView = splitView
+        coordinator.leftContainer = leftPane.container
+        coordinator.rightContainer = rightPane.container
+        coordinator.unifiedContainer = unifiedPane.container
+        coordinator.rightHeaderLabel = rightPane.headerLabel
+        coordinator.rightEditableBadge = rightPane.editableBadge
+        coordinator.leftScroll = leftPane.scrollView
+        coordinator.rightScroll = rightPane.scrollView
+        coordinator.unifiedScroll = unifiedPane.scrollView
+        coordinator.leftTextView = leftPane.textView
+        coordinator.rightTextView = rightPane.textView
+        coordinator.unifiedTextView = unifiedPane.textView
+        coordinator.leftRuler = leftPane.ruler
+        coordinator.rightRuler = rightPane.ruler
+        coordinator.unifiedRuler = unifiedPane.ruler
+        coordinator.installScrollSync()
 
-        applyDisplayMode(to: context.coordinator)
-        applyDiff(to: context.coordinator, forceUpdateRightText: true)
+        rightPane.textView.onSelectionChanged = { [weak coordinator] in
+            coordinator?.rightRuler?.needsDisplay = true
+        }
+
+        container.onAppearanceChanged = { [weak coordinator] in
+            coordinator?.handleAppearanceOrFontChange()
+        }
+
+        applyDisplayMode(to: coordinator)
+        applyDiff(to: coordinator, forceUpdateRightText: true)
         return container
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.parent = self
-        guard let rightTV = context.coordinator.rightTextView else { return }
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        guard let rightTV = coordinator.rightTextView else { return }
 
-        if context.coordinator.lastClearToken != clearToken {
-            context.coordinator.lastClearToken = clearToken
-            context.coordinator.clearAllBuffers()
+        if coordinator.lastClearToken != clearToken {
+            coordinator.lastClearToken = clearToken
+            coordinator.clearAllBuffers()
         }
 
         let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
         rightTV.isEditable = effectiveEditable
-        context.coordinator.updateRightHeader(
+        coordinator.updateRightHeader(
             isEditable: effectiveEditable,
             isTruncated: diffResult.isTruncatedPreview,
-            nonUTF8Encoding: diffResult.detectedEncodingName
+            nonUTF8Encoding: diffResult.detectedEncodingName,
+            displayMode: displayMode
         )
 
-        let modeChanged = context.coordinator.lastDisplayMode != displayMode
+        let modeChanged = coordinator.lastDisplayMode != displayMode
         if modeChanged {
-            applyDisplayMode(to: context.coordinator)
+            applyDisplayMode(to: coordinator)
         }
 
-        let isNewResult = context.coordinator.lastAppliedResult != diffResult ||
-            context.coordinator.lastAppliedFilePath != filePath
+        let currentIsDark = XcodeTheme.isDarkAppearance(nsView.effectiveAppearance)
+        let styleChanged = (coordinator.lastFontSize != fontSize) || (coordinator.lastIsDark != currentIsDark)
+        let isNewResult = coordinator.lastAppliedResult != diffResult ||
+            coordinator.lastAppliedFilePath != filePath
+
         if isNewResult {
-            applyDiff(to: context.coordinator, forceUpdateRightText: true)
-        } else if modeChanged && displayMode == .unified && !context.coordinator.isUnifiedRendered {
-            renderUnifiedPane(to: context.coordinator)
+            coordinator.lastFontSize = fontSize
+            coordinator.lastIsDark = currentIsDark
+            applyDiff(to: coordinator, forceUpdateRightText: true)
+        } else if styleChanged {
+            coordinator.lastFontSize = fontSize
+            coordinator.lastIsDark = currentIsDark
+            coordinator.restylePreservingState()
+        } else if modeChanged {
+            // Refresh right pane diff backgrounds (shown in sideBySide/unified, hidden in sourceOnly)
+            if let rightStorage = rightTV.textStorage {
+                let highlightsToApply = (displayMode == .sourceOnly) ? [:] : diffResult.rightHighlights
+                applyLineHighlights(highlightsToApply, to: rightStorage, isDark: currentIsDark)
+                coordinator.rightRuler?.highlights = highlightsToApply
+                coordinator.rightRuler?.deletedMarkerLines = (displayMode == .sourceOnly) ? [] : deletionMarkerLines(from: diffResult.hunks)
+                coordinator.rightRuler?.needsDisplay = true
+            }
+            if displayMode == .unified && !effectiveEditable && !coordinator.isUnifiedRendered {
+                renderUnifiedPane(to: coordinator)
+            }
         }
 
-        if let target = scrollTarget, target.token != context.coordinator.lastScrollToken {
-            context.coordinator.lastScrollToken = target.token
-            context.coordinator.scrollBothPanes(toLine: target.line)
+        if let target = scrollTarget, target.token != coordinator.lastScrollToken {
+            coordinator.lastScrollToken = target.token
+            coordinator.scrollBothPanes(toLine: target.line)
         }
     }
 
@@ -182,23 +219,34 @@ struct SideBySideDiffView: NSViewRepresentable {
         let headerLabel: NSTextField
         let editableBadge: NSTextField
         let scrollView: AutoSizingDiffScrollView
-        let textView: NSTextView
+        let textView: XcodeCodeTextView
         let ruler: LineNumberRulerView
     }
 
     private func makePane(
         title: String,
         editable: Bool,
+        showsCurrentLine: Bool,
         delegate: NSTextViewDelegate?
     ) -> PaneComponents {
+        let isDark = XcodeTheme.isDarkAppearance()
+
         let scrollView = AutoSizingDiffScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 377))
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
 
-        let textView = NSTextView(usingTextLayoutManager: false)
-        textView.frame = NSRect(x: 0, y: 0, width: 300, height: 377)
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+        textContainer.widthTracksTextView = false
+        layoutManager.addTextContainer(textContainer)
+
+        let textView = XcodeCodeTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 377), textContainer: textContainer)
+        textView.showsCurrentLineHighlight = showsCurrentLine
         textView.isEditable = editable
         textView.isSelectable = true
         textView.isRichText = false
@@ -210,7 +258,12 @@ struct SideBySideDiffView: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.drawsBackground = true
+        textView.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+        textView.insertionPointColor = .labelColor
+        textView.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
+        textView.font = XcodeTheme.codeFont(size: fontSize, isDark: isDark)
+        textView.typingAttributes = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.minSize = NSSize(width: 180, height: 180)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -224,6 +277,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         scrollView.documentView = textView
 
         let ruler = LineNumberRulerView(scrollView: scrollView, textView: textView)
+        ruler.codeFontSize = fontSize
+        ruler.highlightsCurrentLine = showsCurrentLine
         scrollView.verticalRulerView = ruler
         scrollView.hasVerticalRuler = true
         scrollView.rulersVisible = true
@@ -247,6 +302,8 @@ struct SideBySideDiffView: NSViewRepresentable {
               let rightContainer = coordinator.rightContainer,
               let unifiedContainer = coordinator.unifiedContainer else { return }
 
+        let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
+
         switch displayMode {
         case .sideBySide:
             unifiedContainer.isHidden = true
@@ -262,21 +319,45 @@ struct SideBySideDiffView: NSViewRepresentable {
             splitView.isHidden = false
             leftContainer.isHidden = true
             rightContainer.isHidden = false
+            splitView.adjustSubviews()
             splitView.needsLayout = true
         case .unified:
-            splitView.isHidden = true
-            unifiedContainer.isHidden = false
-            renderUnifiedPane(to: coordinator)
+            if effectiveEditable {
+                // Editable single-column diff: reuse full-width rightTextView with diff highlights & deletion markers
+                unifiedContainer.isHidden = true
+                coordinator.clearUnifiedBuffer()
+                splitView.isHidden = false
+                leftContainer.isHidden = true
+                rightContainer.isHidden = false
+                splitView.adjustSubviews()
+                splitView.needsLayout = true
+            } else {
+                // Read-only history commit: render classic +/- unified diff
+                splitView.isHidden = true
+                unifiedContainer.isHidden = false
+                renderUnifiedPane(to: coordinator)
+            }
         }
         coordinator.syncTextViewMinSizes()
     }
 
-    private func renderUnifiedPane(to coordinator: Coordinator) {
+    fileprivate func deletionMarkerLines(from hunks: [DiffHunk]) -> Set<Int> {
+        var markers = Set<Int>()
+        for hunk in hunks where hunk.lines.contains(where: { $0.kind == .deleted }) {
+            markers.insert(max(1, hunk.newStart))
+        }
+        return markers
+    }
+
+    fileprivate func renderUnifiedPane(to coordinator: Coordinator) {
         guard let unifiedTV = coordinator.unifiedTextView else { return }
-        let unifiedAttr = buildUnifiedAttributedText(diffResult.unifiedDiff)
+        let isDark = XcodeTheme.isDarkAppearance(coordinator.rootView?.effectiveAppearance)
+        let unifiedAttr = buildUnifiedAttributedText(diffResult.unifiedDiff, fontSize: fontSize, isDark: isDark)
         unifiedTV.textStorage?.setAttributedString(unifiedAttr)
         unifiedTV.undoManager?.removeAllActions()
+        unifiedTV.typingAttributes = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
         let unifiedIndex = LineIndex(text: diffResult.unifiedDiff)
+        coordinator.unifiedRuler?.codeFontSize = fontSize
         coordinator.unifiedRuler?.lineIndex = unifiedIndex
         coordinator.unifiedRuler?.highlights = [:]
         coordinator.unifiedRuler?.needsDisplay = true
@@ -285,6 +366,7 @@ struct SideBySideDiffView: NSViewRepresentable {
 
     private func applyDiff(to coordinator: Coordinator, forceUpdateRightText: Bool) {
         let isSameFile = (!coordinator.lastAppliedFilePath.isEmpty && coordinator.lastAppliedFilePath == filePath)
+        let isDark = XcodeTheme.isDarkAppearance(coordinator.rootView?.effectiveAppearance)
         coordinator.cancelPendingWork()
         coordinator.lastAppliedResult = diffResult
         coordinator.lastAppliedFilePath = filePath
@@ -303,50 +385,65 @@ struct SideBySideDiffView: NSViewRepresentable {
         }
 
         let language = FileTypeIcon.descriptor(for: filePath).language
+        let typingAttrs = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
+        leftTV.typingAttributes = typingAttrs
+        rightTV.typingAttributes = typingAttrs
 
-        // Update left pane (only replace text if content or highlights changed)
         let leftAttr = buildAttributedText(
             diffResult.leftContent,
             highlights: diffResult.leftHighlights,
-            language: language
+            language: language,
+            fontSize: fontSize,
+            isDark: isDark
         )
         leftTV.textStorage?.setAttributedString(leftAttr)
         let leftIndex = LineIndex(text: diffResult.leftContent)
         coordinator.leftLineIndex = leftIndex
+        coordinator.leftRuler?.codeFontSize = fontSize
         coordinator.leftRuler?.lineIndex = leftIndex
         coordinator.leftRuler?.highlights = diffResult.leftHighlights
         coordinator.leftRuler?.needsDisplay = true
+
+        let effectiveRightHighlights = (displayMode == .sourceOnly) ? [:] : diffResult.rightHighlights
+        let deletionMarkers = (displayMode == .sourceOnly) ? Set<Int>() : deletionMarkerLines(from: diffResult.hunks)
 
         if forceUpdateRightText {
             if isSameFile && rightTV.string == diffResult.rightContent, let textStorage = rightTV.textStorage {
                 // Same file & identical text (e.g. post-save incremental refresh):
                 // keep textStorage & undoManager intact; only refresh line background highlights & ruler.
-                applyLineHighlights(diffResult.rightHighlights, to: textStorage)
+                applyLineHighlights(effectiveRightHighlights, to: textStorage, isDark: isDark)
                 let rightIndex = LineIndex(text: diffResult.rightContent)
                 coordinator.rightLineIndex = rightIndex
+                coordinator.rightRuler?.codeFontSize = fontSize
                 coordinator.rightRuler?.lineIndex = rightIndex
-                coordinator.rightRuler?.highlights = diffResult.rightHighlights
+                coordinator.rightRuler?.highlights = effectiveRightHighlights
+                coordinator.rightRuler?.deletedMarkerLines = deletionMarkers
                 coordinator.rightRuler?.needsDisplay = true
             } else {
                 coordinator.isUpdatingProgrammatically = true
                 let rightAttr = buildAttributedText(
                     diffResult.rightContent,
-                    highlights: diffResult.rightHighlights,
-                    language: language
+                    highlights: effectiveRightHighlights,
+                    language: language,
+                    fontSize: fontSize,
+                    isDark: isDark
                 )
                 rightTV.textStorage?.setAttributedString(rightAttr)
                 coordinator.isUpdatingProgrammatically = false
 
                 let rightIndex = LineIndex(text: diffResult.rightContent)
                 coordinator.rightLineIndex = rightIndex
+                coordinator.rightRuler?.codeFontSize = fontSize
                 coordinator.rightRuler?.lineIndex = rightIndex
-                coordinator.rightRuler?.highlights = diffResult.rightHighlights
+                coordinator.rightRuler?.highlights = effectiveRightHighlights
+                coordinator.rightRuler?.deletedMarkerLines = deletionMarkers
                 coordinator.rightRuler?.needsDisplay = true
             }
         }
 
-        // Lazy render unified pane only when active; otherwise keep buffer empty to save memory
-        if displayMode == .unified {
+        // Lazy render read-only unified pane only for non-editable commits in .unified mode
+        let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
+        if displayMode == .unified && !effectiveEditable {
             renderUnifiedPane(to: coordinator)
         } else {
             coordinator.clearUnifiedBuffer()
@@ -373,7 +470,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         }
     }
 
-    private func applyLineHighlights(_ highlights: [Int: SideLineHighlight], to textStorage: NSTextStorage) {
+    fileprivate func applyLineHighlights(_ highlights: [Int: SideLineHighlight], to textStorage: NSTextStorage, isDark: Bool) {
         let nsString = textStorage.string as NSString
         let fullRange = NSRange(location: 0, length: nsString.length)
         textStorage.beginEditing()
@@ -384,7 +481,11 @@ struct SideBySideDiffView: NSViewRepresentable {
             while location < nsString.length {
                 let lineRange = nsString.lineRange(for: NSRange(location: location, length: 0))
                 if let highlight = highlights[lineNumber], highlight != .unchanged {
-                    textStorage.addAttribute(.backgroundColor, value: backgroundColor(for: highlight), range: lineRange)
+                    textStorage.addAttribute(
+                        .backgroundColor,
+                        value: XcodeTheme.diffBackground(for: highlight, isDark: isDark),
+                        range: lineRange
+                    )
                 }
                 location = NSMaxRange(lineRange)
                 lineNumber += 1
@@ -393,29 +494,14 @@ struct SideBySideDiffView: NSViewRepresentable {
         textStorage.endEditing()
     }
 
-    private func backgroundColor(for highlight: SideLineHighlight) -> NSColor {
-        switch highlight {
-        case .added:
-            return NSColor.systemGreen.withAlphaComponent(0.16)
-        case .deleted:
-            return NSColor.systemRed.withAlphaComponent(0.16)
-        case .modified:
-            return NSColor.systemOrange.withAlphaComponent(0.16)
-        case .unchanged:
-            return .clear
-        }
-    }
-
-    private func buildAttributedText(
+    fileprivate func buildAttributedText(
         _ content: String,
         highlights: [Int: SideLineHighlight],
-        language: SyntaxLanguage
+        language: SyntaxLanguage,
+        fontSize: CGFloat,
+        isDark: Bool
     ) -> NSAttributedString {
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.textColor
-        ]
+        let baseAttrs = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
         let attributed = NSMutableAttributedString(string: content, attributes: baseAttrs)
 
         if !highlights.isEmpty && !content.isEmpty {
@@ -426,23 +512,32 @@ struct SideBySideDiffView: NSViewRepresentable {
             while location < nsString.length {
                 let lineRange = nsString.lineRange(for: NSRange(location: location, length: 0))
                 if let highlight = highlights[lineNumber], highlight != .unchanged {
-                    attributed.addAttribute(.backgroundColor, value: backgroundColor(for: highlight), range: lineRange)
+                    attributed.addAttribute(
+                        .backgroundColor,
+                        value: XcodeTheme.diffBackground(for: highlight, isDark: isDark),
+                        range: lineRange
+                    )
                 }
                 location = NSMaxRange(lineRange)
                 lineNumber += 1
             }
         }
 
-        SyntaxHighlighter.applyHighlighting(to: attributed, language: language)
+        SyntaxHighlighter.applyHighlighting(to: attributed, language: language, fontSize: fontSize, isDark: isDark)
         return attributed
     }
 
-    private func buildUnifiedAttributedText(_ unifiedDiff: String) -> NSAttributedString {
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    fileprivate func buildUnifiedAttributedText(
+        _ unifiedDiff: String,
+        fontSize: CGFloat,
+        isDark: Bool
+    ) -> NSAttributedString {
         let text = unifiedDiff.isEmpty ? "（无文本差异）" : unifiedDiff
+        let baseFont = XcodeTheme.codeFont(size: fontSize, isDark: isDark)
         let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: unifiedDiff.isEmpty ? NSColor.secondaryLabelColor : NSColor.textColor
+            .font: baseFont,
+            .foregroundColor: unifiedDiff.isEmpty ? NSColor.secondaryLabelColor : XcodeTheme.plainText(isDark: isDark),
+            .paragraphStyle: XcodeTheme.codeParagraphStyle(fontSize: fontSize)
         ]
         let attributed = NSMutableAttributedString(string: text, attributes: baseAttrs)
         guard !unifiedDiff.isEmpty else { return attributed }
@@ -453,14 +548,14 @@ struct SideBySideDiffView: NSViewRepresentable {
             let lineRange = nsString.lineRange(for: NSRange(location: location, length: 0))
             let line = nsString.substring(with: lineRange)
             if line.hasPrefix("+") && !line.hasPrefix("+++") {
-                attributed.addAttribute(.backgroundColor, value: NSColor.systemGreen.withAlphaComponent(0.16), range: lineRange)
+                attributed.addAttribute(.backgroundColor, value: XcodeTheme.diffAddedBackground(isDark: isDark), range: lineRange)
             } else if line.hasPrefix("-") && !line.hasPrefix("---") {
-                attributed.addAttribute(.backgroundColor, value: NSColor.systemRed.withAlphaComponent(0.16), range: lineRange)
+                attributed.addAttribute(.backgroundColor, value: XcodeTheme.diffDeletedBackground(isDark: isDark), range: lineRange)
             } else if line.hasPrefix("@@") {
-                attributed.addAttribute(.backgroundColor, value: NSColor.systemBlue.withAlphaComponent(0.12), range: lineRange)
-                attributed.addAttribute(.foregroundColor, value: NSColor.systemBlue, range: lineRange)
+                attributed.addAttribute(.backgroundColor, value: XcodeTheme.typeDeclaration(isDark: isDark).withAlphaComponent(0.12), range: lineRange)
+                attributed.addAttribute(.foregroundColor, value: XcodeTheme.typeDeclaration(isDark: isDark), range: lineRange)
             } else if line.hasPrefix("diff --git") || line.hasPrefix("index ") || line.hasPrefix("---") || line.hasPrefix("+++") {
-                attributed.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: lineRange)
+                attributed.addAttribute(.foregroundColor, value: XcodeTheme.comment(isDark: isDark), range: lineRange)
             }
             location = NSMaxRange(lineRange)
         }
@@ -473,10 +568,13 @@ struct SideBySideDiffView: NSViewRepresentable {
         var lastAppliedResult: DiffSideResult?
         var lastAppliedFilePath: String = ""
         var lastDisplayMode: DiffDisplayMode = .sideBySide
+        var lastFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
+        var lastIsDark: Bool = true
         var lastClearToken: Int = -1
         var lastScrollToken: Int = -1
         var isUnifiedRendered: Bool = false
 
+        fileprivate weak var rootView: DiffRootView?
         weak var splitView: BalancedDiffSplitView?
         fileprivate weak var leftContainer: EditablePaneContainerView?
         fileprivate weak var rightContainer: EditablePaneContainerView?
@@ -487,9 +585,9 @@ struct SideBySideDiffView: NSViewRepresentable {
         fileprivate weak var leftScroll: AutoSizingDiffScrollView?
         fileprivate weak var rightScroll: AutoSizingDiffScrollView?
         fileprivate weak var unifiedScroll: AutoSizingDiffScrollView?
-        weak var leftTextView: NSTextView?
-        weak var rightTextView: NSTextView?
-        weak var unifiedTextView: NSTextView?
+        fileprivate weak var leftTextView: XcodeCodeTextView?
+        fileprivate weak var rightTextView: XcodeCodeTextView?
+        fileprivate weak var unifiedTextView: XcodeCodeTextView?
         fileprivate weak var leftRuler: LineNumberRulerView?
         fileprivate weak var rightRuler: LineNumberRulerView?
         fileprivate weak var unifiedRuler: LineNumberRulerView?
@@ -522,6 +620,106 @@ struct SideBySideDiffView: NSViewRepresentable {
             lineIndexTask = nil
         }
 
+        func handleAppearanceOrFontChange() {
+            let newIsDark = XcodeTheme.isDarkAppearance(rootView?.effectiveAppearance)
+            guard newIsDark != lastIsDark || parent.fontSize != lastFontSize else { return }
+            lastIsDark = newIsDark
+            lastFontSize = parent.fontSize
+            restylePreservingState()
+        }
+
+        /// Re-applies Xcode font weights, line spacing, and syntax colors on appearance/zoom change
+        /// while preserving scroll position, selection, and undo history.
+        func restylePreservingState() {
+            guard let leftTV = leftTextView,
+                  let rightTV = rightTextView else { return }
+
+            let isDark = XcodeTheme.isDarkAppearance(rootView?.effectiveAppearance)
+            let fontSize = parent.fontSize
+            let language = FileTypeIcon.descriptor(for: parent.filePath).language
+            let typingAttrs = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
+
+            let savedLeftOrigin = leftScroll?.contentView.bounds.origin
+            let savedRightOrigin = rightScroll?.contentView.bounds.origin
+            let savedSelection = rightTV.selectedRange()
+
+            leftTV.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+            rightTV.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+            unifiedTextView?.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+            leftTV.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
+            rightTV.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
+            unifiedTextView?.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
+            leftTV.typingAttributes = typingAttrs
+            rightTV.typingAttributes = typingAttrs
+
+            if let leftStorage = leftTV.textStorage, leftStorage.length > 0 {
+                restyleTextStorage(
+                    leftStorage,
+                    highlights: parent.diffResult.leftHighlights,
+                    language: language,
+                    fontSize: fontSize,
+                    isDark: isDark
+                )
+            }
+            let effectiveRightHighlights = (parent.displayMode == .sourceOnly) ? [:] : parent.diffResult.rightHighlights
+            if let rightStorage = rightTV.textStorage, rightStorage.length > 0 {
+                restyleTextStorage(
+                    rightStorage,
+                    highlights: effectiveRightHighlights,
+                    language: language,
+                    fontSize: fontSize,
+                    isDark: isDark
+                )
+            }
+
+            leftRuler?.codeFontSize = fontSize
+            rightRuler?.codeFontSize = fontSize
+            unifiedRuler?.codeFontSize = fontSize
+            leftRuler?.needsDisplay = true
+            rightRuler?.needsDisplay = true
+            leftTV.needsDisplay = true
+            rightTV.needsDisplay = true
+
+            let effectiveEditable = parent.isEditable &&
+                parent.diffResult.guardReason == nil &&
+                !parent.diffResult.isTruncatedPreview &&
+                !parent.diffResult.isNonUTF8
+            if parent.displayMode == .unified && !effectiveEditable {
+                parent.renderUnifiedPane(to: self)
+            }
+
+            let maxLen = (rightTV.string as NSString).length
+            let loc = min(savedSelection.location, maxLen)
+            let len = min(savedSelection.length, max(0, maxLen - loc))
+            rightTV.setSelectedRange(NSRange(location: loc, length: len))
+
+            if let origin = savedLeftOrigin, let leftClip = leftScroll?.contentView {
+                leftClip.scroll(to: origin)
+                leftScroll?.reflectScrolledClipView(leftClip)
+            }
+            if let origin = savedRightOrigin, let rightClip = rightScroll?.contentView {
+                rightClip.scroll(to: origin)
+                rightScroll?.reflectScrolledClipView(rightClip)
+            }
+        }
+
+        private func restyleTextStorage(
+            _ textStorage: NSTextStorage,
+            highlights: [Int: SideLineHighlight],
+            language: SyntaxLanguage,
+            fontSize: CGFloat,
+            isDark: Bool
+        ) {
+            let fullRange = NSRange(location: 0, length: textStorage.length)
+            let baseAttrs = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
+            textStorage.beginEditing()
+            textStorage.setAttributes(baseAttrs, range: fullRange)
+            textStorage.endEditing()
+
+            parent.applyLineHighlights(highlights, to: textStorage, isDark: isDark)
+            SyntaxHighlighter.applyHighlighting(to: textStorage, in: fullRange, language: language, fontSize: fontSize, isDark: isDark)
+        }
+
         func clearUnifiedBuffer() {
             guard isUnifiedRendered else { return }
             unifiedTextView?.textStorage?.setAttributedString(NSAttributedString())
@@ -550,7 +748,12 @@ struct SideBySideDiffView: NSViewRepresentable {
             lastAppliedFilePath = ""
         }
 
-        func updateRightHeader(isEditable: Bool, isTruncated: Bool, nonUTF8Encoding: String?) {
+        func updateRightHeader(
+            isEditable: Bool,
+            isTruncated: Bool,
+            nonUTF8Encoding: String?,
+            displayMode: DiffDisplayMode
+        ) {
             if isTruncated {
                 rightHeaderLabel?.stringValue = "截断预览 (前 200KB)"
                 rightEditableBadge?.stringValue = "只读"
@@ -562,7 +765,14 @@ struct SideBySideDiffView: NSViewRepresentable {
                 rightEditableBadge?.textColor = .systemOrange
                 rightContainer?.setEditableAccent(false)
             } else if isEditable {
-                rightHeaderLabel?.stringValue = "工作区版本"
+                switch displayMode {
+                case .sideBySide:
+                    rightHeaderLabel?.stringValue = "工作区版本"
+                case .unified:
+                    rightHeaderLabel?.stringValue = "单栏 Diff"
+                case .sourceOnly:
+                    rightHeaderLabel?.stringValue = "源码编辑"
+                }
                 rightEditableBadge?.stringValue = "● 可直接编辑"
                 rightEditableBadge?.textColor = .systemGreen
                 rightContainer?.setEditableAccent(true)
@@ -700,9 +910,68 @@ struct SideBySideDiffView: NSViewRepresentable {
 
                 let nsString = textStorage.string as NSString
                 let lineAligned = nsString.lineRange(for: targetRange)
-                SyntaxHighlighter.applyHighlighting(to: textStorage, in: lineAligned, language: language)
+                let isDark = XcodeTheme.isDarkAppearance(self.rootView?.effectiveAppearance)
+                SyntaxHighlighter.applyHighlighting(
+                    to: textStorage,
+                    in: lineAligned,
+                    language: language,
+                    fontSize: self.parent.fontSize,
+                    isDark: isDark
+                )
                 self.rightRuler?.needsDisplay = true
             }
+        }
+    }
+}
+
+/// Custom NSTextView that draws Xcode-style current-line highlight in drawBackground(in:)
+/// without touching textStorage or undoManager.
+@MainActor
+fileprivate final class XcodeCodeTextView: NSTextView {
+    var showsCurrentLineHighlight: Bool = false
+    var onSelectionChanged: (() -> Void)?
+
+    override func setSelectedRanges(
+        _ ranges: [NSValue],
+        affinity: NSSelectionAffinity,
+        stillSelecting stillSelectingFlag: Bool
+    ) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        if showsCurrentLineHighlight {
+            needsDisplay = true
+            onSelectionChanged?()
+        }
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard showsCurrentLineHighlight,
+              isEditable,
+              let layoutManager,
+              let textContainer else { return }
+
+        let sel = selectedRange()
+        guard sel.length == 0 else { return }
+
+        let content = string as NSString
+        var lineRect: NSRect
+        if content.length == 0 {
+            let lineHeight = layoutManager.defaultLineHeight(for: font ?? NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular))
+            lineRect = NSRect(x: 0, y: textContainerInset.height, width: bounds.width, height: max(lineHeight, 18))
+        } else {
+            let clampedLoc = min(sel.location, max(0, content.length - 1))
+            let lineRange = content.lineRange(for: NSRange(location: clampedLoc, length: 0))
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+            lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            lineRect.origin.y += textContainerInset.height
+            lineRect.origin.x = 0
+            lineRect.size.width = max(bounds.width, visibleRect.width)
+        }
+
+        if lineRect.intersects(rect) {
+            let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+            XcodeTheme.editorCurrentLineColor(isDark: isDark).setFill()
+            lineRect.fill()
         }
     }
 }
@@ -710,14 +979,17 @@ struct SideBySideDiffView: NSViewRepresentable {
 /// Custom NSSplitView subclass that defers initial 50/50 split to the next RunLoop turn
 /// to avoid re-entrant divider mutations inside layout()/setFrameSize(), and prevents subview collapse.
 @MainActor
-final class BalancedDiffSplitView: NSSplitView, NSSplitViewDelegate {
+final class BalancedDiffSplitView: NSSplitView {
     var needsEqualSplit = true
     private var isSplitScheduled = false
-    private let minPaneWidth: CGFloat = 180
+    fileprivate let minPaneWidth: CGFloat = 180
+    private var delegateProxy: BalancedDiffSplitViewDelegateProxy?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        self.delegate = self
+        let proxy = BalancedDiffSplitViewDelegateProxy(minPaneWidth: minPaneWidth)
+        self.delegateProxy = proxy
+        self.delegate = proxy
     }
 
     @available(*, unavailable)
@@ -761,6 +1033,17 @@ final class BalancedDiffSplitView: NSSplitView, NSSplitViewDelegate {
             self.setPosition(half, ofDividerAt: 0)
         }
     }
+}
+
+/// Separate delegate proxy to avoid `splitView.delegate = self` infinite recursion in
+/// `-[NSSplitView(NSSplitViewSidebar) respondsToSelector:]` on macOS 26/27.
+@MainActor
+fileprivate final class BalancedDiffSplitViewDelegateProxy: NSObject, NSSplitViewDelegate {
+    let minPaneWidth: CGFloat
+
+    init(minPaneWidth: CGFloat) {
+        self.minPaneWidth = minPaneWidth
+    }
 
     func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
         false
@@ -772,7 +1055,7 @@ final class BalancedDiffSplitView: NSSplitView, NSSplitViewDelegate {
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        let limit = splitView.bounds.width - dividerThickness - min(minPaneWidth, max(120, splitView.bounds.width / 2 - 20))
+        let limit = splitView.bounds.width - splitView.dividerThickness - min(minPaneWidth, max(120, splitView.bounds.width / 2 - 20))
         return min(limit, proposedMaximumPosition)
     }
 
@@ -822,8 +1105,16 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
 fileprivate final class DiffRootView: NSView {
     weak var splitView: BalancedDiffSplitView?
     weak var unifiedContainer: NSView?
+    var onAppearanceChanged: (() -> Void)?
 
     override var isFlipped: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        DispatchQueue.main.async { [weak self] in
+            self?.onAppearanceChanged?()
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -858,13 +1149,13 @@ fileprivate final class EditablePaneContainerView: NSView {
         headerBar.wantsLayer = true
         headerBar.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
 
-        headerLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        headerLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         headerLabel.textColor = .secondaryLabelColor
         headerLabel.usesSingleLineMode = true
         headerLabel.maximumNumberOfLines = 1
         headerLabel.lineBreakMode = .byTruncatingTail
 
-        editableBadge.font = .systemFont(ofSize: 10, weight: .medium)
+        editableBadge.font = .systemFont(ofSize: 11, weight: .medium)
         editableBadge.textColor = editable ? .systemGreen : .tertiaryLabelColor
         editableBadge.usesSingleLineMode = true
         editableBadge.maximumNumberOfLines = 1
@@ -891,13 +1182,13 @@ fileprivate final class EditablePaneContainerView: NSView {
         let h = bounds.height
         guard w > 0 && h > 0 else { return }
 
-        let headerHeight: CGFloat = 22
+        let headerHeight: CGFloat = 24
         let sepHeight: CGFloat = 1
         headerBar.frame = NSRect(x: 0, y: 0, width: w, height: headerHeight)
 
-        let badgeWidth = min(max(editableBadge.intrinsicContentSize.width + 4, 40), max(40, w * 0.55))
+        let badgeWidth = min(max(editableBadge.intrinsicContentSize.width + 4, 44), max(44, w * 0.55))
         let labelWidth = max(0, w - badgeWidth - 20)
-        let labelHeight: CGFloat = 15
+        let labelHeight: CGFloat = 16
         let labelY = floor((headerHeight - labelHeight) / 2)
         headerLabel.frame = NSRect(x: 8, y: labelY, width: labelWidth, height: labelHeight)
         editableBadge.frame = NSRect(x: w - badgeWidth - 8, y: labelY, width: badgeWidth, height: labelHeight)
@@ -918,16 +1209,16 @@ fileprivate final class EditablePaneContainerView: NSView {
 fileprivate final class LineNumberRulerView: NSRulerView {
     weak var textView: NSTextView?
     var highlights: [Int: SideLineHighlight] = [:]
+    var deletedMarkerLines: Set<Int> = []
     var lineIndex: LineIndex = .empty
-
-    private let lineNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-    private let lineNumberColor = NSColor.secondaryLabelColor
+    var codeFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
+    var highlightsCurrentLine: Bool = false
 
     init(scrollView: NSScrollView, textView: NSTextView) {
         self.textView = textView
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         self.clientView = textView
-        self.ruleThickness = 44
+        self.ruleThickness = 46
     }
 
     @available(*, unavailable)
@@ -940,40 +1231,46 @@ fileprivate final class LineNumberRulerView: NSRulerView {
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
 
-        NSColor.controlBackgroundColor.withAlphaComponent(0.6).setFill()
-        rect.fill()
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+        XcodeTheme.editorGutterBackgroundColor(isDark: isDark).setFill()
+        bounds.intersection(rect).fill()
 
-        NSColor.separatorColor.setFill()
-        NSRect(x: bounds.width - 1, y: rect.minY, width: 1, height: rect.height).fill()
+        XcodeTheme.editorGutterSeparatorColor(isDark: isDark).setFill()
+        NSRect(x: bounds.width - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
+
+        let numberFont = XcodeTheme.gutterLineNumberFont(codeFontSize: codeFontSize)
+        let normalAttrs: [NSAttributedString.Key: Any] = [
+            .font: numberFont,
+            .foregroundColor: XcodeTheme.editorLineNumberColor(isDark: isDark)
+        ]
+        let activeAttrs: [NSAttributedString.Key: Any] = [
+            .font: numberFont,
+            .foregroundColor: XcodeTheme.editorCurrentLineNumberColor(isDark: isDark)
+        ]
 
         let content = textView.string as NSString
         guard content.length > 0 else {
-            // Draw line "1" for empty editable file so the editor feels alive
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: lineNumberFont,
-                .foregroundColor: lineNumberColor
-            ]
             let label = "1" as NSString
-            let labelSize = label.size(withAttributes: attrs)
+            let labelSize = label.size(withAttributes: highlightsCurrentLine ? activeAttrs : normalAttrs)
             let drawPoint = NSPoint(
-                x: bounds.width - 8 - labelSize.width,
+                x: bounds.width - 9 - labelSize.width,
                 y: textView.textContainerInset.height + 2
             )
-            label.draw(at: drawPoint, withAttributes: attrs)
+            label.draw(at: drawPoint, withAttributes: highlightsCurrentLine ? activeAttrs : normalAttrs)
             return
+        }
+
+        let currentCaretLine: Int? = if highlightsCurrentLine && textView.isEditable {
+            lineIndex.lineNumber(forUTF16Offset: textView.selectedRange().location)
+        } else {
+            nil
         }
 
         let visibleRect = textView.visibleRect
         let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
         let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
-
         let textInsetY = textView.textContainerInset.height
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: lineNumberFont,
-            .foregroundColor: lineNumberColor
-        ]
 
-        // O(log N) lookup of starting line number via cached LineIndex
         var lineNumber = lineIndex.lineNumber(forUTF16Offset: visibleCharRange.location)
         var index = min(lineIndex.utf16Offset(forLine: lineNumber), max(0, content.length - 1))
 
@@ -993,13 +1290,20 @@ fileprivate final class LineNumberRulerView: NSRulerView {
                 case .unchanged: barColor = .clear
                 }
                 barColor.setFill()
-                NSRect(x: bounds.width - 4, y: lineRect.minY, width: 3, height: max(lineRect.height, 14)).fill()
+                NSRect(x: bounds.width - 4, y: lineRect.minY, width: 3, height: max(lineRect.height, 16)).fill()
             }
 
+            if deletedMarkerLines.contains(lineNumber) {
+                NSColor.systemRed.setFill()
+                NSRect(x: bounds.width - 8, y: lineRect.minY, width: 7, height: 2).fill()
+            }
+
+            let isCurrentLine = (currentCaretLine == lineNumber)
+            let attrs = isCurrentLine ? activeAttrs : normalAttrs
             let label = "\(lineNumber)" as NSString
             let labelSize = label.size(withAttributes: attrs)
             let drawPoint = NSPoint(
-                x: bounds.width - 8 - labelSize.width,
+                x: bounds.width - 9 - labelSize.width,
                 y: lineRect.minY + (lineRect.height - labelSize.height) / 2
             )
             label.draw(at: drawPoint, withAttributes: attrs)

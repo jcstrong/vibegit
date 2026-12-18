@@ -15,13 +15,14 @@ struct LogPanelView: View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text("Git 日志")
-                    .font(.caption.weight(.semibold))
+                    .font(XcodeTheme.panelHeader)
 
                 TextField("筛选提交信息 / 哈希 / 作者...", text: $state.logSearchText)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
+                    .frame(maxWidth: 320)
                     .onSubmit {
                         Task { await appState.searchFullHistory() }
                     }
@@ -44,15 +45,41 @@ struct LogPanelView: View {
                     .buttonStyle(.borderless)
                     .help("清除全量历史搜索")
                 }
+
+                Spacer()
+
+                Text("\(appState.filteredCommits.count) 条提交")
+                    .font(XcodeTheme.sidebarSecondary)
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .background(Color(nsColor: .controlBackgroundColor))
 
             Divider()
 
-            HSplitView {
-                // Left: Paginated Commit Table
+            // Full-width 3-column horizontal split: Commit Table (50%) | Commit Detail (27%) | Changed Files (23%)
+            PersistentThreeSplitView(
+                axis: .horizontal,
+                autosaveName: "log.threeColumns",
+                resetToken: appState.layoutResetToken,
+                firstSpec: SplitPaneSpec(
+                    minSize: 260,
+                    defaultSizing: .fraction(0.50),
+                    holdingPriority: .defaultLow
+                ),
+                secondSpec: SplitPaneSpec(
+                    minSize: 180,
+                    defaultSizing: .fraction(0.27),
+                    holdingPriority: .defaultHigh
+                ),
+                thirdSpec: SplitPaneSpec(
+                    minSize: 170,
+                    defaultSizing: .flexible,
+                    holdingPriority: .defaultHigh
+                )
+            ) {
+                // Left (50%): Paginated Commit Table
                 VStack(spacing: 0) {
                     CommitLogTableView(
                         commits: appState.filteredCommits,
@@ -94,87 +121,84 @@ struct LogPanelView: View {
                         .background(Color(nsColor: .controlBackgroundColor))
                     }
                 }
-                .frame(minWidth: 250, idealWidth: 320)
-
-                // Right: Commit Detail (top) + Commit Changed Files Tree (bottom)
-                VSplitView {
-                    CommitDetailView(
-                        detail: appState.selectedCommitDetail,
-                        isLoading: appState.isLoadingCommitDetail
-                    )
-                    .frame(minHeight: 100, idealHeight: 145)
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack {
-                            Text("变更文件 (\(appState.commitFiles.count))")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Picker("", selection: $commitFilesViewMode) {
-                                ForEach(FileListViewMode.allCases, id: \.self) { mode in
-                                    Image(systemName: mode.systemImage)
-                                        .help(mode.helpText)
-                                        .tag(mode)
-                                }
+            } second: {
+                // Middle (27%): Full Multiline Commit Detail
+                CommitDetailView(
+                    detail: appState.selectedCommitDetail,
+                    isLoading: appState.isLoadingCommitDetail
+                )
+            } third: {
+                // Right (23%): Changed Files Tree
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("变更文件 (\(appState.commitFiles.count))")
+                            .font(XcodeTheme.panelHeader)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: $commitFilesViewMode) {
+                            ForEach(FileListViewMode.allCases, id: \.self) { mode in
+                                Image(systemName: mode.systemImage)
+                                    .help(mode.helpText)
+                                    .tag(mode)
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .controlSize(.mini)
-                            .frame(width: 52)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color(nsColor: .controlBackgroundColor))
-
-                        Divider()
-
-                        if appState.commitFiles.isEmpty {
-                            VStack {
-                                Spacer()
-                                Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color(nsColor: .textBackgroundColor))
-                        } else {
-                            ChangeFileTreeView(
-                                files: appState.commitFiles,
-                                viewMode: commitFilesViewMode,
-                                isWorkingTree: false,
-                                selectedFilePath: selectedCommitFilePath,
-                                installedEditors: appState.installedEditors,
-                                defaultEditorName: appState.defaultExternalEditor.name,
-                                onSelectFile: { file in
-                                    if let hash = appState.selectedCommitID {
-                                        appState.requestNavigationWithUnsavedGuard {
-                                            await appState.openCommitDiff(commitHash: hash, file: file)
-                                        }
-                                    }
-                                },
-                                onDoubleClickFile: { file in
-                                    appState.openWorkingCopyFromHistory(file: file)
-                                },
-                                onOpenInBuiltInEditor: { file in
-                                    appState.openWorkingCopyFromHistory(file: file)
-                                },
-                                onOpenInExternalEditor: { file, editor in
-                                    appState.openInExternalEditor(relativePath: file.path, editor: editor)
-                                },
-                                onRevealInFinder: { file in
-                                    appState.revealInFinder(relativePath: file.path)
-                                },
-                                onOpenWorkingCopy: { file in
-                                    appState.openWorkingCopyFromHistory(file: file)
-                                }
-                            )
-                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.mini)
+                        .frame(width: 52)
                     }
-                    .frame(minHeight: 90, idealHeight: 155)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(nsColor: .controlBackgroundColor))
+
+                    Divider()
+
+                    if appState.commitFiles.isEmpty {
+                        VStack {
+                            Spacer()
+                            Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .textBackgroundColor))
+                    } else {
+                        ChangeFileTreeView(
+                            files: appState.commitFiles,
+                            viewMode: commitFilesViewMode,
+                            isWorkingTree: false,
+                            selectedFilePath: selectedCommitFilePath,
+                            installedEditors: appState.installedEditors,
+                            defaultEditorName: appState.defaultExternalEditor.name,
+                            onSelectFile: { file in
+                                if let hash = appState.selectedCommitID {
+                                    appState.requestNavigationWithUnsavedGuard {
+                                        await appState.openCommitDiff(commitHash: hash, file: file)
+                                    }
+                                }
+                            },
+                            onDoubleClickFile: { file in
+                                appState.openWorkingCopyFromHistory(file: file)
+                            },
+                            onOpenInBuiltInEditor: { file in
+                                appState.openWorkingCopyFromHistory(file: file)
+                            },
+                            onOpenInExternalEditor: { file, editor in
+                                appState.openInExternalEditor(relativePath: file.path, editor: editor)
+                            },
+                            onRevealInFinder: { file in
+                                appState.revealInFinder(relativePath: file.path)
+                            },
+                            onOpenWorkingCopy: { file in
+                                appState.openWorkingCopyFromHistory(file: file)
+                            }
+                        )
+                    }
                 }
-                .frame(minWidth: 180, idealWidth: 230, maxWidth: 360)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

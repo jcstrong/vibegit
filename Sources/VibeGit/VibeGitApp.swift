@@ -17,9 +17,9 @@ struct VibeGitApp: App {
         WindowGroup("VibeGit") {
             MainView()
                 .environment(appState)
-                .frame(minWidth: 1100, minHeight: 720)
+                .frame(minWidth: 1060, minHeight: 680)
         }
-        .defaultSize(width: 1380, height: 860)
+        .defaultSize(width: 1440, height: 880)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("添加 Git 仓库...") {
@@ -37,6 +37,41 @@ struct VibeGitApp: App {
                     Task { await appState.refreshActiveRepo(forceReloadLog: true) }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+            }
+
+            CommandMenu("视图") {
+                Button("切换仓库侧边栏") {
+                    appState.toggleRepoSidebar()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+
+                Button("切换底部 Git 日志") {
+                    appState.toggleLogPanel()
+                }
+                .keyboardShortcut("j", modifiers: .command)
+
+                Divider()
+
+                Button("放大代码字号") {
+                    appState.increaseEditorFontSize()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("缩小代码字号") {
+                    appState.decreaseEditorFontSize()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("重置代码字号") {
+                    appState.resetEditorFontSize()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Divider()
+
+                Button("重置默认窗口布局") {
+                    appState.resetDefaultLayout()
+                }
             }
 
             CommandMenu("仓库切换") {

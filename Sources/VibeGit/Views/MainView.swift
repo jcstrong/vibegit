@@ -11,22 +11,34 @@ struct MainView: View {
             TopBarView()
             Divider()
 
-            HSplitView {
-                RepoSidebarView()
-                    .frame(minWidth: 185, idealWidth: 215, maxWidth: 290)
-
-                VSplitView {
-                    CommitPanelView()
-                        .frame(minHeight: 240, idealHeight: 330)
-
-                    LogPanelView()
-                        .frame(minHeight: 230, idealHeight: 360)
+            Group {
+                if appState.showRepoSidebar {
+                    PersistentSplitView(
+                        axis: .horizontal,
+                        autosaveName: "main.sidebar",
+                        resetToken: appState.layoutResetToken,
+                        firstSpec: SplitPaneSpec(
+                            minSize: 165,
+                            maxSize: 260,
+                            defaultSizing: .fixed(185),
+                            holdingPriority: .defaultHigh
+                        ),
+                        secondSpec: SplitPaneSpec(
+                            minSize: 600,
+                            defaultSizing: .flexible,
+                            holdingPriority: .defaultLow
+                        )
+                    ) {
+                        RepoSidebarView()
+                            .environment(appState)
+                    } second: {
+                        mainWorkspaceArea
+                    }
+                } else {
+                    mainWorkspaceArea
                 }
-                .frame(minWidth: 440, idealWidth: 540)
-
-                DiffWorkspaceView()
-                    .frame(minWidth: 420, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $state.showAISettingsSheet) {
             AISettingsView()
@@ -59,6 +71,60 @@ struct MainView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appState.refreshActiveRepoOnActivate()
+        }
+    }
+
+    @ViewBuilder
+    private var mainWorkspaceArea: some View {
+        if appState.showLogPanel {
+            PersistentSplitView(
+                axis: .vertical,
+                autosaveName: "main.vertical",
+                resetToken: appState.layoutResetToken,
+                firstSpec: SplitPaneSpec(
+                    minSize: 300,
+                    defaultSizing: .flexible,
+                    holdingPriority: .defaultLow
+                ),
+                secondSpec: SplitPaneSpec(
+                    minSize: 160,
+                    defaultSizing: .fraction(0.32),
+                    holdingPriority: .defaultHigh
+                )
+            ) {
+                topWorkspaceArea
+            } second: {
+                LogPanelView()
+                    .environment(appState)
+            }
+        } else {
+            topWorkspaceArea
+        }
+    }
+
+    @ViewBuilder
+    private var topWorkspaceArea: some View {
+        PersistentSplitView(
+            axis: .horizontal,
+            autosaveName: "top.commitDiff",
+            resetToken: appState.layoutResetToken,
+            firstSpec: SplitPaneSpec(
+                minSize: 240,
+                maxSize: 420,
+                defaultSizing: .fixed(290),
+                holdingPriority: .defaultHigh
+            ),
+            secondSpec: SplitPaneSpec(
+                minSize: 380,
+                defaultSizing: .flexible,
+                holdingPriority: .defaultLow
+            )
+        ) {
+            CommitPanelView()
+                .environment(appState)
+        } second: {
+            DiffWorkspaceView()
+                .environment(appState)
         }
     }
 }

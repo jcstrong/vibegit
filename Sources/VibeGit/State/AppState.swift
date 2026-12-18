@@ -28,8 +28,17 @@ final class AppState {
     private let commitMessageGenerator = CommitMessageGenerator()
     private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
+    private let showSidebarDefaultsKey = "vibegit.showRepoSidebar"
+    private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
+    private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
 
     static let logPageSize = 300
+
+    // Layout toggles, split reset & editor font size
+    var showRepoSidebar: Bool = true
+    var showLogPanel: Bool = true
+    var layoutResetToken: Int = 0
+    var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
 
     var repos: [RepoItem] = []
     var activeRepoID: String?
@@ -118,10 +127,57 @@ final class AppState {
     }
 
     init() {
+        if UserDefaults.standard.object(forKey: showSidebarDefaultsKey) != nil {
+            showRepoSidebar = UserDefaults.standard.bool(forKey: showSidebarDefaultsKey)
+        }
+        if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
+            showLogPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
+        }
+        if let savedFontSize = UserDefaults.standard.object(forKey: editorFontSizeDefaultsKey) as? Double {
+            editorFontSize = min(max(CGFloat(savedFontSize), XcodeTheme.minCodeFontSize), XcodeTheme.maxCodeFontSize)
+        }
         startMemoryMonitor()
         Task {
             await loadSavedRepos()
         }
+    }
+
+    func toggleRepoSidebar() {
+        showRepoSidebar.toggle()
+        UserDefaults.standard.set(showRepoSidebar, forKey: showSidebarDefaultsKey)
+    }
+
+    func toggleLogPanel() {
+        showLogPanel.toggle()
+        UserDefaults.standard.set(showLogPanel, forKey: showLogPanelDefaultsKey)
+    }
+
+    func resetDefaultLayout() {
+        PersistentSplitDefaults.clearAllSavedLayouts()
+        showRepoSidebar = true
+        showLogPanel = true
+        UserDefaults.standard.set(true, forKey: showSidebarDefaultsKey)
+        UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        layoutResetToken += 1
+        statusBanner = "已重置默认窗口布局"
+    }
+
+    func setEditorFontSize(_ newSize: CGFloat) {
+        let clamped = min(max(newSize, XcodeTheme.minCodeFontSize), XcodeTheme.maxCodeFontSize)
+        editorFontSize = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: editorFontSizeDefaultsKey)
+    }
+
+    func increaseEditorFontSize() {
+        setEditorFontSize(editorFontSize + XcodeTheme.codeFontStep)
+    }
+
+    func decreaseEditorFontSize() {
+        setEditorFontSize(editorFontSize - XcodeTheme.codeFontStep)
+    }
+
+    func resetEditorFontSize() {
+        setEditorFontSize(XcodeTheme.defaultCodeFontSize)
     }
 
     private func startMemoryMonitor() {
@@ -695,6 +751,12 @@ final class AppState {
             } else if diffTarget == nil, let firstChange = freshChanges.first {
                 await openWorkingDiff(for: firstChange)
             }
+
+            // Auto-preload the latest commit's detail & file tree into the bottom log panel
+            // without overwriting the active working-tree Diff in the top workspace.
+            if selectedCommitID == nil, let latestCommit = commits.first {
+                await preloadCommitMetadata(hash: latestCommit.hash)
+            }
         } catch {
             reportError(error, title: "刷新仓库失败")
         }
@@ -1064,6 +1126,33 @@ final class AppState {
             }
         }
         diffLoadTask = task
+        await task.value
+    }
+
+    /// Loads commit detail and changed file list for the bottom log panel without altering the open Diff.
+    func preloadCommitMetadata(hash: String) async {
+        guard let repo = activeRepo else { return }
+        let repoPath = repo.path
+        selectedCommitID = hash
+        commitDetailTask?.cancel()
+        isLoadingCommitDetail = true
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                async let filesTask = self.git.commitFiles(at: repoPath, commitHash: hash)
+                async let detailTask = self.git.commitDetail(at: repoPath, commitHash: hash)
+                let (files, detail) = try await (filesTask, detailTask)
+                guard !Task.isCancelled, self.activeRepoID == repoPath, self.selectedCommitID == hash else { return }
+                self.commitFiles = files
+                self.selectedCommitDetail = detail
+                self.isLoadingCommitDetail = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLoadingCommitDetail = false
+            }
+        }
+        commitDetailTask = task
         await task.value
     }
 

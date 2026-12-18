@@ -125,20 +125,20 @@ struct ChangeFileTreeView: View {
                 .foregroundStyle(.secondary)
 
             Text(node.name)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(XcodeTheme.sidebarFolder)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
             Text("\(node.fileCount)")
-                .font(.system(size: 10, design: .monospaced))
+                .font(XcodeTheme.sidebarSecondary)
                 .foregroundStyle(.tertiary)
 
             Spacer(minLength: 4)
         }
         .padding(.leading, CGFloat(depth) * 14 + 4)
         .padding(.trailing, 6)
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onTapGesture {
             toggleCollapse(node.id)
@@ -163,7 +163,7 @@ struct ChangeFileTreeView: View {
             FileIconView(path: file.path)
 
             Text(file.fileName)
-                .font(.system(size: 12, weight: .semibold))
+                .font(XcodeTheme.sidebarPrimary)
                 .foregroundStyle(file.status == .deleted ? .secondary : .primary)
                 .strikethrough(file.status == .deleted, color: .secondary)
                 .lineLimit(1)
@@ -171,7 +171,7 @@ struct ChangeFileTreeView: View {
 
             if showDirectorySuffix && !file.directoryPath.isEmpty {
                 Text(file.directoryPath)
-                    .font(.system(size: 10.5))
+                    .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.head)
@@ -185,7 +185,7 @@ struct ChangeFileTreeView: View {
                     onDoubleClickFile(file)
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
@@ -197,7 +197,7 @@ struct ChangeFileTreeView: View {
                     onDiscardFile(file)
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
@@ -205,13 +205,13 @@ struct ChangeFileTreeView: View {
             }
 
             Text(file.status.label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(XcodeTheme.monoBadgeBold)
                 .foregroundStyle(statusColor(file.status))
                 .frame(width: 16, alignment: .trailing)
         }
         .padding(.leading, CGFloat(depth) * 14 + 4)
         .padding(.trailing, 6)
-        .padding(.vertical, 3.5)
+        .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)

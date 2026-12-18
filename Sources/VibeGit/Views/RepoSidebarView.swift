@@ -9,11 +9,11 @@ struct RepoSidebarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("仓库 & Worktrees")
-                    .font(.caption.weight(.semibold))
+                    .font(XcodeTheme.panelHeader)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text("⌘1-9")
-                    .font(.caption2)
+                    .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 10)
@@ -38,12 +38,12 @@ struct RepoSidebarView: View {
                             .font(.caption)
                             .padding(.leading, repo.isWorktree ? 12 : 0)
 
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(repo.name)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(XcodeTheme.sidebarPrimary)
                                 .lineLimit(1)
                             Text(repo.branch)
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(XcodeTheme.sidebarBranchMono)
                                 .foregroundStyle(repo.isGitRepo ? Color.secondary : Color.orange)
                                 .lineLimit(1)
                         }
@@ -52,13 +52,14 @@ struct RepoSidebarView: View {
 
                         if repo.dirtyCount > 0 {
                             Text("\(repo.dirtyCount)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .font(XcodeTheme.monoBadgeBold)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
                                 .background(Color.accentColor.opacity(0.18))
                                 .clipShape(Capsule())
                         }
                     }
+                    .padding(.vertical, 2)
                     .tag(repo.id)
                     .contextMenu {
                         if !repo.isWorktree {
@@ -77,7 +78,7 @@ struct RepoSidebarView: View {
 
             Divider()
             Text("支持 ⌘/⇧ 多选或拖入多个文件夹")
-                .font(.caption2)
+                .font(XcodeTheme.sidebarSecondary)
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)

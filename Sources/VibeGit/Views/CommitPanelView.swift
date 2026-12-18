@@ -28,8 +28,9 @@ struct CommitPanelView: View {
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("提交 (\(appState.workingChanges.count) 个更改)")
-                    .font(.caption.weight(.semibold))
+                Text("提交 (\(appState.workingChanges.count))")
+                    .font(XcodeTheme.panelHeader)
+                    .lineLimit(1)
 
                 Spacer()
 
@@ -47,10 +48,10 @@ struct CommitPanelView: View {
 
                 Button("全选") { appState.setAllChecked(true) }
                     .buttonStyle(.borderless)
-                    .font(.caption)
+                    .font(XcodeTheme.toolbarControl)
                 Button("全不选") { appState.setAllChecked(false) }
                     .buttonStyle(.borderless)
-                    .font(.caption)
+                    .font(XcodeTheme.toolbarControl)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -58,8 +59,23 @@ struct CommitPanelView: View {
 
             Divider()
 
-            VSplitView {
-                // Top: Working tree changes
+            PersistentSplitView(
+                axis: .vertical,
+                autosaveName: "commit.treeComposer",
+                resetToken: appState.layoutResetToken,
+                firstSpec: SplitPaneSpec(
+                    minSize: 100,
+                    defaultSizing: .flexible,
+                    holdingPriority: .defaultLow
+                ),
+                secondSpec: SplitPaneSpec(
+                    minSize: 135,
+                    maxSize: 360,
+                    defaultSizing: .fixed(160),
+                    holdingPriority: .defaultHigh
+                )
+            ) {
+                // Top: Working tree changes (~68% by default, absorbs extra vertical height)
                 Group {
                     if appState.activeRepo?.isGitRepo == false {
                         VStack(spacing: 6) {
@@ -73,6 +89,7 @@ struct CommitPanelView: View {
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .textBackgroundColor))
                     } else if appState.workingChanges.isEmpty {
                         VStack(spacing: 6) {
                             Spacer()
@@ -82,6 +99,7 @@ struct CommitPanelView: View {
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .textBackgroundColor))
                     } else {
                         ChangeFileTreeView(
                             files: appState.workingChanges,
@@ -129,18 +147,18 @@ struct CommitPanelView: View {
                         )
                     }
                 }
-                .frame(minHeight: 80, idealHeight: 165, maxHeight: .infinity)
-
-                // Bottom: Resizable Multiline Commit Composer
+            } second: {
+                // Bottom: Compact resizable multiline commit composer (~160pt default)
                 VStack(alignment: .leading, spacing: 6) {
                     let checkedCount = appState.workingChanges.filter(\.isChecked).count
-                    HStack(spacing: 8) {
-                        Toggle("修正 (Amend)", isOn: Binding(
+                    HStack(spacing: 6) {
+                        Toggle("Amend", isOn: Binding(
                             get: { appState.isAmend },
                             set: { appState.setAmend($0) }
                         ))
                         .toggleStyle(.checkbox)
-                        .font(.caption)
+                        .font(XcodeTheme.toolbarControl)
+                        .help("修正最近一次提交 (git commit --amend)")
 
                         Button {
                             appState.generateCommitMessage()
@@ -152,10 +170,10 @@ struct CommitPanelView: View {
                                     Text("取消")
                                 }
                             } else {
-                                Label("AI 生成", systemImage: "sparkles")
+                                Label("AI", systemImage: "sparkles")
                             }
                         }
-                        .font(.caption)
+                        .font(XcodeTheme.toolbarControl)
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .help(appState.isGeneratingCommitMessage ? "点击取消生成" : "根据已勾选的变更生成 Git 提交信息")
@@ -167,23 +185,24 @@ struct CommitPanelView: View {
                         Spacer()
 
                         if subjectLineLength > 0 {
-                            Text("首行 \(subjectLineLength) 字")
-                                .font(.system(size: 10, design: .monospaced))
+                            Text("\(subjectLineLength)字")
+                                .font(XcodeTheme.monoBadge)
                                 .foregroundStyle(subjectCounterColor)
-                                .help("建议首行摘要控制在 50~72 字符以内")
+                                .help("首行摘要字符数（建议 50~72 字符以内）")
                         }
 
-                        Text("已勾选 \(checkedCount)")
-                            .font(.caption2)
+                        Text("已选 \(checkedCount)")
+                            .font(XcodeTheme.sidebarSecondary)
                             .foregroundStyle(.secondary)
                     }
 
                     TextEditor(text: $state.commitMessage)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(XcodeTheme.commitInputFont(codeFontSize: appState.editorFontSize))
+                        .lineSpacing(3)
                         .scrollContentBackground(.hidden)
-                        .padding(4)
-                        .background(Color(nsColor: .textBackgroundColor))
-                        .frame(minHeight: 72, idealHeight: 110, maxHeight: .infinity)
+                        .padding(6)
+                        .background(XcodeTheme.editorBackgroundColor)
+                        .frame(minHeight: 68, maxHeight: .infinity)
                         .overlay(
                             RoundedRectangle(cornerRadius: 5)
                                 .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
@@ -204,9 +223,11 @@ struct CommitPanelView: View {
                     }
                 }
                 .padding(8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .controlBackgroundColor))
-                .frame(minHeight: 138, idealHeight: 170)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

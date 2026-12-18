@@ -14,6 +14,7 @@ struct AISettingsView: View {
 
     @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
     @State private var doubleClickExternal: Bool = false
+    @State private var editorFontSize: Double = Double(XcodeTheme.defaultCodeFontSize)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -41,6 +42,30 @@ struct AISettingsView: View {
             }
 
             Form {
+                Section("外观与编辑器字体") {
+                    HStack {
+                        Stepper(
+                            value: $editorFontSize,
+                            in: Double(XcodeTheme.minCodeFontSize)...Double(XcodeTheme.maxCodeFontSize),
+                            step: Double(XcodeTheme.codeFontStep)
+                        ) {
+                            HStack(spacing: 6) {
+                                Text("代码字号 (SF Mono)")
+                                Text(String(format: "%.1f pt", editorFontSize))
+                                    .font(XcodeTheme.monoBadgeBold)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("重置默认") {
+                            editorFontSize = Double(XcodeTheme.defaultCodeFontSize)
+                        }
+                        .controlSize(.small)
+                    }
+                    Text("快捷键：⌘+ 放大、⌘- 缩小、⌘0 重置（支持自动跟随系统暗/亮色 Xcode 主题）")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("外部编辑器") {
                     Picker("默认外部编辑器", selection: $selectedEditorID) {
                         ForEach(appState.installedEditors) { editor in
@@ -115,6 +140,7 @@ struct AISettingsView: View {
                         editorID: selectedEditorID,
                         doubleClickExternal: doubleClickExternal
                     )
+                    appState.setEditorFontSize(CGFloat(editorFontSize))
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -134,6 +160,7 @@ struct AISettingsView: View {
 
             selectedEditorID = appState.defaultExternalEditorID
             doubleClickExternal = appState.doubleClickOpensExternal
+            editorFontSize = Double(appState.editorFontSize)
         }
     }
 }

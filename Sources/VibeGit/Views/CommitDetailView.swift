@@ -11,12 +11,12 @@ struct CommitDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text("提交详情")
-                    .font(.caption2.weight(.semibold))
+                    .font(XcodeTheme.panelHeader)
                     .foregroundStyle(.secondary)
 
                 if let detail {
                     Text(detail.shortHash)
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(XcodeTheme.monoBadge)
                         .foregroundStyle(.tertiary)
                 }
 
@@ -24,7 +24,7 @@ struct CommitDetailView: View {
 
                 if let toast = copiedToast {
                     Text(toast)
-                        .font(.caption2)
+                        .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.green)
                 }
 
@@ -33,7 +33,7 @@ struct CommitDetailView: View {
                         copyToClipboard(detail.hash, toast: "已复制 Hash")
                     } label: {
                         Image(systemName: "number")
-                            .font(.caption2)
+                            .font(XcodeTheme.sidebarSecondary)
                     }
                     .buttonStyle(.borderless)
                     .help("复制完整 Hash (\(detail.hash))")
@@ -42,7 +42,7 @@ struct CommitDetailView: View {
                         copyToClipboard(detail.fullMessage, toast: "已复制提交信息")
                     } label: {
                         Label("复制信息", systemImage: "doc.on.doc")
-                            .font(.caption2)
+                            .font(XcodeTheme.sidebarSecondary)
                     }
                     .buttonStyle(.borderless)
                     .help("复制完整多行提交信息")
@@ -67,43 +67,44 @@ struct CommitDetailView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         // Full multiline commit message (never truncated, selectable)
                         Text(detail.subject)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(XcodeTheme.commitDetailSubject)
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         if !detail.body.isEmpty {
                             Text(detail.body)
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(XcodeTheme.commitDetailBody)
+                                .lineSpacing(3.5)
                                 .foregroundStyle(.primary.opacity(0.9))
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(6)
+                                .padding(8)
                                 .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
                                 .clipShape(RoundedRectangle(cornerRadius: 4))
                         }
 
                         Divider()
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
                                 Image(systemName: "person")
-                                    .font(.caption2)
+                                    .font(XcodeTheme.commitDetailMeta)
                                     .foregroundStyle(.secondary)
                                 Text(detail.authorEmail.isEmpty ? detail.author : "\(detail.author) <\(detail.authorEmail)>")
-                                    .font(.caption2)
+                                    .font(XcodeTheme.commitDetailMeta)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: "clock")
-                                    .font(.caption2)
+                                    .font(XcodeTheme.commitDetailMeta)
                                     .foregroundStyle(.secondary)
                                 Text(detail.dateISO)
-                                    .font(.system(size: 10, design: .monospaced))
+                                    .font(XcodeTheme.commitDetailMetaMono)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }

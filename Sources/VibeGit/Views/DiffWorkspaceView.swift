@@ -17,10 +17,10 @@ struct DiffWorkspaceView: View {
                     FileIconView(path: target.filePath)
 
                     Text(target.filePath)
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .font(XcodeTheme.monoBadgeBold)
                         .lineLimit(1)
                         .truncationMode(.head)
-                        .layoutPriority(1)
+                        .layoutPriority(0)
                         .help(target.filePath)
 
                     if appState.hasUnsavedDiffEdits {
@@ -29,7 +29,7 @@ struct DiffWorkspaceView: View {
                                 .fill(Color.red)
                                 .frame(width: 6, height: 6)
                             Text("未保存")
-                                .font(.caption2.weight(.semibold))
+                                .font(XcodeTheme.sidebarSecondary)
                                 .foregroundStyle(.red)
                         }
                         .fixedSize()
@@ -41,7 +41,7 @@ struct DiffWorkspaceView: View {
 
                     if descriptor.language != .plain {
                         Text(descriptor.language.displayName)
-                            .font(.caption2)
+                            .font(XcodeTheme.sidebarSecondary)
                             .foregroundStyle(.secondary)
                             .fixedSize()
                             .padding(.horizontal, 5)
@@ -52,7 +52,7 @@ struct DiffWorkspaceView: View {
 
                     if let encoding = appState.diffResult?.detectedEncodingName {
                         Text(encoding)
-                            .font(.caption2)
+                            .font(XcodeTheme.sidebarSecondary)
                             .foregroundStyle(.orange)
                             .fixedSize()
                             .padding(.horizontal, 5)
@@ -67,12 +67,12 @@ struct DiffWorkspaceView: View {
                             HStack(spacing: 4) {
                                 if stats.added > 0 {
                                     Text("+\(stats.added)")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .font(XcodeTheme.monoBadgeBold)
                                         .foregroundStyle(.green)
                                 }
                                 if stats.deleted > 0 {
                                     Text("-\(stats.deleted)")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .font(XcodeTheme.monoBadgeBold)
                                         .foregroundStyle(.red)
                                 }
                             }
@@ -99,6 +99,7 @@ struct DiffWorkspaceView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .frame(width: 176)
+                    .fixedSize()
                     .help("切换 双排并排 / 单栏统一 / 仅源码编辑 模式")
 
                     // External Editor & Finder buttons
@@ -109,6 +110,7 @@ struct DiffWorkspaceView: View {
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
+                    .fixedSize()
                     .help("在外部编辑器打开 (\(appState.defaultExternalEditor.name))")
 
                     Button {
@@ -118,6 +120,7 @@ struct DiffWorkspaceView: View {
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
+                    .fixedSize()
                     .help("在 Finder 中显示")
                 }
 
@@ -250,6 +253,7 @@ struct DiffWorkspaceView: View {
                             filePath: target.filePath,
                             isEditable: target.isEditable,
                             displayMode: appState.diffDisplayMode,
+                            fontSize: appState.editorFontSize,
                             clearToken: appState.diffClearToken,
                             scrollTarget: scrollTarget
                         ) { updatedText in

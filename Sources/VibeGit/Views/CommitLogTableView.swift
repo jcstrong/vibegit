@@ -21,33 +21,39 @@ struct CommitLogTableView: NSViewRepresentable {
 
         let tableView = NSTableView()
         tableView.headerView = nil
-        tableView.rowHeight = 24
+        tableView.rowHeight = XcodeTheme.logRowHeight
         tableView.intercellSpacing = NSSize(width: 6, height: 0)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.selectionHighlightStyle = .regular
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.delegate = context.coordinator
         tableView.dataSource = context.coordinator
 
         let subjectCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("subject"))
+        subjectCol.minWidth = 120
+        subjectCol.width = 300
         subjectCol.resizingMask = .autoresizingMask
         tableView.addTableColumn(subjectCol)
 
         let authorCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("author"))
-        authorCol.width = 90
-        authorCol.minWidth = 65
-        authorCol.maxWidth = 140
+        authorCol.width = 74
+        authorCol.minWidth = 56
+        authorCol.maxWidth = 120
+        authorCol.resizingMask = .userResizingMask
         tableView.addTableColumn(authorCol)
 
         let dateCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("date"))
-        dateCol.width = 88
-        dateCol.minWidth = 65
-        dateCol.maxWidth = 120
+        dateCol.width = 76
+        dateCol.minWidth = 60
+        dateCol.maxWidth = 110
+        dateCol.resizingMask = .userResizingMask
         tableView.addTableColumn(dateCol)
 
         let hashCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hash"))
-        hashCol.width = 62
-        hashCol.minWidth = 56
-        hashCol.maxWidth = 76
+        hashCol.width = 58
+        hashCol.minWidth = 52
+        hashCol.maxWidth = 72
+        hashCol.resizingMask = .userResizingMask
         tableView.addTableColumn(hashCol)
 
         scrollView.documentView = tableView
@@ -160,23 +166,23 @@ struct CommitLogTableView: NSViewRepresentable {
                 switch id.rawValue {
                 case "subject":
                     tf.stringValue = commit.subject
-                    tf.font = .systemFont(ofSize: 12)
+                    tf.font = XcodeTheme.logSubjectNSFont
                     tf.textColor = .labelColor
                     tf.alignment = .left
                     tf.toolTip = commit.hasBody ? "\(commit.subject)\n（点击查看完整多行提交信息）" : commit.subject
                 case "author":
                     tf.stringValue = commit.author
-                    tf.font = .systemFont(ofSize: 11)
+                    tf.font = XcodeTheme.logMetaNSFont
                     tf.textColor = .secondaryLabelColor
                     tf.alignment = .left
                 case "date":
                     tf.stringValue = commit.relativeDate
-                    tf.font = .systemFont(ofSize: 11)
+                    tf.font = XcodeTheme.logMetaNSFont
                     tf.textColor = .secondaryLabelColor
                     tf.alignment = .right
                 case "hash":
                     tf.stringValue = commit.shortHash
-                    tf.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                    tf.font = XcodeTheme.logHashNSFont
                     tf.textColor = .tertiaryLabelColor
                     tf.alignment = .right
                 default:

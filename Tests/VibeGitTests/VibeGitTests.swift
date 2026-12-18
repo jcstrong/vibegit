@@ -598,18 +598,63 @@ struct VibeGitTests {
 
         let jsonText = #"{"enabled": true, "count": 10}"#
         let jsonTokens = SyntaxHighlighter.tokenize(text: jsonText, language: .json)
-        #expect(jsonTokens.contains { $0.kind == .property })
+        #expect(jsonTokens.contains { $0.kind == .functionOrProperty })
         #expect(jsonTokens.contains { $0.kind == .keyword })
         #expect(jsonTokens.contains { $0.kind == .number })
 
-        let mdText = "# Heading\nUse `code` here\n"
+        let mdText = "# Heading\nUse `code` here https://example.com\n"
         let mdTokens = SyntaxHighlighter.tokenize(text: mdText, language: .markdown)
         #expect(mdTokens.contains { $0.kind == .heading })
         #expect(mdTokens.contains { $0.kind == .string })
+        #expect(mdTokens.contains { $0.kind == .url })
 
         let oversized = String(repeating: "let x = 1\n", count: 30_000)
         #expect(oversized.utf8.count > SyntaxHighlighter.maxHighlightBytes)
         #expect(SyntaxHighlighter.tokenize(text: oversized, language: .swift).isEmpty)
+    }
+
+    @Test("SyntaxHighlighter matches Xcode semantic tokens and protects strings & comments")
+    func syntaxHighlighterXcodeTokensAndProtectedRanges() {
+        let swiftSample = """
+        // MARK: - Main Section
+        // struct FakeInComment func 999
+        #if DEBUG
+        @MainActor
+        struct DemoModel {
+            let title: String = "struct FakeInString func 123"
+            func computeTotal() -> Int {
+                return title.count
+            }
+        }
+        #endif
+        """
+        let nsSample = swiftSample as NSString
+        let tokens = SyntaxHighlighter.tokenize(text: swiftSample, language: .swift)
+
+        func tokenKind(for substring: String) -> SyntaxTokenKind? {
+            let range = nsSample.range(of: substring)
+            guard range.location != NSNotFound else { return nil }
+            return tokens.first(where: { NSIntersectionRange($0.range, range).length > 0 })?.kind
+        }
+
+        #expect(tokenKind(for: "// MARK: - Main Section") == .markComment)
+        #expect(tokenKind(for: "FakeInComment") == .comment)
+        #expect(tokenKind(for: "FakeInString") == .string)
+        #expect(tokenKind(for: "#if DEBUG") == .preprocessor)
+        #expect(tokenKind(for: "@MainActor") == .attribute)
+        #expect(tokenKind(for: "DemoModel") == .typeDeclaration)
+        #expect(tokenKind(for: "computeTotal") == .funcDeclaration)
+        #expect(tokenKind(for: "String") == .systemType)
+        #expect(tokenKind(for: "Int") == .systemType)
+        #expect(tokenKind(for: "count") == .functionOrProperty)
+
+        // Ensure no keyword/number token ever overlaps inside the string or comment ranges
+        let commentRange = nsSample.range(of: "// struct FakeInComment func 999")
+        let stringRange = nsSample.range(of: "\"struct FakeInString func 123\"")
+        let overlappingComment = tokens.filter { NSIntersectionRange($0.range, commentRange).length > 0 }
+        let overlappingString = tokens.filter { NSIntersectionRange($0.range, stringRange).length > 0 }
+        #expect(overlappingComment.count == 1 && overlappingComment[0].kind == .comment)
+        #expect(overlappingString.count == 1 && overlappingString[0].kind == .string)
     }
 
     @Test("DiffParser, FileTypeIcon, SyntaxHighlighter, and LineIndex stay well under 100 MB footprint")
@@ -642,6 +687,7 @@ struct VibeGitTests {
             filePath: "test.swift",
             isEditable: true,
             displayMode: .sideBySide,
+            fontSize: XcodeTheme.defaultCodeFontSize,
             clearToken: 0,
             scrollTarget: nil
         ) { updated in
@@ -691,29 +737,84 @@ struct VibeGitTests {
         #expect(rightTV.string.hasPrefix("// typed\n"))
         #expect(latestText.hasPrefix("// typed\n"))
 
-        // Also render full MainView in a 1380x860 NSWindow to verify real layout end-to-end
+        // Switch to single-column (.unified) mode on an editable working file and verify it remains full-width & editable
+        var unifiedEdited = ""
+        let unifiedView = SideBySideDiffView(
+            diffResult: diff,
+            filePath: "test.swift",
+            isEditable: true,
+            displayMode: .unified,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { updated in
+            unifiedEdited = updated
+        }
+        .frame(width: 800, height: 500)
+        hosting.rootView = unifiedView
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+
+        #expect(split.isHidden == false)
+        #expect(split.arrangedSubviews[0].isHidden == true)
+        #expect(split.arrangedSubviews[1].isHidden == false)
+        #expect(rightTV.isEditable == true)
+        rightTV.insertText("// unified-edit\n", replacementRange: NSRange(location: 0, length: 0))
+        #expect(unifiedEdited.hasPrefix("// unified-edit\n"))
+
+        // Also verify full MainView T-layout in a 1440x880 NSWindow (fresh default layout)
+        PersistentSplitDefaults.clearAllSavedLayouts()
         let appState = AppState()
+        appState.showRepoSidebar = true
+        appState.showLogPanel = true
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
         await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
-        let mainHosting = NSHostingView(rootView: MainView().environment(appState).frame(width: 1380, height: 860))
+        // Verify latest commit metadata was preloaded without overwriting working tree diff
+        #expect(appState.selectedCommitID != nil)
+        #expect(appState.selectedCommitDetail != nil)
+        if !appState.workingChanges.isEmpty {
+            if case .workingFile = appState.diffTarget {
+                // Working diff preserved!
+            } else {
+                Issue.record("Expected workingFile diffTarget to be preserved after commit metadata preload")
+            }
+        }
+
+        let mainHosting = NSHostingView(rootView: MainView().environment(appState).frame(width: 1440, height: 880))
         let mainWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 880),
             styleMask: [.titled, .resizable],
             backing: .buffered,
             defer: false
         )
         mainWindow.contentView = mainHosting
         mainWindow.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(300))
         mainWindow.layoutIfNeeded()
+        mainWindow.displayIfNeeded()
 
         let mainSplits = findViews(of: BalancedDiffSplitView.self, in: mainHosting)
         #expect(mainSplits.count == 1)
         if let ms = mainSplits.first {
-            #expect(ms.frame.width >= 360)
-            #expect(ms.arrangedSubviews[0].frame.width >= 150)
-            #expect(ms.arrangedSubviews[1].frame.width >= 150)
+            // In the T-layout at 1440px wide (sidebar 185 + commit 290), Diff should get ~960px!
+            #expect(ms.frame.width >= 800)
+            #expect(ms.arrangedSubviews[0].frame.width >= 350)
+            #expect(ms.arrangedSubviews[1].frame.width >= 350)
         }
+    }
+
+    @Test("PersistentSplitDefaults saves, loads, and clears split positions")
+    func persistentSplitDefaultsRoundTrip() {
+        let testKey = "test.unit.split"
+        defer { PersistentSplitDefaults.clearAllSavedLayouts() }
+
+        PersistentSplitDefaults.savePositions([185.0, 475.0], for: testKey)
+        let loaded = PersistentSplitDefaults.loadPositions(for: testKey)
+        #expect(loaded == [185.0, 475.0])
+
+        PersistentSplitDefaults.clearAllSavedLayouts()
+        #expect(PersistentSplitDefaults.loadPositions(for: testKey) == nil)
     }
 
     private func runSyncGit(_ args: [String], in directory: String) throws {

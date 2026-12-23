@@ -9,9 +9,15 @@ let package = Package(
     products: [
         .executable(name: "VibeGit", targets: ["VibeGit"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.99.6")
+    ],
     targets: [
         .executableTarget(
             name: "VibeGit",
+            dependencies: [
+                .product(name: "SwiftTerm", package: "SwiftTerm")
+            ],
             path: "Sources/VibeGit"
         ),
         .testTarget(

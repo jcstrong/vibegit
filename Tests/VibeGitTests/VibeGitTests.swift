@@ -766,7 +766,8 @@ struct VibeGitTests {
         // Also verify full MainView T-layout in a 1440x880 NSWindow (no permanent sidebar)
         PersistentSplitDefaults.clearAllSavedLayouts()
         let appState = AppState()
-        appState.showLogPanel = true
+        appState.showBottomPanel = true
+        appState.activeBottomPanel = .gitLog
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
         await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
         // Verify latest commit metadata was preloaded without overwriting working tree diff
@@ -925,6 +926,36 @@ struct VibeGitTests {
         #expect(result.collapsedUntrackedDirs == true)
         #expect(result.changes.count == 1)
         #expect(result.changes[0].path == "fake_node_modules/")
+    }
+
+    @MainActor
+    @Test("Bottom panel mode switches between Git Log and Terminal cleanly")
+    func testBottomPanelToggle() async throws {
+        let appState = AppState()
+        appState.showBottomPanel = true
+        appState.activeBottomPanel = .gitLog
+        #expect(appState.isGitLogVisible == true)
+        #expect(appState.isTerminalVisible == false)
+
+        // Switching from Git Log to Terminal keeps panel visible and spawns initial tab
+        appState.toggleBottomPanel(.terminal)
+        #expect(appState.showBottomPanel == true)
+        #expect(appState.isTerminalVisible == true)
+        #expect(appState.isGitLogVisible == false)
+        #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey).count == 1)
+
+        // Clicking Terminal again hides the bottom panel while preserving the session
+        appState.toggleBottomPanel(.terminal)
+        #expect(appState.showBottomPanel == false)
+        #expect(appState.isTerminalVisible == false)
+        #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey).count == 1)
+
+        // Switching back to Git Log shows Git Log
+        appState.toggleBottomPanel(.gitLog)
+        #expect(appState.showBottomPanel == true)
+        #expect(appState.isGitLogVisible == true)
+
+        appState.terminateAllTerminals()
     }
 
     private func runSyncGit(_ args: [String], in directory: String) throws {

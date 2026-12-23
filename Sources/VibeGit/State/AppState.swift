@@ -2,6 +2,11 @@ import Foundation
 import Observation
 import AppKit
 
+enum BottomPanelMode: String, Sendable {
+    case gitLog
+    case terminal
+}
+
 enum DiffTarget: Equatable {
     case workingFile(FileChange)
     case commitFile(commitHash: String, file: FileChange)
@@ -36,10 +41,19 @@ final class AppState {
 
     // Layout toggles, popovers, split reset & editor font size
     var showRepoSwitcherPopover: Bool = false
-    var showLogPanel: Bool = true
+    var showBottomPanel: Bool = true
+    var activeBottomPanel: BottomPanelMode = .gitLog
     var showPerfMetrics: Bool = true
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
+
+    var isGitLogVisible: Bool { showBottomPanel && activeBottomPanel == .gitLog }
+    var isTerminalVisible: Bool { showBottomPanel && activeBottomPanel == .terminal }
+
+    let terminalManager = TerminalSessionManager()
+
+    var activeTerminalRepoKey: String { activeRepo?.id ?? "__home__" }
+    var activeTerminalWorkingDirectory: String { activeRepo?.path ?? NSHomeDirectory() }
 
     var repos: [RepoItem] = []
     var activeRepoID: String?
@@ -134,13 +148,21 @@ final class AppState {
 
     init() {
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
-            showLogPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
+            showBottomPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
         if UserDefaults.standard.object(forKey: showPerfMetricsDefaultsKey) != nil {
             showPerfMetrics = UserDefaults.standard.bool(forKey: showPerfMetricsDefaultsKey)
         }
         if let savedFontSize = UserDefaults.standard.object(forKey: editorFontSizeDefaultsKey) as? Double {
             editorFontSize = min(max(CGFloat(savedFontSize), XcodeTheme.minCodeFontSize), XcodeTheme.maxCodeFontSize)
+        }
+        terminalManager.onTabProcessExited = { [weak self] repoKey, tabID in
+            guard let self else { return }
+            let wasLast = self.terminalManager.closeTab(id: tabID, for: repoKey)
+            if wasLast, repoKey == self.activeTerminalRepoKey, self.isTerminalVisible {
+                self.showBottomPanel = false
+                UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
+            }
         }
         if showPerfMetrics {
             startMemoryMonitor()
@@ -185,14 +207,58 @@ final class AppState {
         showRepoSwitcherPopover.toggle()
     }
 
-    func toggleLogPanel() {
-        showLogPanel.toggle()
-        UserDefaults.standard.set(showLogPanel, forKey: showLogPanelDefaultsKey)
+    func toggleBottomPanel(_ mode: BottomPanelMode) {
+        if showBottomPanel && activeBottomPanel == mode {
+            showBottomPanel = false
+            UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+        } else {
+            activeBottomPanel = mode
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+            if mode == .terminal {
+                terminalManager.ensureInitialTab(
+                    for: activeTerminalRepoKey,
+                    workingDirectory: activeTerminalWorkingDirectory,
+                    fontSize: editorFontSize
+                )
+                terminalManager.focusRequestToken += 1
+            }
+        }
+    }
+
+    func createNewTerminalTab() {
+        if !isTerminalVisible {
+            activeBottomPanel = .terminal
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        }
+        terminalManager.createTab(
+            for: activeTerminalRepoKey,
+            workingDirectory: activeTerminalWorkingDirectory,
+            fontSize: editorFontSize
+        )
+    }
+
+    func selectTerminalTab(id: UUID) {
+        terminalManager.selectTab(id: id, for: activeTerminalRepoKey)
+    }
+
+    func closeTerminalTab(id: UUID) {
+        let wasLast = terminalManager.closeTab(id: id, for: activeTerminalRepoKey)
+        if wasLast, isTerminalVisible {
+            showBottomPanel = false
+            UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+        }
+    }
+
+    func terminateAllTerminals() {
+        terminalManager.terminateAllSessions()
     }
 
     func resetDefaultLayout() {
         PersistentSplitDefaults.clearAllSavedLayouts()
-        showLogPanel = true
+        showBottomPanel = true
+        activeBottomPanel = .gitLog
         UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
         layoutResetToken += 1
         statusBanner = "已重置默认窗口布局"
@@ -202,6 +268,7 @@ final class AppState {
         let clamped = min(max(newSize, XcodeTheme.minCodeFontSize), XcodeTheme.maxCodeFontSize)
         editorFontSize = clamped
         UserDefaults.standard.set(Double(clamped), forKey: editorFontSizeDefaultsKey)
+        terminalManager.updateFontSize(clamped)
     }
 
     func increaseEditorFontSize() {
@@ -552,6 +619,10 @@ final class AppState {
     }
 
     func removeRepo(id: String) async {
+        let removedIDs = repos.filter { $0.id == id || $0.parentRepoPath == id }.map(\.id)
+        for removedID in removedIDs {
+            terminalManager.closeAllTabs(for: removedID)
+        }
         repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
         if activeRepoID == id {
@@ -575,6 +646,14 @@ final class AppState {
         fileWatcher.stop()
         clearActiveCaches()
         activeRepoID = id
+        if isTerminalVisible {
+            terminalManager.ensureInitialTab(
+                for: activeTerminalRepoKey,
+                workingDirectory: activeTerminalWorkingDirectory,
+                fontSize: editorFontSize
+            )
+            terminalManager.focusRequestToken += 1
+        }
         await refreshActiveRepo(forceReloadLog: true)
         startWatchingActiveRepo()
     }

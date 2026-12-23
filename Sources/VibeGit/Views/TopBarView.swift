@@ -225,13 +225,22 @@ struct TopBarView: View {
             .disabled(appState.isLoading)
 
             Button {
-                appState.toggleLogPanel()
+                appState.toggleBottomPanel(.gitLog)
             } label: {
                 Image(systemName: "rectangle.bottomthird.inset.filled")
-                    .foregroundStyle(appState.showLogPanel ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(appState.isGitLogVisible ? Color.accentColor : Color.secondary)
             }
             .controlSize(.small)
             .help("显示/隐藏 Git 日志底栏 (⌘J)")
+
+            Button {
+                appState.toggleBottomPanel(.terminal)
+            } label: {
+                Image(systemName: "terminal")
+                    .foregroundStyle(appState.isTerminalVisible ? Color.accentColor : Color.secondary)
+            }
+            .controlSize(.small)
+            .help("显示/隐藏终端底栏 (⌃`)")
 
             Button {
                 appState.refreshInstalledEditors()

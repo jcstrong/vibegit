@@ -113,7 +113,7 @@ struct MainView: View {
 
     @ViewBuilder
     private var mainWorkspaceArea: some View {
-        if appState.showLogPanel {
+        if appState.showBottomPanel {
             PersistentSplitView(
                 axis: .vertical,
                 autosaveName: "main.vertical",
@@ -131,8 +131,14 @@ struct MainView: View {
             ) {
                 topWorkspaceArea
             } second: {
-                LogPanelView()
-                    .environment(appState)
+                switch appState.activeBottomPanel {
+                case .gitLog:
+                    LogPanelView()
+                        .environment(appState)
+                case .terminal:
+                    TerminalPanelView()
+                        .environment(appState)
+                }
             }
         } else {
             topWorkspaceArea

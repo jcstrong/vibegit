@@ -2,9 +2,15 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 }
 
@@ -18,6 +24,12 @@ struct VibeGitApp: App {
             MainView()
                 .environment(appState)
                 .frame(minWidth: 1060, minHeight: 680)
+                .onAppear {
+                    let state = appState
+                    appDelegate.onWillTerminate = {
+                        state.terminateAllTerminals()
+                    }
+                }
         }
         .defaultSize(width: 1440, height: 880)
         .commands {
@@ -72,9 +84,14 @@ struct VibeGitApp: App {
                 .keyboardShortcut("\\", modifiers: .command)
 
                 Button("切换底部 Git 日志") {
-                    appState.toggleLogPanel()
+                    appState.toggleBottomPanel(.gitLog)
                 }
                 .keyboardShortcut("j", modifiers: .command)
+
+                Button("切换底部终端") {
+                    appState.toggleBottomPanel(.terminal)
+                }
+                .keyboardShortcut(KeyEquivalent("`"), modifiers: .control)
 
                 Divider()
 

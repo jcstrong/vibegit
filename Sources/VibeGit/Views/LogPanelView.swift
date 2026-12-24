@@ -3,6 +3,7 @@ import SwiftUI
 struct LogPanelView: View {
     @Environment(AppState.self) private var appState
     @State private var commitFilesViewMode: FileListViewMode = .tree
+    @FocusState private var isLogSearchFocused: Bool
 
     private var selectedCommitFilePath: String? {
         if case let .commitFile(_, file) = appState.diffTarget {
@@ -28,8 +29,12 @@ struct LogPanelView: View {
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
                     .frame(maxWidth: 320)
+                    .focused($isLogSearchFocused)
                     .onSubmit {
                         Task { await appState.searchFullHistory() }
+                    }
+                    .onChange(of: appState.logSearchFocusToken) { _, _ in
+                        isLogSearchFocused = true
                     }
 
                 if !appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

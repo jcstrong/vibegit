@@ -33,115 +33,75 @@ struct VibeGitApp: App {
         }
         .defaultSize(width: 1440, height: 880)
         .commands {
+            let shortcuts = appState.shortcutManager
+
+            CommandGroup(replacing: .appSettings) {
+                shortcutMenuButton(.openSettings, shortcuts: shortcuts)
+                shortcutMenuButton(.openKeymap, shortcuts: shortcuts)
+            }
+
             CommandGroup(after: .newItem) {
-                Button("添加 Git 仓库...") {
-                    appState.openRepoPicker()
-                }
-                .keyboardShortcut("o", modifiers: .command)
+                shortcutMenuButton(.openRepo, shortcuts: shortcuts)
+                shortcutMenuButton(.saveDiff, shortcuts: shortcuts)
+                shortcutMenuButton(.refresh, shortcuts: shortcuts)
+            }
 
-                Button("保存当前编辑器修改") {
-                    Task { await appState.saveEditedRightContent() }
-                }
-                .keyboardShortcut("s", modifiers: .command)
-                .disabled(!appState.hasUnsavedDiffEdits)
-
-                Button("刷新当前仓库") {
-                    Task { await appState.refreshActiveRepo(forceReloadLog: true) }
-                }
-                .keyboardShortcut("r", modifiers: .command)
+            CommandMenu("导航") {
+                shortcutMenuButton(.findAction, shortcuts: shortcuts)
+                shortcutMenuButton(.switchRepo, shortcuts: shortcuts)
+                shortcutMenuButton(.searchLog, shortcuts: shortcuts)
             }
 
             CommandMenu("Git") {
-                Button("提交 (Commit)") {
-                    Task { await appState.performCommit() }
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!appState.canCommit)
-
-                Button("提交并推送 (Commit & Push)") {
-                    Task { await appState.performCommitAndPush() }
-                }
-                .keyboardShortcut(.return, modifiers: [.command, .shift])
-                .disabled(!appState.canCommit || appState.isRemoteOperating)
+                shortcutMenuButton(.focusCommit, shortcuts: shortcuts)
+                shortcutMenuButton(.commit, shortcuts: shortcuts)
+                shortcutMenuButton(.commitAndPush, shortcuts: shortcuts)
+                shortcutMenuButton(.toggleAmend, shortcuts: shortcuts)
+                shortcutMenuButton(.generateCommitMessage, shortcuts: shortcuts)
 
                 Divider()
 
-                Button("下一个差异块") {
-                    appState.triggerHunkJump(offset: 1)
-                }
-                .keyboardShortcut(.downArrow, modifiers: .option)
+                shortcutMenuButton(.push, shortcuts: shortcuts)
+                shortcutMenuButton(.pull, shortcuts: shortcuts)
+                shortcutMenuButton(.fetch, shortcuts: shortcuts)
+                shortcutMenuButton(.branches, shortcuts: shortcuts)
+                shortcutMenuButton(.rollbackFile, shortcuts: shortcuts)
 
-                Button("上一个差异块") {
-                    appState.triggerHunkJump(offset: -1)
-                }
-                .keyboardShortcut(.upArrow, modifiers: .option)
+                Divider()
+
+                shortcutMenuButton(.nextHunk, shortcuts: shortcuts)
+                shortcutMenuButton(.prevHunk, shortcuts: shortcuts)
+                shortcutMenuButton(.nextFile, shortcuts: shortcuts)
+                shortcutMenuButton(.prevFile, shortcuts: shortcuts)
+                shortcutMenuButton(.cycleDiffMode, shortcuts: shortcuts)
+                shortcutMenuButton(.openExternalEditor, shortcuts: shortcuts)
+                shortcutMenuButton(.revealInFinder, shortcuts: shortcuts)
             }
 
             CommandMenu("运行") {
-                Button("运行 / 重新运行当前配置") {
-                    appState.runSelectedConfiguration()
-                }
-                .keyboardShortcut("r", modifiers: .control)
-                .disabled(appState.activeRepo == nil)
-
-                Button("停止运行") {
-                    appState.stopSelectedRunConfiguration()
-                }
-                .keyboardShortcut("r", modifiers: [.control, .shift])
-                .disabled(!appState.hasAnyRunningRunConfigurationInActiveRepo)
+                shortcutMenuButton(.runSelected, shortcuts: shortcuts)
+                shortcutMenuButton(.stopSelected, shortcuts: shortcuts)
 
                 Divider()
 
-                Button("编辑运行配置...") {
-                    appState.showRunConfigEditorSheet = true
-                }
-                .keyboardShortcut("r", modifiers: [.control, .option])
-                .disabled(appState.activeRepo == nil)
+                shortcutMenuButton(.editRunConfigurations, shortcuts: shortcuts)
+                shortcutMenuButton(.newTerminalTab, shortcuts: shortcuts)
             }
 
             CommandMenu("视图") {
-                Button("快速切换仓库") {
-                    appState.toggleRepoSwitcherPopover()
-                }
-                .keyboardShortcut("\\", modifiers: .command)
-
-                Button("切换底部 Git 日志") {
-                    appState.toggleBottomPanel(.gitLog)
-                }
-                .keyboardShortcut("j", modifiers: .command)
-
-                Button("切换底部终端") {
-                    appState.toggleBottomPanel(.terminal)
-                }
-                .keyboardShortcut(KeyEquivalent("`"), modifiers: .control)
-
-                Button("切换右侧 AI 助手侧边栏") {
-                    appState.toggleAIDrawer()
-                }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
+                shortcutMenuButton(.toggleGitLog, shortcuts: shortcuts)
+                shortcutMenuButton(.toggleTerminal, shortcuts: shortcuts)
+                shortcutMenuButton(.toggleAIDrawer, shortcuts: shortcuts)
 
                 Divider()
 
-                Button("放大代码字号") {
-                    appState.increaseEditorFontSize()
-                }
-                .keyboardShortcut("+", modifiers: .command)
-
-                Button("缩小代码字号") {
-                    appState.decreaseEditorFontSize()
-                }
-                .keyboardShortcut("-", modifiers: .command)
-
-                Button("重置代码字号") {
-                    appState.resetEditorFontSize()
-                }
-                .keyboardShortcut("0", modifiers: .command)
+                shortcutMenuButton(.increaseFontSize, shortcuts: shortcuts)
+                shortcutMenuButton(.decreaseFontSize, shortcuts: shortcuts)
+                shortcutMenuButton(.resetFontSize, shortcuts: shortcuts)
 
                 Divider()
 
-                Button("重置默认窗口布局") {
-                    appState.resetDefaultLayout()
-                }
+                shortcutMenuButton(.resetLayout, shortcuts: shortcuts)
             }
 
             CommandMenu("仓库切换") {
@@ -155,5 +115,15 @@ struct VibeGitApp: App {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func shortcutMenuButton(_ action: ShortcutAction, shortcuts: ShortcutManager) -> some View {
+        let _ = shortcuts.revision
+        Button(action.title) {
+            appState.executeShortcutAction(action)
+        }
+        .optionalKeyboardShortcut(shortcuts.shortcut(for: action))
+        .disabled(!appState.canExecute(action))
     }
 }

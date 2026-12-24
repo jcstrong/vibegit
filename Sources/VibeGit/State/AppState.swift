@@ -46,17 +46,23 @@ final class AppState {
 
     // Layout toggles, popovers, split reset & editor font size
     var showRepoSwitcherPopover: Bool = false
+    var showCommandPalette: Bool = false
+    var showBranchPopover: Bool = false
     var showBottomPanel: Bool = true
     var activeBottomPanel: BottomPanelMode = .gitLog
     var showAIDrawer: Bool = false
     var showPerfMetrics: Bool = true
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
+    var settingsInitialTab: AppSettingsTab = .general
+    var commitMessageFocusToken: Int = 0
+    var logSearchFocusToken: Int = 0
 
     var isGitLogVisible: Bool { showBottomPanel && activeBottomPanel == .gitLog }
     var isTerminalVisible: Bool { showBottomPanel && activeBottomPanel == .terminal }
 
     let terminalManager = TerminalSessionManager()
+    let shortcutManager: ShortcutManager
 
     // Run Configurations (per repository)
     var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
@@ -178,10 +184,12 @@ final class AppState {
 
     init(
         aiSessionStore: AISessionStore = AISessionStore(),
-        runConfigStore: RunConfigurationStore = RunConfigurationStore()
+        runConfigStore: RunConfigurationStore = RunConfigurationStore(),
+        shortcutManager: ShortcutManager = ShortcutManager()
     ) {
         self.aiSessionStore = aiSessionStore
         self.runConfigStore = runConfigStore
+        self.shortcutManager = shortcutManager
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showBottomPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
@@ -244,6 +252,211 @@ final class AppState {
 
     func toggleRepoSwitcherPopover() {
         showRepoSwitcherPopover.toggle()
+    }
+
+    func toggleCommandPalette() {
+        showCommandPalette.toggle()
+    }
+
+    func openSettings(tab: AppSettingsTab = .general) {
+        refreshInstalledEditors()
+        Task { await refreshHostingCapabilities() }
+        settingsInitialTab = tab
+        showAISettingsSheet = true
+    }
+
+    func openBranchPopover() {
+        guard activeRepo?.isGitRepo == true else { return }
+        showBranchPopover = true
+        Task { await loadBranches() }
+    }
+
+    func focusCommitMessage() {
+        commitMessageFocusToken += 1
+    }
+
+    func focusLogSearch() {
+        if !isGitLogVisible {
+            activeBottomPanel = .gitLog
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        }
+        logSearchFocusToken += 1
+    }
+
+    func selectAdjacentChangedFile(offset: Int) {
+        if case let .commitFile(hash, currentFile) = diffTarget {
+            guard !commitFiles.isEmpty else { return }
+            let currentIndex = commitFiles.firstIndex(where: { $0.path == currentFile.path }) ?? (offset >= 0 ? -1 : 0)
+            let nextIndex = (currentIndex + offset + commitFiles.count) % commitFiles.count
+            let nextFile = commitFiles[nextIndex]
+            requestNavigationWithUnsavedGuard {
+                await self.openCommitDiff(commitHash: hash, file: nextFile)
+            }
+            return
+        }
+
+        guard !workingChanges.isEmpty else { return }
+        let currentIndex: Int
+        if case let .workingFile(currentFile) = diffTarget {
+            currentIndex = workingChanges.firstIndex(where: { $0.path == currentFile.path }) ?? (offset >= 0 ? -1 : 0)
+        } else {
+            currentIndex = offset >= 0 ? -1 : 0
+        }
+        let nextIndex = (currentIndex + offset + workingChanges.count) % workingChanges.count
+        let nextFile = workingChanges[nextIndex]
+        requestNavigationWithUnsavedGuard {
+            await self.openWorkingDiff(for: nextFile)
+        }
+    }
+
+    func cycleDiffDisplayMode() {
+        let nextMode: DiffDisplayMode
+        switch diffDisplayMode {
+        case .sideBySide:
+            nextMode = .unified
+        case .unified:
+            nextMode = .sourceOnly
+        case .sourceOnly:
+            nextMode = .sideBySide
+        }
+        setUserDiffDisplayMode(nextMode)
+    }
+
+    func openCurrentDiffInExternalEditor() {
+        guard let target = diffTarget else { return }
+        openInExternalEditor(relativePath: target.filePath)
+    }
+
+    func revealCurrentDiffInFinder() {
+        guard let target = diffTarget else { return }
+        revealInFinder(relativePath: target.filePath)
+    }
+
+    func discardCurrentWorkingFile() {
+        guard case let .workingFile(file) = diffTarget else { return }
+        requestDiscardFile(file)
+    }
+
+    func canExecute(_ action: ShortcutAction) -> Bool {
+        switch action {
+        case .findAction, .switchRepo, .searchLog, .openRepo, .openSettings, .openKeymap,
+             .toggleGitLog, .toggleTerminal, .toggleAIDrawer,
+             .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout,
+             .newTerminalTab:
+            return true
+        case .focusCommit, .toggleAmend:
+            return activeRepo?.isGitRepo == true
+        case .commit:
+            return canCommit
+        case .commitAndPush:
+            return canCommit && !isRemoteOperating
+        case .push, .pull, .fetch:
+            return activeRepo?.isGitRepo == true && !isRemoteOperating
+        case .branches:
+            return activeRepo?.isGitRepo == true
+        case .rollbackFile:
+            if case .workingFile = diffTarget { return true }
+            return false
+        case .refresh:
+            return activeRepo != nil && !isLoading
+        case .generateCommitMessage:
+            let checkedCount = workingChanges.filter(\.isChecked).count
+            return isGeneratingCommitMessage || (activeRepo?.isGitRepo == true && (isAmend || checkedCount > 0))
+        case .saveDiff:
+            return hasUnsavedDiffEdits
+        case .nextHunk, .prevHunk:
+            return (diffResult?.hunks.isEmpty == false) && diffResult?.guardReason == nil
+        case .nextFile, .prevFile:
+            if case .commitFile = diffTarget {
+                return !commitFiles.isEmpty
+            }
+            return !workingChanges.isEmpty
+        case .cycleDiffMode, .openExternalEditor, .revealInFinder:
+            return diffTarget != nil
+        case .runSelected, .editRunConfigurations:
+            return activeRepo != nil
+        case .stopSelected:
+            return hasAnyRunningRunConfigurationInActiveRepo
+        }
+    }
+
+    func executeShortcutAction(_ action: ShortcutAction) {
+        guard canExecute(action) else { return }
+        switch action {
+        case .findAction:
+            toggleCommandPalette()
+        case .switchRepo:
+            toggleRepoSwitcherPopover()
+        case .searchLog:
+            focusLogSearch()
+        case .openRepo:
+            openRepoPicker()
+        case .openSettings:
+            openSettings(tab: .general)
+        case .openKeymap:
+            openSettings(tab: .keymap)
+        case .focusCommit:
+            focusCommitMessage()
+        case .commit:
+            Task { await performCommit() }
+        case .commitAndPush:
+            Task { await performCommitAndPush() }
+        case .push:
+            Task { await pushActiveRepo() }
+        case .pull:
+            Task { await pullActiveRepo() }
+        case .fetch:
+            Task { await fetchActiveRepo() }
+        case .branches:
+            openBranchPopover()
+        case .rollbackFile:
+            discardCurrentWorkingFile()
+        case .refresh:
+            Task { await refreshActiveRepo(forceReloadLog: true) }
+        case .toggleAmend:
+            setAmend(!isAmend)
+        case .generateCommitMessage:
+            generateCommitMessage()
+        case .saveDiff:
+            Task { await saveEditedRightContent() }
+        case .nextHunk:
+            triggerHunkJump(offset: 1)
+        case .prevHunk:
+            triggerHunkJump(offset: -1)
+        case .nextFile:
+            selectAdjacentChangedFile(offset: 1)
+        case .prevFile:
+            selectAdjacentChangedFile(offset: -1)
+        case .cycleDiffMode:
+            cycleDiffDisplayMode()
+        case .openExternalEditor:
+            openCurrentDiffInExternalEditor()
+        case .revealInFinder:
+            revealCurrentDiffInFinder()
+        case .toggleGitLog:
+            toggleBottomPanel(.gitLog)
+        case .toggleTerminal:
+            toggleBottomPanel(.terminal)
+        case .toggleAIDrawer:
+            toggleAIDrawer()
+        case .increaseFontSize:
+            increaseEditorFontSize()
+        case .decreaseFontSize:
+            decreaseEditorFontSize()
+        case .resetFontSize:
+            resetEditorFontSize()
+        case .resetLayout:
+            resetDefaultLayout()
+        case .runSelected:
+            runSelectedConfiguration()
+        case .stopSelected:
+            stopSelectedRunConfiguration()
+        case .editRunConfigurations:
+            showRunConfigEditorSheet = true
+        case .newTerminalTab:
+            createNewTerminalTab()
+        }
     }
 
     func toggleBottomPanel(_ mode: BottomPanelMode) {

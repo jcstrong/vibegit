@@ -4,6 +4,7 @@ import AppKit
 struct CommitPanelView: View {
     @Environment(AppState.self) private var appState
     @State private var viewMode: FileListViewMode = .tree
+    @FocusState private var isCommitMessageFocused: Bool
 
     private var selectedWorkingPath: String? {
         if case let .workingFile(file) = appState.diffTarget {
@@ -158,14 +159,14 @@ struct CommitPanelView: View {
                         ))
                         .toggleStyle(.checkbox)
                         .font(XcodeTheme.toolbarControl)
-                        .help("修正最近一次提交 (git commit --amend)")
+                        .help(appState.shortcutManager.tooltip("修正最近一次提交 (git commit --amend)", for: .toggleAmend))
 
                         AIGitButton(
                             title: "AI",
                             systemImage: AIPromptOperation.commitMessage.systemImage,
                             isRunning: appState.isGeneratingCommitMessage,
                             style: .standard,
-                            helpText: "根据已勾选的变更生成 Git 提交信息"
+                            helpText: appState.shortcutManager.tooltip("根据已勾选的变更生成 Git 提交信息", for: .generateCommitMessage)
                         ) {
                             appState.generateCommitMessage()
                         }
@@ -199,6 +200,10 @@ struct CommitPanelView: View {
                             RoundedRectangle(cornerRadius: 5)
                                 .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
                         )
+                        .focused($isCommitMessageFocused)
+                        .onChange(of: appState.commitMessageFocusToken) { _, _ in
+                            isCommitMessageFocused = true
+                        }
 
                     HStack(spacing: 6) {
                         Button("提交") {
@@ -207,7 +212,7 @@ struct CommitPanelView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(!appState.canCommit)
-                        .help("提交已勾选更改 (⌘⏎)")
+                        .help(appState.shortcutManager.tooltip("提交已勾选更改", for: .commit))
 
                         Button("提交并推送") {
                             Task { await appState.performCommitAndPush() }
@@ -215,7 +220,7 @@ struct CommitPanelView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!appState.canCommit || appState.isRemoteOperating)
-                        .help("提交并推送到远程 (⌘⇧⏎)")
+                        .help(appState.shortcutManager.tooltip("提交并推送到远程", for: .commitAndPush))
 
                         Spacer()
                     }

@@ -1727,6 +1727,133 @@ struct VibeGitTests {
         #expect(appState.hasAnyRunningRunConfigurationInActiveRepo == false)
     }
 
+    // MARK: - Shortcut / Keymap System Tests
+
+    @Test("Default IDEA shortcuts have zero conflicts and match IDEA macOS conventions")
+    @MainActor
+    func defaultIDEAShortcutsHaveNoConflicts() {
+        var seen: [KeyShortcut: ShortcutAction] = [:]
+        for action in ShortcutAction.allCases {
+            if let shortcut = action.defaultShortcut {
+                #expect(shortcut.isValidGlobalShortcut, "Invalid default shortcut for \(action.rawValue)")
+                if let existing = seen[shortcut] {
+                    Issue.record("Default shortcut conflict: \(shortcut.displayString) shared by \(existing.rawValue) and \(action.rawValue)")
+                } else {
+                    seen[shortcut] = action
+                }
+            }
+        }
+
+        #expect(ShortcutAction.focusCommit.defaultShortcut == KeyShortcut(key: .k, modifiers: [.command]))
+        #expect(ShortcutAction.push.defaultShortcut == KeyShortcut(key: .k, modifiers: [.command, .shift]))
+        #expect(ShortcutAction.pull.defaultShortcut == KeyShortcut(key: .t, modifiers: [.command]))
+        #expect(ShortcutAction.rollbackFile.defaultShortcut == KeyShortcut(key: .z, modifiers: [.option, .command]))
+        #expect(ShortcutAction.findAction.defaultShortcut == KeyShortcut(key: .a, modifiers: [.command, .shift]))
+        #expect(ShortcutAction.openSettings.defaultShortcut == KeyShortcut(key: .comma, modifiers: [.command]))
+        #expect(ShortcutAction.runSelected.defaultShortcut == KeyShortcut(key: .r, modifiers: [.control]))
+        #expect(ShortcutAction.saveDiff.defaultShortcut == KeyShortcut(key: .s, modifiers: [.command]))
+    }
+
+    @Test("ShortcutManager customizes, detects conflicts, unbinds, persists, and resets")
+    @MainActor
+    func shortcutManagerPersistenceAndConflicts() {
+        let suiteName = "vibegit.test.keymap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = ShortcutManager(defaults: defaults, keyPrefix: "test.keymap")
+        #expect(manager.customizedCount == 0)
+        #expect(manager.doubleShiftEnabled == true)
+
+        // Conflict detection with existing Push (⌘⇧K)
+        let pushShortcut = KeyShortcut(key: .k, modifiers: [.command, .shift])
+        #expect(manager.conflict(for: pushShortcut, excluding: .pull) == .push)
+        #expect(manager.conflict(for: pushShortcut, excluding: .push) == nil)
+
+        // Replace conflict: bind ⌘⇧K to .pull -> .push becomes unbound
+        manager.setShortcut(pushShortcut, for: .pull, clearConflicts: true)
+        #expect(manager.shortcut(for: .pull) == pushShortcut)
+        #expect(manager.shortcut(for: .push) == nil)
+        #expect(manager.isCustomized(.pull) == true)
+        #expect(manager.isCustomized(.push) == true)
+        #expect(manager.customizedCount == 2)
+
+        manager.doubleShiftEnabled = false
+
+        // Reload in a fresh manager instance
+        let reloaded = ShortcutManager(defaults: defaults, keyPrefix: "test.keymap")
+        #expect(reloaded.shortcut(for: .pull) == pushShortcut)
+        #expect(reloaded.shortcut(for: .push) == nil)
+        #expect(reloaded.doubleShiftEnabled == false)
+
+        // Single reset & full reset
+        reloaded.resetShortcut(for: .pull)
+        #expect(reloaded.shortcut(for: .pull) == ShortcutAction.pull.defaultShortcut)
+        #expect(reloaded.isCustomized(.pull) == false)
+
+        reloaded.resetAllShortcuts()
+        #expect(reloaded.customizedCount == 0)
+        #expect(reloaded.shortcut(for: .push) == ShortcutAction.push.defaultShortcut)
+        #expect(reloaded.doubleShiftEnabled == true)
+    }
+
+    @Test("DoubleShiftTracker detects quick double Shift and rejects interruptions")
+    func doubleShiftTrackerStateMachine() {
+        var tracker = DoubleShiftTracker(maxInterval: 0.35)
+
+        // Normal double shift within interval
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 1.0) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 1.1) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 1.25) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 1.35) == true)
+
+        // Timeout between first up and second down
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 2.0) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 2.1) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 2.7) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 2.8) == false)
+
+        // Interrupted by normal keyDown (e.g. typing capital letters)
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 3.0) == false)
+        tracker.handleKeyDown()
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 3.1) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 3.2) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 3.3) == false)
+
+        // Interrupted by another modifier key
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 4.0) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: true, timestamp: 4.1) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: true, otherModifiersPressed: false, timestamp: 4.2) == false)
+        #expect(tracker.handleFlagsChanged(shiftPressed: false, otherModifiersPressed: false, timestamp: 4.3) == false)
+    }
+
+    @Test("KeyShortcut validation and ShortcutManager action search work accurately")
+    @MainActor
+    func shortcutValidationAndSearch() {
+        #expect(KeyShortcut(key: .k, modifiers: [.command]).isValidGlobalShortcut == true)
+        #expect(KeyShortcut(key: .r, modifiers: [.control]).isValidGlobalShortcut == true)
+        #expect(KeyShortcut(key: .f5, modifiers: []).isValidGlobalShortcut == true)
+        #expect(KeyShortcut(key: .downArrow, modifiers: [.option]).isValidGlobalShortcut == true)
+        #expect(KeyShortcut(key: .a, modifiers: []).isValidGlobalShortcut == false)
+        #expect(KeyShortcut(key: .a, modifiers: [.option]).isValidGlobalShortcut == false)
+
+        let suiteName = "vibegit.test.search.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = ShortcutManager(defaults: defaults, keyPrefix: "test.search")
+        let pushMatches = manager.matchingActions(query: "push")
+        #expect(pushMatches.contains(.push))
+        #expect(pushMatches.contains(.commitAndPush))
+
+        let shortcutMatches = manager.matchingActions(query: "⌘K")
+        #expect(shortcutMatches.contains(.focusCommit))
+
+        let chineseMatches = manager.matchingActions(query: "终端")
+        #expect(chineseMatches.contains(.toggleTerminal))
+        #expect(chineseMatches.contains(.newTerminalTab))
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

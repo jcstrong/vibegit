@@ -103,7 +103,7 @@ struct DiffWorkspaceView: View {
                     .controlSize(.small)
                     .frame(width: 176)
                     .fixedSize()
-                    .help("切换 双排并排 / 单栏统一 / 仅源码编辑 模式")
+                    .help(appState.shortcutManager.tooltip("切换 双排并排 / 单栏统一 / 仅源码编辑 模式", for: .cycleDiffMode))
 
                     // External Editor & Finder buttons
                     Button {
@@ -114,7 +114,7 @@ struct DiffWorkspaceView: View {
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .fixedSize()
-                    .help("在外部编辑器打开 (\(appState.defaultExternalEditor.name))")
+                    .help(appState.shortcutManager.tooltip("在外部编辑器打开 (\(appState.defaultExternalEditor.name))", for: .openExternalEditor))
 
                     Button {
                         appState.revealInFinder(relativePath: target.filePath)
@@ -124,7 +124,7 @@ struct DiffWorkspaceView: View {
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .fixedSize()
-                    .help("在 Finder 中显示")
+                    .help(appState.shortcutManager.tooltip("在 Finder 中显示", for: .revealInFinder))
                 }
 
                 if let result = appState.diffResult, result.guardReason == nil, !result.hunks.isEmpty {
@@ -136,7 +136,7 @@ struct DiffWorkspaceView: View {
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
-                        .help("上一个差异块")
+                        .help(appState.shortcutManager.tooltip("上一个差异块", for: .prevHunk))
 
                         Text("\(min(currentHunkIndex + 1, result.hunks.count))/\(result.hunks.count)")
                             .font(.system(size: 10, design: .monospaced))
@@ -150,7 +150,7 @@ struct DiffWorkspaceView: View {
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
-                        .help("下一个差异块")
+                        .help(appState.shortcutManager.tooltip("下一个差异块", for: .nextHunk))
                     }
                 }
 
@@ -172,8 +172,7 @@ struct DiffWorkspaceView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .help("保存右侧修改 (⌘S)")
+                    .help(appState.shortcutManager.tooltip("保存右侧修改", for: .saveDiff))
                 }
             }
             .padding(.horizontal, 10)

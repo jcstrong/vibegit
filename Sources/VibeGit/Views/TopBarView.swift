@@ -3,7 +3,6 @@ import AppKit
 
 struct TopBarView: View {
     @Environment(AppState.self) private var appState
-    @State private var showBranchPopover = false
     @State private var isHoveringRepoButton = false
 
     var body: some View {
@@ -61,8 +60,9 @@ struct TopBarView: View {
                 isHoveringRepoButton = hovering
             }
             .help(
-                appState.activeRepo.map { "\($0.path)\n点击切换仓库 (⌘\\)" }
-                    ?? "点击选择或添加仓库 (⌘\\)"
+                appState.activeRepo.map {
+                    appState.shortcutManager.tooltip("\($0.path)\n点击切换仓库", for: .switchRepo)
+                } ?? appState.shortcutManager.tooltip("点击选择或添加仓库", for: .switchRepo)
             )
             .popover(isPresented: $state.showRepoSwitcherPopover, arrowEdge: .bottom) {
                 RepoSwitcherPopoverView(isPresented: $state.showRepoSwitcherPopover)
@@ -73,7 +73,7 @@ struct TopBarView: View {
                 // Interactive Branch Selector Badge
                 Button {
                     if repo.isGitRepo {
-                        showBranchPopover.toggle()
+                        appState.showBranchPopover.toggle()
                         Task { await appState.loadBranches() }
                     }
                 } label: {
@@ -109,9 +109,9 @@ struct TopBarView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
-                .help(repo.isGitRepo ? "点击切换或新建分支" : "尚未初始化 Git")
-                .popover(isPresented: $showBranchPopover, arrowEdge: .bottom) {
-                    BranchPopoverView(isPresented: $showBranchPopover)
+                .help(repo.isGitRepo ? appState.shortcutManager.tooltip("点击切换或新建分支", for: .branches) : "尚未初始化 Git")
+                .popover(isPresented: $state.showBranchPopover, arrowEdge: .bottom) {
+                    BranchPopoverView(isPresented: $state.showBranchPopover)
                         .environment(appState)
                 }
 
@@ -127,7 +127,7 @@ struct TopBarView: View {
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help("git fetch --all --prune")
+                        .help(appState.shortcutManager.tooltip("git fetch --all --prune", for: .fetch))
 
                         Button {
                             Task { await appState.pullActiveRepo() }
@@ -141,7 +141,7 @@ struct TopBarView: View {
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help("git pull")
+                        .help(appState.shortcutManager.tooltip("git pull", for: .pull))
 
                         Button {
                             Task { await appState.pushActiveRepo() }
@@ -155,7 +155,7 @@ struct TopBarView: View {
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help("git push")
+                        .help(appState.shortcutManager.tooltip("git push", for: .push))
                     }
                 }
             }
@@ -235,7 +235,7 @@ struct TopBarView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .controlSize(.small)
-            .help("刷新当前仓库 (⌘R)")
+            .help(appState.shortcutManager.tooltip("刷新当前仓库", for: .refresh))
             .disabled(appState.isLoading)
 
             Button {
@@ -245,7 +245,7 @@ struct TopBarView: View {
                     .foregroundStyle(appState.isGitLogVisible ? Color.accentColor : Color.secondary)
             }
             .controlSize(.small)
-            .help("显示/隐藏 Git 日志底栏 (⌘J)")
+            .help(appState.shortcutManager.tooltip("显示/隐藏 Git 日志底栏", for: .toggleGitLog))
 
             Button {
                 appState.toggleBottomPanel(.terminal)
@@ -254,7 +254,7 @@ struct TopBarView: View {
                     .foregroundStyle(appState.isTerminalVisible ? Color.accentColor : Color.secondary)
             }
             .controlSize(.small)
-            .help("显示/隐藏终端底栏 (⌃`)")
+            .help(appState.shortcutManager.tooltip("显示/隐藏终端底栏", for: .toggleTerminal))
 
             Button {
                 appState.toggleAIDrawer()
@@ -275,17 +275,15 @@ struct TopBarView: View {
                 }
             }
             .controlSize(.small)
-            .help("显示/隐藏右侧 AI 历史与助手侧边栏 (⌘⇧A)")
+            .help(appState.shortcutManager.tooltip("显示/隐藏右侧 AI 历史与助手侧边栏", for: .toggleAIDrawer))
 
             Button {
-                appState.refreshInstalledEditors()
-                Task { await appState.refreshHostingCapabilities() }
-                appState.showAISettingsSheet = true
+                appState.openSettings(tab: .general)
             } label: {
                 Image(systemName: "gearshape")
             }
             .controlSize(.small)
-            .help("设置（外部编辑器与 AI 配置）")
+            .help(appState.shortcutManager.tooltip("设置（快捷键、外部编辑器与 AI 配置）", for: .openSettings))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)

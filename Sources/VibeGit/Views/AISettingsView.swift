@@ -1,37 +1,10 @@
 import SwiftUI
 
 struct AISettingsView: View {
-    private enum SettingsTab: String, CaseIterable, Identifiable {
-        case general
-        case aiModel
-        case prompts
-        case remoteHosting
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .general: return "通用与外观"
-            case .aiModel: return "AI 模型"
-            case .prompts: return "提示词管理"
-            case .remoteHosting: return "远端建仓"
-            }
-        }
-
-        var systemImage: String {
-            switch self {
-            case .general: return "slider.horizontal.3"
-            case .aiModel: return "cpu"
-            case .prompts: return "text.bubble"
-            case .remoteHosting: return "icloud.and.arrow.up"
-            }
-        }
-    }
-
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedTab: SettingsTab = .general
+    @State private var selectedTab: AppSettingsTab = .general
 
     // AI Model & Prompt states
     @State private var baseURL: String = AIConfig.defaultBaseURL
@@ -95,7 +68,7 @@ struct AISettingsView: View {
             .padding(.top, 14)
             .padding(.bottom, 8)
 
-            ForEach(SettingsTab.allCases) { tab in
+            ForEach(AppSettingsTab.allCases) { tab in
                 let isSelected = selectedTab == tab
                 Button {
                     selectedTab = tab
@@ -114,6 +87,14 @@ struct AISettingsView: View {
 
                         if tab == .prompts && customizedPromptCount > 0 {
                             Text("\(customizedPromptCount)")
+                                .font(XcodeTheme.monoBadgeBold)
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16))
+                                .clipShape(Capsule())
+                        } else if tab == .keymap && appState.shortcutManager.customizedCount > 0 {
+                            Text("\(appState.shortcutManager.customizedCount)")
                                 .font(XcodeTheme.monoBadgeBold)
                                 .foregroundStyle(Color.accentColor)
                                 .padding(.horizontal, 5)
@@ -148,6 +129,9 @@ struct AISettingsView: View {
         switch selectedTab {
         case .general:
             generalTabView
+        case .keymap:
+            KeymapSettingsView()
+                .environment(appState)
         case .aiModel:
             aiModelTabView
         case .prompts:
@@ -179,7 +163,11 @@ struct AISettingsView: View {
                     .controlSize(.small)
                 }
 
-                Text("快捷键：⌘+ 放大、⌘- 缩小、⌘0 重置（支持自动跟随系统暗/亮色 Xcode 主题）")
+                Text(
+                    "快捷键：\(appState.shortcutManager.displayString(for: .increaseFontSize)) 放大、" +
+                    "\(appState.shortcutManager.displayString(for: .decreaseFontSize)) 缩小、" +
+                    "\(appState.shortcutManager.displayString(for: .resetFontSize)) 重置（支持自动跟随系统暗/亮色 Xcode 主题）"
+                )
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.secondary)
 
@@ -518,6 +506,7 @@ struct AISettingsView: View {
     }
 
     private func loadInitialState() {
+        selectedTab = appState.settingsInitialTab
         let current = appState.aiConfig
         baseURL = current.baseURL
         model = current.model

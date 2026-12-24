@@ -80,8 +80,11 @@ struct RunConfigurationBarView: View {
                 .buttonStyle(.plain)
                 .help(
                     selectedConfig.map {
-                        isSelectedRunning ? "重新运行 \($0.displayName) (⌃R)" : "运行 \($0.displayName) (⌃R)"
-                    } ?? "添加并运行配置 (⌃R)"
+                        appState.shortcutManager.tooltip(
+                            isSelectedRunning ? "重新运行 \($0.displayName)" : "运行 \($0.displayName)",
+                            for: .runSelected
+                        )
+                    } ?? appState.shortcutManager.tooltip("添加并运行配置", for: .runSelected)
                 )
 
                 Divider()
@@ -99,7 +102,7 @@ struct RunConfigurationBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canStop)
-                .help(canStop ? "停止运行 (⌃⇧R)" : "当前没有正在运行的进程")
+                .help(canStop ? appState.shortcutManager.tooltip("停止运行", for: .stopSelected) : "当前没有正在运行的进程")
             }
             .background(
                 RoundedRectangle(cornerRadius: 6)
@@ -181,7 +184,10 @@ private struct RunConfigurationPopoverView: View {
 
                 Spacer()
 
-                Text("⌃R 运行 · ⌃⇧R 停止")
+                Text(
+                    "\(appState.shortcutManager.displayString(for: .runSelected)) 运行 · " +
+                    "\(appState.shortcutManager.displayString(for: .stopSelected)) 停止"
+                )
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.tertiary)
             }

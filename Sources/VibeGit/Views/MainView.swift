@@ -4,16 +4,26 @@ import AppKit
 struct MainView: View {
     @Environment(AppState.self) private var appState
     @State private var isDropTargeted = false
+    @State private var doubleShiftTracker = DoubleShiftTracker()
+    @State private var doubleShiftMonitor: Any?
 
     var body: some View {
         @Bindable var state = appState
 
-        VStack(spacing: 0) {
-            TopBarView()
-            Divider()
+        ZStack {
+            VStack(spacing: 0) {
+                TopBarView()
+                Divider()
 
-            outerWorkspaceWithAIDrawer
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                outerWorkspaceWithAIDrawer
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if appState.showCommandPalette {
+                CommandPaletteView()
+                    .environment(appState)
+                    .zIndex(100)
+            }
         }
         .overlay(
             RoundedRectangle(cornerRadius: 6)
@@ -112,6 +122,56 @@ struct MainView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             appState.handleAppDidResignActive()
+        }
+        .onAppear {
+            installDoubleShiftMonitor()
+        }
+        .onDisappear {
+            removeDoubleShiftMonitor()
+        }
+    }
+
+    private func installDoubleShiftMonitor() {
+        removeDoubleShiftMonitor()
+        doubleShiftMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+            let eventType = event.type
+            let flags = event.modifierFlags
+            let timestamp = event.timestamp
+            MainActor.assumeIsolated {
+                guard appState.shortcutManager.doubleShiftEnabled,
+                      !appState.shortcutManager.isRecordingShortcut,
+                      !appState.showAISettingsSheet,
+                      !appState.showRunConfigEditorSheet,
+                      !appState.showErrorDetailSheet else {
+                    doubleShiftTracker.handleKeyDown()
+                    return
+                }
+
+                if eventType == .keyDown {
+                    doubleShiftTracker.handleKeyDown()
+                    return
+                }
+
+                if eventType == .flagsChanged {
+                    let shiftPressed = flags.contains(.shift)
+                    let otherPressed = flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+                    if doubleShiftTracker.handleFlagsChanged(
+                        shiftPressed: shiftPressed,
+                        otherModifiersPressed: otherPressed,
+                        timestamp: timestamp
+                    ) {
+                        appState.toggleCommandPalette()
+                    }
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeDoubleShiftMonitor() {
+        if let monitor = doubleShiftMonitor {
+            NSEvent.removeMonitor(monitor)
+            doubleShiftMonitor = nil
         }
     }
 

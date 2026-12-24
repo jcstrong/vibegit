@@ -162,6 +162,7 @@ struct CommitPanelView: View {
 
                         AIGitButton(
                             title: "AI",
+                            systemImage: AIPromptOperation.commitMessage.systemImage,
                             isRunning: appState.isGeneratingCommitMessage,
                             style: .standard,
                             helpText: "根据已勾选的变更生成 Git 提交信息"

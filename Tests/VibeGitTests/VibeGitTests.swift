@@ -293,13 +293,20 @@ struct VibeGitTests {
     @MainActor
     func appStateNonUTF8ReadOnlyAndUnsavedCancelGuard() async throws {
         let savedKey = "vibegit.savedRepoPaths"
+        let drawerKey = "vibegit.showAIDrawer"
         let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
         UserDefaults.standard.removeObject(forKey: savedKey)
         defer {
             if let previousSaved {
                 UserDefaults.standard.set(previousSaved, forKey: savedKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
             }
         }
 
@@ -385,13 +392,20 @@ struct VibeGitTests {
     @MainActor
     func appStateBatchImportMultipleFolders() async throws {
         let savedKey = "vibegit.savedRepoPaths"
+        let drawerKey = "vibegit.showAIDrawer"
         let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
         UserDefaults.standard.removeObject(forKey: savedKey)
         defer {
             if let previousSaved {
                 UserDefaults.standard.set(previousSaved, forKey: savedKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
             }
         }
 
@@ -555,13 +569,20 @@ struct VibeGitTests {
     @MainActor
     func appStateRefreshPicksUpExternalEditsAndPreservesUnsavedEdits() async throws {
         let savedKey = "vibegit.savedRepoPaths"
+        let drawerKey = "vibegit.showAIDrawer"
         let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
         UserDefaults.standard.removeObject(forKey: savedKey)
         defer {
             if let previousSaved {
                 UserDefaults.standard.set(previousSaved, forKey: savedKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
             }
         }
 
@@ -803,6 +824,7 @@ struct VibeGitTests {
         let appState = AppState()
         appState.showBottomPanel = true
         appState.activeBottomPanel = .gitLog
+        appState.showAIDrawer = false
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
         await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
         // Verify latest commit metadata was preloaded without overwriting working tree diff
@@ -969,6 +991,7 @@ struct VibeGitTests {
         let appState = AppState()
         appState.showBottomPanel = true
         appState.activeBottomPanel = .gitLog
+        appState.showAIDrawer = false
         #expect(appState.isGitLogVisible == true)
         #expect(appState.isTerminalVisible == false)
 
@@ -1146,13 +1169,20 @@ struct VibeGitTests {
     @MainActor
     func aiPushMissingRemoteChoiceAndSessionHistoryEndToEnd() async throws {
         let savedKey = "vibegit.savedRepoPaths"
+        let drawerKey = "vibegit.showAIDrawer"
         let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
         UserDefaults.standard.removeObject(forKey: savedKey)
         defer {
             if let previousSaved {
                 UserDefaults.standard.set(previousSaved, forKey: savedKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
             }
         }
 
@@ -1228,6 +1258,191 @@ struct VibeGitTests {
         #expect(state.showAIDrawer == true)
         #expect(state.activeAISession?.id == sessionID)
         #expect((state.activeAISession?.messages.count ?? 0) >= 3)
+    }
+
+    @Test("AIPromptOperation defaults, AIConfig promptOverrides persistence, and prompt builders work as expected")
+    func aiPromptManagementAndPersistence() throws {
+        // 1. Default prompts reflect language & Conventional Commits and exclude locked format constraints
+        let zhConv = AIPromptOperation.commitMessage.defaultPrompt(language: .zh, useConventionalCommits: true)
+        let enNoConv = AIPromptOperation.commitMessage.defaultPrompt(language: .en, useConventionalCommits: false)
+        #expect(zhConv.contains("Simplified Chinese"))
+        #expect(zhConv.contains("Conventional Commits"))
+        #expect(!zhConv.contains("Output ONLY the commit message text."))
+        #expect(enNoConv.contains("Write the commit message in English."))
+        #expect(!enNoConv.contains("Conventional Commits"))
+
+        let agentDefault = AIPromptOperation.gitAgent.defaultPrompt(language: .zh, useConventionalCommits: false)
+        #expect(!agentDefault.contains("Output STRICTLY a single JSON object"))
+        #expect(AIPromptOperation.commitMessage.builtInFormatPrompt != nil)
+        #expect(AIPromptOperation.gitAgent.builtInFormatPrompt != nil)
+        #expect(AIPromptOperation.errorAnalysis.builtInFormatPrompt == nil)
+
+        // 2. Save & load roundtrip in an isolated UserDefaults suite
+        let suiteName = "vibegit.test.prompts.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let configToSave = AIConfig(
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            apiKey: "",
+            language: .zh,
+            useConventionalCommits: true,
+            customPrompt: "",
+            promptOverrides: [
+                .commitMessage: "Custom commit system prompt",
+                .gitAgent: "Custom agent core prompt"
+            ]
+        )
+        configToSave.save(to: defaults)
+
+        let loaded = AIConfig.load(from: defaults)
+        #expect(loaded.isPromptCustomized(for: .commitMessage) == true)
+        #expect(loaded.isPromptCustomized(for: .gitAgent) == true)
+        #expect(loaded.isPromptCustomized(for: .errorAnalysis) == false)
+        #expect(loaded.effectivePrompt(for: .commitMessage) == "Custom commit system prompt")
+        #expect(loaded.effectivePrompt(for: .gitAgent) == "Custom agent core prompt")
+        #expect(loaded.effectivePrompt(for: .errorAnalysis) == AIPromptOperation.errorAnalysis.defaultPrompt(language: .zh, useConventionalCommits: false))
+
+        // 3. Prompt builders respect overrides while keeping locked built-in format rules intact
+        let commitBuilt = CommitMessageGenerator.buildPrompt(
+            diffContext: "+let x = 1",
+            language: .zh,
+            useConventionalCommits: true,
+            customPrompt: "",
+            amendMessage: nil,
+            systemPromptOverride: loaded.promptOverrides[.commitMessage]
+        )
+        #expect(commitBuilt.system.hasPrefix("Custom commit system prompt"))
+        #expect(commitBuilt.system.contains(AIPromptOperation.commitMessage.builtInFormatPrompt ?? ""))
+
+        let errorBuilt = CommitMessageGenerator.buildErrorAnalysisPrompt(
+            title: "Push failed",
+            detail: "fatal: rejected",
+            language: .zh,
+            systemPromptOverride: "Custom error analyzer"
+        )
+        #expect(errorBuilt.system == "Custom error analyzer")
+
+        let agentSystem = AIGitAgentService.buildSystemPrompt(
+            language: .zh,
+            repoName: "vibegit",
+            capabilities: [:],
+            customCorePrompt: loaded.promptOverrides[.gitAgent]
+        )
+        #expect(agentSystem.hasPrefix("Custom agent core prompt"))
+        #expect(agentSystem.contains(AIPromptOperation.gitAgent.builtInFormatPrompt ?? ""))
+        #expect(agentSystem.contains("Environment capabilities:"))
+        #expect(agentSystem.contains("JSON Schema:"))
+    }
+
+    @Test("SideBySideDiffView scrolls asymmetric panes to bottom without snap-back or jitter")
+    @MainActor
+    func sideBySideDiffViewAsymmetricBottomScrollSync() async throws {
+        _ = NSApplication.shared
+        let leftLines = (1...80).map { "let leftLine\($0) = \($0)" }
+        var rightLines = (1...70).map { "let leftLine\($0) = \($0)" }
+        rightLines.append(contentsOf: (1...60).map { "let insertedLine\($0) = \($0)" })
+        rightLines.append(contentsOf: (71...80).map { "let leftLine\($0) = \($0)" })
+
+        let leftContent = leftLines.joined(separator: "\n") + "\n"
+        let rightContent = rightLines.joined(separator: "\n") + "\n"
+
+        var unifiedLines = ["--- a/Asymmetric.swift", "+++ b/Asymmetric.swift", "@@ -68,6 +68,66 @@"]
+        unifiedLines.append(contentsOf: (68...70).map { " let leftLine\($0) = \($0)" })
+        unifiedLines.append(contentsOf: (1...60).map { "+let insertedLine\($0) = \($0)" })
+        unifiedLines.append(contentsOf: (71...73).map { " let leftLine\($0) = \($0)" })
+        let unifiedDiff = unifiedLines.joined(separator: "\n") + "\n"
+
+        let diff = DiffParser.buildSideBySide(
+            leftContent: leftContent,
+            rightContent: rightContent,
+            unifiedDiff: unifiedDiff
+        )
+
+        let view = SideBySideDiffView(
+            diffResult: diff,
+            filePath: "Asymmetric.swift",
+            isEditable: true,
+            displayMode: .sideBySide,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { _ in }
+        .frame(width: 800, height: 320)
+
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 320),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        window.layoutIfNeeded()
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        let splits = findViews(of: BalancedDiffSplitView.self, in: hosting)
+        #expect(splits.count == 1)
+        let split = try #require(splits.first)
+
+        let scrollViews = findViews(of: NSScrollView.self, in: split)
+        #expect(scrollViews.count == 2)
+        let leftScroll = scrollViews[0]
+        let rightScroll = scrollViews[1]
+
+        let leftTV = try #require(leftScroll.documentView as? NSTextView)
+        let rightTV = try #require(rightScroll.documentView as? NSTextView)
+        if let lm = leftTV.layoutManager, let tc = leftTV.textContainer {
+            lm.ensureLayout(for: tc)
+        }
+        if let lm = rightTV.layoutManager, let tc = rightTV.textContainer {
+            lm.ensureLayout(for: tc)
+        }
+
+        let maxLeftY = max(0, leftTV.bounds.height - leftScroll.contentView.bounds.height)
+        let maxRightY = max(0, rightTV.bounds.height - rightScroll.contentView.bounds.height)
+        #expect(maxRightY > maxLeftY)
+        #expect(maxLeftY > 0)
+
+        // 1. Scroll the longer (right) pane to its bottom; shorter (left) pane should clamp at maxLeftY
+        // without snapping rightScroll back up.
+        rightScroll.contentView.scroll(to: NSPoint(x: 0, y: maxRightY))
+        rightScroll.reflectScrolledClipView(rightScroll.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(abs(rightScroll.contentView.bounds.origin.y - maxRightY) <= 1.0)
+        #expect(abs(leftScroll.contentView.bounds.origin.y - maxLeftY) <= 1.0)
+
+        // 2. Simulate elastic overscroll on the shorter (left) pane; rightScroll must remain at maxRightY.
+        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY + 25))
+        leftScroll.reflectScrolledClipView(leftScroll.contentView)
+        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY))
+        leftScroll.reflectScrolledClipView(leftScroll.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(abs(rightScroll.contentView.bounds.origin.y - maxRightY) <= 1.0)
+
+        // 3. Scroll back to top, then scroll the shorter (left) pane to its bottom;
+        // longer (right) pane should smoothly reach maxRightY as well.
+        rightScroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        rightScroll.reflectScrolledClipView(rightScroll.contentView)
+        try await Task.sleep(for: .milliseconds(30))
+
+        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY))
+        leftScroll.reflectScrolledClipView(leftScroll.contentView)
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(abs(leftScroll.contentView.bounds.origin.y - maxLeftY) <= 1.0)
+        #expect(abs(rightScroll.contentView.bounds.origin.y - maxRightY) <= 1.0)
     }
 
     private func runSyncGit(_ args: [String], in directory: String) throws {

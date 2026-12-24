@@ -10,6 +10,7 @@ enum AIGitButtonStyleKind: Sendable {
 /// (error banners, commit composer, branch popovers, conflict files, commit log rows, diff hunks).
 struct AIGitButton: View {
     let title: String
+    let systemImage: String
     let isRunning: Bool
     let style: AIGitButtonStyleKind
     let helpText: String
@@ -17,12 +18,14 @@ struct AIGitButton: View {
 
     init(
         title: String = "AI",
+        systemImage: String = AIPromptOperation.gitAgent.systemImage,
         isRunning: Bool = false,
         style: AIGitButtonStyleKind = .standard,
         helpText: String = "使用 AI 自动处理",
         action: @escaping () -> Void
     ) {
         self.title = title
+        self.systemImage = systemImage
         self.isRunning = isRunning
         self.style = style
         self.helpText = helpText
@@ -34,10 +37,12 @@ struct AIGitButton: View {
         source: AIActionSource,
         appState: AppState,
         title: String = "AI",
+        systemImage: String = AIPromptOperation.gitAgent.systemImage,
         style: AIGitButtonStyleKind = .standard,
         helpText: String? = nil
     ) {
         self.title = title
+        self.systemImage = systemImage
         self.isRunning = appState.isAISessionOperating
         self.style = style
         self.helpText = helpText ?? "使用 AI 处理\(source.badgeTitle)"
@@ -66,7 +71,7 @@ struct AIGitButton: View {
                         Text("取消")
                             .font(.caption.weight(.semibold))
                     } else {
-                        Image(systemName: "sparkles")
+                        Image(systemName: systemImage)
                             .font(.caption2.weight(.semibold))
                         Text(title)
                             .font(.caption.weight(.semibold))
@@ -108,7 +113,7 @@ struct AIGitButton: View {
                 Text("取消")
             }
         } else {
-            Label(title, systemImage: "sparkles")
+            Label(title, systemImage: systemImage)
         }
     }
 }

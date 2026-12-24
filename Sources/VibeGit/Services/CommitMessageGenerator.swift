@@ -14,6 +14,117 @@ enum CommitMessageLanguage: String, CaseIterable, Identifiable, Sendable, Codabl
     }
 }
 
+enum AIPromptOperation: String, CaseIterable, Identifiable, Codable, Sendable {
+    case commitMessage
+    case gitAgent
+    case errorAnalysis
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .commitMessage: return "生成提交信息"
+        case .gitAgent: return "AI Git 助手"
+        case .errorAnalysis: return "错误原因分析"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .commitMessage: return "text.badge.plus"
+        case .gitAgent: return "sparkles"
+        case .errorAnalysis: return "exclamationmark.triangle"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .commitMessage:
+            return "在提交面板点击 AI 按钮生成提交信息时使用的系统提示词"
+        case .gitAgent:
+            return "点击报错「AI 解决」或在右侧 AI 抽屉对话时使用的核心决策提示词"
+        case .errorAnalysis:
+            return "在错误详情弹窗点击「仅分析原因」时使用的诊断提示词"
+        }
+    }
+
+    var runtimeNote: String? {
+        switch self {
+        case .commitMessage:
+            return "内置输出格式约束（仅输出纯提交信息文本，不含 Markdown 代码块或额外解释）已锁定，会在运行时自动附带，不可修改。"
+        case .gitAgent:
+            return "内置 JSON 输出协议、模式映射规则及当前仓库/CLI 上下文已锁定，会在运行时自动附带，不可修改。"
+        case .errorAnalysis:
+            return nil
+        }
+    }
+
+    /// Built-in output format constraints locked by the app so user edits never break response parsing.
+    var builtInFormatPrompt: String? {
+        switch self {
+        case .commitMessage:
+            return "Output ONLY the commit message text. Do not include markdown code fences, backticks, quotes, or any explanation."
+        case .gitAgent:
+            return """
+            Output Format Rules (Built-in, Required):
+            - Output STRICTLY a single JSON object (no markdown fences or extra prose outside JSON).
+            - Map unambiguous, safe/reversible fixes to `"mode": "auto_execute"` with `"operations"`.
+            - Map multi-choice user intents or destructive operations (`--force`, `--hard`, `clean -fd`, `branch -D`) to `"mode": "ask_once"` with `"question"` and 1-3 `"options"`.
+            - Map conceptual answers or manual-edit conflicts to `"mode": "message_only"` with `"explanation"`.
+            """
+        case .errorAnalysis:
+            return nil
+        }
+    }
+
+    func defaultPrompt(language: CommitMessageLanguage, useConventionalCommits: Bool) -> String {
+        switch self {
+        case .commitMessage:
+            var parts: [String] = [
+                "You are an expert software engineer writing concise, accurate Git commit messages.",
+                "Keep the subject line clear and within 72 characters. Add brief bullet points in the body only when there are multiple distinct changes."
+            ]
+            switch language {
+            case .zh:
+                parts.append("Write the commit message in Simplified Chinese (keep technical identifiers/types in English if appropriate).")
+            case .en:
+                parts.append("Write the commit message in English.")
+            }
+            if useConventionalCommits {
+                parts.append("Use Conventional Commits format for the subject line: <type>(<optional-scope>): <description>, where type is one of feat, fix, refactor, docs, chore, test, style, perf.")
+            }
+            return parts.joined(separator: "\n")
+
+        case .gitAgent:
+            let langInstruction = (language == .zh)
+                ? "Use Simplified Chinese for `explanation`, `question`, `title`, and `subtitle` (keep Git commands, branch names, and file paths in English)."
+                : "Use English for all user-facing text."
+            return """
+            You are VibeGit's built-in Git Automation Agent. Your job is to directly resolve Git errors and user Git requests with minimal friction.
+            \(langInstruction)
+
+            Behavior Guidelines:
+            1. When the fix is unambiguous and safe/reversible (e.g. setting upstream `push -u origin <branch>`, `pull --rebase` when clean, `fetch --prune`), resolve it directly.
+            2. When there are multiple valid user intents (e.g., remote missing/404 -> create a new remote repo vs bind an existing URL; or non-fast-forward push -> pull --rebase vs force-with-lease push; or dirty working tree blocking pull/switch -> stash & retry vs commit first) OR when an operation is destructive (`--force`, `--hard`, `clean -fd`, `branch -D`), ask the user at most ONCE with 1-3 clear options.
+            3. When the user is just asking a conceptual question, or merge conflicts in file content require manual editing, provide clear guidance.
+            """
+
+        case .errorAnalysis:
+            var parts: [String] = [
+                "You are an expert software engineer and Git specialist diagnosing a Git operation failure.",
+                "Concisely explain the likely root cause of the error and provide concrete, actionable resolution steps or Git commands."
+            ]
+            switch language {
+            case .zh:
+                parts.append("Respond in Simplified Chinese (keep Git commands, file paths, and technical identifiers in English).")
+            case .en:
+                parts.append("Respond in English.")
+            }
+            return parts.joined(separator: "\n")
+        }
+    }
+}
+
 struct AIConfig: Equatable, Sendable {
     static let defaultBaseURL = "https://api.openai.com/v1"
     static let defaultModel = "gpt-4o-mini"
@@ -25,6 +136,7 @@ struct AIConfig: Equatable, Sendable {
         static let language = "vibegit.ai.language"
         static let useConventionalCommits = "vibegit.ai.useConventionalCommits"
         static let customPrompt = "vibegit.ai.customPrompt"
+        static let promptOverrides = "vibegit.ai.promptOverrides"
         static let githubToken = "vibegit.ai.githubToken"
         static let gitlabToken = "vibegit.ai.gitlabToken"
         static let gitlabHost = "vibegit.ai.gitlabHost"
@@ -36,6 +148,7 @@ struct AIConfig: Equatable, Sendable {
     var language: CommitMessageLanguage
     var useConventionalCommits: Bool
     var customPrompt: String
+    var promptOverrides: [AIPromptOperation: String]
     var githubToken: String
     var gitlabToken: String
     var gitlabHost: String
@@ -47,6 +160,7 @@ struct AIConfig: Equatable, Sendable {
         language: CommitMessageLanguage = .zh,
         useConventionalCommits: Bool = true,
         customPrompt: String = "",
+        promptOverrides: [AIPromptOperation: String] = [:],
         githubToken: String = "",
         gitlabToken: String = "",
         gitlabHost: String = "https://gitlab.com"
@@ -57,9 +171,25 @@ struct AIConfig: Equatable, Sendable {
         self.language = language
         self.useConventionalCommits = useConventionalCommits
         self.customPrompt = customPrompt
+        self.promptOverrides = promptOverrides
         self.githubToken = githubToken
         self.gitlabToken = gitlabToken
         self.gitlabHost = gitlabHost
+    }
+
+    func isPromptCustomized(for operation: AIPromptOperation) -> Bool {
+        guard let raw = promptOverrides[operation] else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func effectivePrompt(for operation: AIPromptOperation) -> String {
+        if let raw = promptOverrides[operation] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return operation.defaultPrompt(language: language, useConventionalCommits: useConventionalCommits)
     }
 
     var effectiveGitHubToken: String {
@@ -111,6 +241,27 @@ struct AIConfig: Equatable, Sendable {
             useConventionalCommits = true
         }
         let customPrompt = defaults.string(forKey: Keys.customPrompt) ?? ""
+        var promptOverrides: [AIPromptOperation: String] = [:]
+        if let rawDict = defaults.dictionary(forKey: Keys.promptOverrides) as? [String: String] {
+            for (rawKey, value) in rawDict {
+                if let op = AIPromptOperation(rawValue: rawKey) {
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        promptOverrides[op] = trimmed
+                    }
+                }
+            }
+        }
+        // Backward-compatibility migration from legacy customPrompt
+        let trimmedLegacy = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if promptOverrides[.commitMessage] == nil && !trimmedLegacy.isEmpty {
+            let base = AIPromptOperation.commitMessage.defaultPrompt(
+                language: language,
+                useConventionalCommits: useConventionalCommits
+            )
+            promptOverrides[.commitMessage] = "\(base)\nAdditional instructions: \(trimmedLegacy)"
+        }
+
         let githubToken = defaults.string(forKey: Keys.githubToken) ?? ""
         let gitlabToken = defaults.string(forKey: Keys.gitlabToken) ?? ""
         let gitlabHost = defaults.string(forKey: Keys.gitlabHost) ?? "https://gitlab.com"
@@ -121,6 +272,7 @@ struct AIConfig: Equatable, Sendable {
             language: language,
             useConventionalCommits: useConventionalCommits,
             customPrompt: customPrompt,
+            promptOverrides: promptOverrides,
             githubToken: githubToken,
             gitlabToken: gitlabToken,
             gitlabHost: gitlabHost
@@ -133,7 +285,22 @@ struct AIConfig: Equatable, Sendable {
         defaults.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.apiKey)
         defaults.set(language.rawValue, forKey: Keys.language)
         defaults.set(useConventionalCommits, forKey: Keys.useConventionalCommits)
-        defaults.set(customPrompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.customPrompt)
+
+        var encodedOverrides: [String: String] = [:]
+        for (op, value) in promptOverrides {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                encodedOverrides[op.rawValue] = trimmed
+            }
+        }
+        defaults.set(encodedOverrides, forKey: Keys.promptOverrides)
+
+        if encodedOverrides[AIPromptOperation.commitMessage.rawValue] != nil {
+            defaults.set("", forKey: Keys.customPrompt)
+        } else {
+            defaults.set(customPrompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.customPrompt)
+        }
+
         defaults.set(githubToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.githubToken)
         defaults.set(gitlabToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.gitlabToken)
         let host = gitlabHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -227,28 +394,27 @@ struct CommitMessageGenerator: Sendable {
         language: CommitMessageLanguage,
         useConventionalCommits: Bool,
         customPrompt: String,
-        amendMessage: String?
+        amendMessage: String?,
+        systemPromptOverride: String? = nil
     ) -> (system: String, user: String) {
-        var systemParts: [String] = [
-            "You are an expert software engineer writing concise, accurate Git commit messages.",
-            "Output ONLY the commit message text. Do not include markdown code fences, backticks, quotes, or any explanation.",
-            "Keep the subject line clear and within 72 characters. Add brief bullet points in the body only when there are multiple distinct changes."
-        ]
-
-        switch language {
-        case .zh:
-            systemParts.append("Write the commit message in Simplified Chinese (keep technical identifiers/types in English if appropriate).")
-        case .en:
-            systemParts.append("Write the commit message in English.")
+        var systemPrompt: String
+        if let override = systemPromptOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            systemPrompt = override
+        } else {
+            var base = AIPromptOperation.commitMessage.defaultPrompt(
+                language: language,
+                useConventionalCommits: useConventionalCommits
+            )
+            let trimmedCustom = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCustom.isEmpty {
+                base += "\nAdditional instructions: \(trimmedCustom)"
+            }
+            systemPrompt = base
         }
 
-        if useConventionalCommits {
-            systemParts.append("Use Conventional Commits format for the subject line: <type>(<optional-scope>): <description>, where type is one of feat, fix, refactor, docs, chore, test, style, perf.")
-        }
-
-        let trimmedCustom = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedCustom.isEmpty {
-            systemParts.append("Additional instructions: \(trimmedCustom)")
+        if let builtInFormat = AIPromptOperation.commitMessage.builtInFormatPrompt {
+            systemPrompt += "\n\(builtInFormat)"
         }
 
         var userParts: [String] = []
@@ -257,24 +423,24 @@ struct CommitMessageGenerator: Sendable {
         }
         userParts.append("Git changes:\n\(diffContext)")
 
-        return (systemParts.joined(separator: "\n"), userParts.joined(separator: "\n\n"))
+        return (systemPrompt, userParts.joined(separator: "\n\n"))
     }
 
     static func buildErrorAnalysisPrompt(
         title: String,
         detail: String,
-        language: CommitMessageLanguage
+        language: CommitMessageLanguage,
+        systemPromptOverride: String? = nil
     ) -> (system: String, user: String) {
-        var systemParts: [String] = [
-            "You are an expert software engineer and Git specialist diagnosing a Git operation failure.",
-            "Concisely explain the likely root cause of the error and provide concrete, actionable resolution steps or Git commands."
-        ]
-
-        switch language {
-        case .zh:
-            systemParts.append("Respond in Simplified Chinese (keep Git commands, file paths, and technical identifiers in English).")
-        case .en:
-            systemParts.append("Respond in English.")
+        let systemPrompt: String
+        if let override = systemPromptOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            systemPrompt = override
+        } else {
+            systemPrompt = AIPromptOperation.errorAnalysis.defaultPrompt(
+                language: language,
+                useConventionalCommits: false
+            )
         }
 
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +461,7 @@ struct CommitMessageGenerator: Sendable {
             userParts.append("Error details:\n\(boundedDetail)")
         }
 
-        return (systemParts.joined(separator: "\n"), userParts.joined(separator: "\n\n"))
+        return (systemPrompt, userParts.joined(separator: "\n\n"))
     }
 
     static func sanitizeGeneratedMessage(_ raw: String) -> String {
@@ -359,7 +525,8 @@ struct CommitMessageGenerator: Sendable {
             language: config.language,
             useConventionalCommits: config.useConventionalCommits,
             customPrompt: config.customPrompt,
-            amendMessage: amendMessage
+            amendMessage: amendMessage,
+            systemPromptOverride: config.promptOverrides[.commitMessage]
         )
 
         return try await requestChatCompletion(
@@ -386,7 +553,8 @@ struct CommitMessageGenerator: Sendable {
         let prompt = Self.buildErrorAnalysisPrompt(
             title: trimmedTitle,
             detail: trimmedDetail,
-            language: config.language
+            language: config.language,
+            systemPromptOverride: config.promptOverrides[.errorAnalysis]
         )
 
         return try await requestChatCompletion(

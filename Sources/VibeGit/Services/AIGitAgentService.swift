@@ -259,28 +259,32 @@ struct AIGitAgentService: Sendable {
     static func buildSystemPrompt(
         language: CommitMessageLanguage,
         repoName: String,
-        capabilities: [RemoteHostingProvider: CLIHostingCapability]
+        capabilities: [RemoteHostingProvider: CLIHostingCapability],
+        customCorePrompt: String? = nil
     ) -> String {
         let ghAuth = capabilities[.github]?.isAuthenticated == true
         let glabAuth = capabilities[.gitlab]?.isAuthenticated == true
-        let langInstruction = (language == .zh)
-            ? "Use Simplified Chinese for `explanation`, `question`, `title`, and `subtitle` (keep Git commands, branch names, and file paths in English)."
-            : "Use English for all user-facing text."
+        let corePrompt: String
+        if let custom = customCorePrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            corePrompt = custom
+        } else {
+            corePrompt = AIPromptOperation.gitAgent.defaultPrompt(
+                language: language,
+                useConventionalCommits: false
+            )
+        }
+
+        let builtInFormat = AIPromptOperation.gitAgent.builtInFormatPrompt ?? ""
 
         return """
-        You are VibeGit's built-in Git Automation Agent. Your job is to directly resolve Git errors and user Git requests with minimal friction.
-        \(langInstruction)
+        \(corePrompt)
+
+        \(builtInFormat)
 
         Environment capabilities:
         - Default repository name: \(repoName)
         - Local GitHub CLI (`gh`) authenticated: \(ghAuth)
         - Local GitLab CLI (`glab`) authenticated: \(glabAuth)
-
-        Decision Rules:
-        1. Output STRICTLY a single JSON object (no markdown fences or extra prose outside JSON).
-        2. When the fix is unambiguous and safe/reversible (e.g. setting upstream `push -u origin <branch>`, `pull --rebase` when clean, `fetch --prune`), use `"mode": "auto_execute"` and populate `"operations"`.
-        3. When there are multiple valid user intents (e.g., remote missing/404 -> create a new remote repo vs bind an existing URL; or non-fast-forward push -> pull --rebase vs force-with-lease push; or dirty working tree blocking pull/switch -> stash & retry vs commit first) OR when an operation is destructive (`--force`, `--hard`, `clean -fd`, `branch -D`), use `"mode": "ask_once"` with `"question"` and 1-3 clear `"options"`. Ask at most ONCE.
-        4. When the user is just asking a conceptual question, or merge conflicts in file content require manual editing, use `"mode": "message_only"` and provide clear guidance in `"explanation"`.
 
         JSON Schema:
         {
@@ -338,7 +342,8 @@ struct AIGitAgentService: Sendable {
         let systemPrompt = Self.buildSystemPrompt(
             language: config.language,
             repoName: session.repoName,
-            capabilities: capabilities
+            capabilities: capabilities,
+            customCorePrompt: config.promptOverrides[.gitAgent]
         )
 
         var chatMessages: [ChatRequestPayload.Msg] = [

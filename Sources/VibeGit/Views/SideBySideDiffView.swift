@@ -509,13 +509,15 @@ struct SideBySideDiffView: NSViewRepresentable {
                 let len = min(sel.length, max(0, maxLen - loc))
                 rightTV.setSelectedRange(NSRange(location: loc, length: len))
             }
-            if let origin = savedLeftOrigin, let leftClip = coordinator.leftScroll?.contentView {
-                leftClip.scroll(to: origin)
-                coordinator.leftScroll?.reflectScrolledClipView(leftClip)
-            }
-            if let origin = savedRightOrigin, let rightClip = coordinator.rightScroll?.contentView {
-                rightClip.scroll(to: origin)
-                coordinator.rightScroll?.reflectScrolledClipView(rightClip)
+            coordinator.performWithoutScrollSync {
+                if let origin = savedLeftOrigin, let leftClip = coordinator.leftScroll?.contentView {
+                    leftClip.scroll(to: origin)
+                    coordinator.leftScroll?.reflectScrolledClipView(leftClip)
+                }
+                if let origin = savedRightOrigin, let rightClip = coordinator.rightScroll?.contentView {
+                    rightClip.scroll(to: origin)
+                    coordinator.rightScroll?.reflectScrolledClipView(rightClip)
+                }
             }
         }
     }
@@ -674,6 +676,8 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         var isUpdatingProgrammatically = false
         private var isSyncingScroll = false
+        private var lastSyncedLeftY: CGFloat?
+        private var lastSyncedRightY: CGFloat?
         nonisolated(unsafe) private var highlightTask: Task<Void, Never>?
         nonisolated(unsafe) private var lineIndexTask: Task<Void, Never>?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -781,13 +785,15 @@ struct SideBySideDiffView: NSViewRepresentable {
             let len = min(savedSelection.length, max(0, maxLen - loc))
             rightTV.setSelectedRange(NSRange(location: loc, length: len))
 
-            if let origin = savedLeftOrigin, let leftClip = leftScroll?.contentView {
-                leftClip.scroll(to: origin)
-                leftScroll?.reflectScrolledClipView(leftClip)
-            }
-            if let origin = savedRightOrigin, let rightClip = rightScroll?.contentView {
-                rightClip.scroll(to: origin)
-                rightScroll?.reflectScrolledClipView(rightClip)
+            performWithoutScrollSync {
+                if let origin = savedLeftOrigin, let leftClip = leftScroll?.contentView {
+                    leftClip.scroll(to: origin)
+                    leftScroll?.reflectScrolledClipView(leftClip)
+                }
+                if let origin = savedRightOrigin, let rightClip = rightScroll?.contentView {
+                    rightClip.scroll(to: origin)
+                    rightScroll?.reflectScrolledClipView(rightClip)
+                }
             }
         }
 
@@ -836,6 +842,17 @@ struct SideBySideDiffView: NSViewRepresentable {
             unifiedRuler?.lineIndex = .empty
             lastAppliedResult = nil
             lastAppliedFilePath = ""
+            lastSyncedLeftY = nil
+            lastSyncedRightY = nil
+        }
+
+        func performWithoutScrollSync(_ body: () -> Void) {
+            let wasSyncing = isSyncingScroll
+            isSyncingScroll = true
+            defer { isSyncingScroll = wasSyncing }
+            body()
+            lastSyncedLeftY = nil
+            lastSyncedRightY = nil
         }
 
         func updateRightHeader(
@@ -890,22 +907,36 @@ struct SideBySideDiffView: NSViewRepresentable {
             let obs1 = NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: leftClip,
-                queue: .main
+                queue: nil
             ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.syncScroll(fromLeft: true)
-                    self?.leftRuler?.needsDisplay = true
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncScroll(fromLeft: true)
+                        self?.leftRuler?.needsDisplay = true
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncScroll(fromLeft: true)
+                        self?.leftRuler?.needsDisplay = true
+                    }
                 }
             }
 
             let obs2 = NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: rightClip,
-                queue: .main
+                queue: nil
             ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.syncScroll(fromLeft: false)
-                    self?.rightRuler?.needsDisplay = true
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.syncScroll(fromLeft: false)
+                        self?.rightRuler?.needsDisplay = true
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncScroll(fromLeft: false)
+                        self?.rightRuler?.needsDisplay = true
+                    }
                 }
             }
             observers = [obs1, obs2]
@@ -923,52 +954,145 @@ struct SideBySideDiffView: NSViewRepresentable {
             let targetClip = targetScroll.contentView
             let origin = sourceClip.bounds.origin
 
-            isSyncingScroll = true
-            defer { isSyncingScroll = false }
+            let sourceMaxY = max(0, sourceTV.bounds.height - sourceClip.bounds.height)
+            let targetMaxY = max(0, targetTV.bounds.height - targetClip.bounds.height)
+            let clampedSourceY = min(max(0, origin.y), sourceMaxY)
 
-            // Anchor-mapped vertical sync when hunks are present
-            if !scrollAnchors.isEmpty,
-               let srcLM = sourceTV.layoutManager,
-               let srcTC = sourceTV.textContainer,
-               let dstLM = targetTV.layoutManager,
-               let dstTC = targetTV.textContainer,
-               !(sourceTV.string.isEmpty || targetTV.string.isEmpty) {
-                let srcIndex = fromLeft ? leftLineIndex : rightLineIndex
-                let dstIndex = fromLeft ? rightLineIndex : leftLineIndex
+            let maxTargetX = max(0, targetTV.bounds.width - targetClip.bounds.width)
+            let clampedX = min(max(0, origin.x), maxTargetX)
 
-                let probeY = max(0, origin.y - sourceTV.textContainerInset.height)
-                let glyphIdx = srcLM.glyphIndex(for: NSPoint(x: 0, y: probeY), in: srcTC)
-                let charIdx = srcLM.characterIndexForGlyph(at: glyphIdx)
-                let srcLine = srcIndex.lineNumber(forUTF16Offset: charIdx)
+            let lastSourceY = fromLeft ? lastSyncedLeftY : lastSyncedRightY
+            let verticalChanged = lastSourceY.map { abs($0 - clampedSourceY) >= 0.5 } ?? true
 
-                let mappedLine = DiffParser.mapLine(Double(srcLine), fromLeft: fromLeft, anchors: scrollAnchors)
-                let targetLineInt = max(1, min(dstIndex.lineCount, Int(floor(mappedLine))))
-                let frac = mappedLine - floor(mappedLine)
+            if fromLeft {
+                lastSyncedLeftY = clampedSourceY
+            } else {
+                lastSyncedRightY = clampedSourceY
+            }
 
-                let dstOffset = min(dstIndex.utf16Offset(forLine: targetLineInt), max(0, (targetTV.string as NSString).length - 1))
-                let dstLineRange = (targetTV.string as NSString).lineRange(for: NSRange(location: dstOffset, length: 0))
-                let dstGlyphRange = dstLM.glyphRange(forCharacterRange: dstLineRange, actualCharacterRange: nil)
-                let dstRect = dstLM.boundingRect(forGlyphRange: dstGlyphRange, in: dstTC)
+            let currentTargetOrigin = targetClip.bounds.origin
+            var clampedY = currentTargetOrigin.y
 
-                let targetY = max(0, dstRect.origin.y + targetTV.textContainerInset.height + frac * dstRect.height)
-                let maxTargetY = max(0, targetTV.bounds.height - targetClip.bounds.height)
-                let clampedY = min(targetY, maxTargetY)
-                targetClip.scroll(to: NSPoint(x: origin.x, y: clampedY))
-                targetScroll.reflectScrolledClipView(targetClip)
+            if verticalChanged && sourceMaxY > 0 {
+                if targetMaxY <= 0 {
+                    clampedY = 0
+                } else if !scrollAnchors.isEmpty,
+                          let srcLM = sourceTV.layoutManager,
+                          let srcTC = sourceTV.textContainer,
+                          let dstLM = targetTV.layoutManager,
+                          let dstTC = targetTV.textContainer,
+                          !(sourceTV.string.isEmpty || targetTV.string.isEmpty) {
+                    let srcIndex = fromLeft ? leftLineIndex : rightLineIndex
+                    let dstIndex = fromLeft ? rightLineIndex : leftLineIndex
+
+                    let rawTargetY = anchorMappedTargetY(
+                        forSourceY: clampedSourceY,
+                        fromLeft: fromLeft,
+                        sourceTV: sourceTV,
+                        targetTV: targetTV,
+                        srcLM: srcLM,
+                        srcTC: srcTC,
+                        dstLM: dstLM,
+                        dstTC: dstTC,
+                        srcIndex: srcIndex,
+                        dstIndex: dstIndex,
+                        targetMaxY: targetMaxY
+                    )
+                    let mappedAtBottom = anchorMappedTargetY(
+                        forSourceY: sourceMaxY,
+                        fromLeft: fromLeft,
+                        sourceTV: sourceTV,
+                        targetTV: targetTV,
+                        srcLM: srcLM,
+                        srcTC: srcTC,
+                        dstLM: dstLM,
+                        dstTC: dstTC,
+                        srcIndex: srcIndex,
+                        dstIndex: dstIndex,
+                        targetMaxY: targetMaxY
+                    )
+                    let deficit = max(0, targetMaxY - mappedAtBottom)
+                    if deficit > 0.5 {
+                        let tailSpan = min(sourceMaxY, max(1, sourceClip.bounds.height))
+                        let tailStart = sourceMaxY - tailSpan
+                        let t = min(max(0, (clampedSourceY - tailStart) / tailSpan), 1.0)
+                        clampedY = min(targetMaxY, rawTargetY + deficit * t)
+                    } else {
+                        clampedY = min(targetMaxY, rawTargetY)
+                    }
+                } else {
+                    clampedY = min(targetMaxY, (clampedSourceY / sourceMaxY) * targetMaxY)
+                }
+            }
+
+            guard abs(currentTargetOrigin.x - clampedX) >= 0.5 || abs(currentTargetOrigin.y - clampedY) >= 0.5 else {
                 return
             }
 
-            targetClip.scroll(to: origin)
+            isSyncingScroll = true
+            defer { isSyncingScroll = false }
+
+            if fromLeft {
+                lastSyncedRightY = clampedY
+            } else {
+                lastSyncedLeftY = clampedY
+            }
+
+            targetClip.scroll(to: NSPoint(x: clampedX, y: clampedY))
             targetScroll.reflectScrolledClipView(targetClip)
+            (fromLeft ? rightRuler : leftRuler)?.needsDisplay = true
+        }
+
+        private func anchorMappedTargetY(
+            forSourceY sourceY: CGFloat,
+            fromLeft: Bool,
+            sourceTV: NSTextView,
+            targetTV: NSTextView,
+            srcLM: NSLayoutManager,
+            srcTC: NSTextContainer,
+            dstLM: NSLayoutManager,
+            dstTC: NSTextContainer,
+            srcIndex: LineIndex,
+            dstIndex: LineIndex,
+            targetMaxY: CGFloat
+        ) -> CGFloat {
+            let srcNSString = sourceTV.string as NSString
+            let dstNSString = targetTV.string as NSString
+            guard srcNSString.length > 0, dstNSString.length > 0 else { return 0 }
+
+            let probeY = max(0, sourceY - sourceTV.textContainerInset.height)
+            let glyphIdx = srcLM.glyphIndex(for: NSPoint(x: 0, y: probeY), in: srcTC)
+            let charIdx = srcLM.characterIndexForGlyph(at: glyphIdx)
+            let srcLine = srcIndex.lineNumber(forUTF16Offset: charIdx)
+
+            let srcOffset = min(srcIndex.utf16Offset(forLine: srcLine), max(0, srcNSString.length - 1))
+            let srcLineRange = srcNSString.lineRange(for: NSRange(location: srcOffset, length: 0))
+            let srcGlyphRange = srcLM.glyphRange(forCharacterRange: srcLineRange, actualCharacterRange: nil)
+            let srcRect = srcLM.boundingRect(forGlyphRange: srcGlyphRange, in: srcTC)
+            let srcFrac = srcRect.height > 0 ? min(max(0, (probeY - srcRect.origin.y) / srcRect.height), 1.0) : 0.0
+
+            let mappedLine = DiffParser.mapLine(Double(srcLine) + Double(srcFrac), fromLeft: fromLeft, anchors: scrollAnchors)
+            let targetLineInt = max(1, min(dstIndex.lineCount, Int(floor(mappedLine))))
+            let frac = mappedLine - floor(mappedLine)
+
+            let dstOffset = min(dstIndex.utf16Offset(forLine: targetLineInt), max(0, dstNSString.length - 1))
+            let dstLineRange = dstNSString.lineRange(for: NSRange(location: dstOffset, length: 0))
+            let dstGlyphRange = dstLM.glyphRange(forCharacterRange: dstLineRange, actualCharacterRange: nil)
+            let dstRect = dstLM.boundingRect(forGlyphRange: dstGlyphRange, in: dstTC)
+
+            let targetY = max(0, dstRect.origin.y + targetTV.textContainerInset.height + frac * dstRect.height)
+            return min(targetY, targetMaxY)
         }
 
         func scrollBothPanes(toLine line: Int) {
             let targetLine = max(1, line)
-            if let leftTV = leftTextView {
-                scrollTextView(leftTV, lineIndex: leftLineIndex, toLine: targetLine)
-            }
-            if let rightTV = rightTextView {
-                scrollTextView(rightTV, lineIndex: rightLineIndex, toLine: targetLine)
+            performWithoutScrollSync {
+                if let leftTV = leftTextView {
+                    scrollTextView(leftTV, lineIndex: leftLineIndex, toLine: targetLine)
+                }
+                if let rightTV = rightTextView {
+                    scrollTextView(rightTV, lineIndex: rightLineIndex, toLine: targetLine)
+                }
             }
             leftRuler?.needsDisplay = true
             rightRuler?.needsDisplay = true

@@ -194,6 +194,7 @@ struct TopBarView: View {
 
                     AIGitButton(
                         title: "AI 解决",
+                        systemImage: AIPromptOperation.gitAgent.systemImage,
                         isRunning: appState.isAISessionOperating,
                         style: .errorAction,
                         helpText: "点击由 AI 直接修复该报错（若有多种处理路径会弹出单次选项卡片）"
@@ -261,7 +262,7 @@ struct TopBarView: View {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
-                        Image(systemName: "sparkles")
+                        Image(systemName: AIPromptOperation.gitAgent.systemImage)
                             .foregroundStyle(appState.showAIDrawer ? Color.accentColor : Color.secondary)
                     }
                     if appState.pendingChoiceSessionCount > 0 {
@@ -486,6 +487,7 @@ private struct ErrorDetailSheet: View {
                 Spacer()
                 AIGitButton(
                     title: "AI 直接解决",
+                    systemImage: AIPromptOperation.gitAgent.systemImage,
                     isRunning: appState.isAISessionOperating,
                     style: .errorAction,
                     helpText: "直接交由右侧 AI 助手自动修复或给出选项卡片"
@@ -503,7 +505,7 @@ private struct ErrorDetailSheet: View {
                             Text("取消")
                         }
                     } else {
-                        Text("仅分析原因")
+                        Label("仅分析原因", systemImage: AIPromptOperation.errorAnalysis.systemImage)
                     }
                 }
                 .font(XcodeTheme.toolbarControl)
@@ -528,7 +530,7 @@ private struct ErrorDetailSheet: View {
 
             if appState.isAnalyzingError || appState.errorAnalysisResult != nil || appState.errorAnalysisFailure != nil {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("AI 分析", systemImage: "sparkles")
+                    Label("AI 分析", systemImage: AIPromptOperation.errorAnalysis.systemImage)
                         .font(XcodeTheme.toolbarControl)
                         .foregroundStyle(.secondary)
 

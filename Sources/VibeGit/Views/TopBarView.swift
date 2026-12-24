@@ -440,6 +440,7 @@ private struct BranchPopoverView: View {
 }
 
 private struct ErrorDetailSheet: View {
+    @Environment(AppState.self) private var appState
     let info: RepoErrorInfo
     let onDismiss: () -> Void
 
@@ -450,12 +451,23 @@ private struct ErrorDetailSheet: View {
                     .font(.headline)
                     .foregroundStyle(.red)
                 Spacer()
-                Button("复制错误详情") {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(info.detail, forType: .string)
+                Button {
+                    appState.analyzeCurrentError()
+                } label: {
+                    if appState.isAnalyzingError {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("取消")
+                        }
+                    } else {
+                        Label("AI", systemImage: "sparkles")
+                    }
                 }
+                .font(XcodeTheme.toolbarControl)
                 .controlSize(.small)
+                .buttonStyle(.bordered)
+                .help(appState.isAnalyzingError ? "点击取消分析" : "使用 AI 分析错误原因并提供解决建议")
             }
 
             ScrollView {
@@ -472,6 +484,57 @@ private struct ErrorDetailSheet: View {
             )
             .frame(minHeight: 160, maxHeight: 340)
 
+            if appState.isAnalyzingError || appState.errorAnalysisResult != nil || appState.errorAnalysisFailure != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("AI 分析", systemImage: "sparkles")
+                        .font(XcodeTheme.toolbarControl)
+                        .foregroundStyle(.secondary)
+
+                    if appState.isAnalyzingError {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在分析错误详情...")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        )
+                    } else if let failure = appState.errorAnalysisFailure {
+                        Text(failure)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.red.opacity(0.25), lineWidth: 1)
+                            )
+                    } else if let analysis = appState.errorAnalysisResult {
+                        ScrollView {
+                            Text(analysis)
+                                .font(.system(size: 12))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                        }
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        )
+                        .frame(minHeight: 100, maxHeight: 240)
+                    }
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("关闭") {
@@ -483,5 +546,8 @@ private struct ErrorDetailSheet: View {
         }
         .padding(16)
         .frame(width: 540)
+        .onDisappear {
+            appState.cancelAnalyzeError()
+        }
     }
 }

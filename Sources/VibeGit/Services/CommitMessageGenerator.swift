@@ -222,6 +222,44 @@ struct CommitMessageGenerator: Sendable {
         return (systemParts.joined(separator: "\n"), userParts.joined(separator: "\n\n"))
     }
 
+    static func buildErrorAnalysisPrompt(
+        title: String,
+        detail: String,
+        language: CommitMessageLanguage
+    ) -> (system: String, user: String) {
+        var systemParts: [String] = [
+            "You are an expert software engineer and Git specialist diagnosing a Git operation failure.",
+            "Concisely explain the likely root cause of the error and provide concrete, actionable resolution steps or Git commands."
+        ]
+
+        switch language {
+        case .zh:
+            systemParts.append("Respond in Simplified Chinese (keep Git commands, file paths, and technical identifiers in English).")
+        case .en:
+            systemParts.append("Respond in English.")
+        }
+
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxDetailLength = 8000
+        let boundedDetail: String
+        if trimmedDetail.count > maxDetailLength {
+            boundedDetail = String(trimmedDetail.prefix(maxDetailLength)) + "\n... (truncated)"
+        } else {
+            boundedDetail = trimmedDetail
+        }
+
+        var userParts: [String] = []
+        if !trimmedTitle.isEmpty {
+            userParts.append("Error title: \(trimmedTitle)")
+        }
+        if !boundedDetail.isEmpty {
+            userParts.append("Error details:\n\(boundedDetail)")
+        }
+
+        return (systemParts.joined(separator: "\n"), userParts.joined(separator: "\n\n"))
+    }
+
     static func sanitizeGeneratedMessage(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```") {
@@ -243,7 +281,7 @@ struct CommitMessageGenerator: Sendable {
         return text
     }
 
-    static func parseChatCompletionResponse(_ data: Data) throws -> String {
+    static func parseChatCompletionResponse(_ data: Data, sanitize: Bool = true) throws -> String {
         let decoded: ChatCompletionResponse
         do {
             decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
@@ -253,11 +291,18 @@ struct CommitMessageGenerator: Sendable {
         guard let rawContent = decoded.choices?.first?.message?.content else {
             throw CommitMessageError.invalidResponse("AI 响应中缺少生成内容")
         }
-        let cleaned = sanitizeGeneratedMessage(rawContent)
-        guard !cleaned.isEmpty else {
-            throw CommitMessageError.invalidResponse("AI 返回了空的提交信息")
+        if sanitize {
+            let cleaned = sanitizeGeneratedMessage(rawContent)
+            guard !cleaned.isEmpty else {
+                throw CommitMessageError.invalidResponse("AI 返回了空的提交信息")
+            }
+            return cleaned
         }
-        return cleaned
+        let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CommitMessageError.invalidResponse("AI 返回了空内容")
+        }
+        return trimmed
     }
 
     func generate(
@@ -271,6 +316,57 @@ struct CommitMessageGenerator: Sendable {
             throw CommitMessageError.emptyDiff
         }
 
+        let prompt = Self.buildPrompt(
+            diffContext: trimmedDiff,
+            language: config.language,
+            useConventionalCommits: config.useConventionalCommits,
+            customPrompt: config.customPrompt,
+            amendMessage: amendMessage
+        )
+
+        return try await requestChatCompletion(
+            systemPrompt: prompt.system,
+            userPrompt: prompt.user,
+            config: config,
+            sanitize: true,
+            session: session
+        )
+    }
+
+    func analyzeError(
+        title: String,
+        detail: String,
+        config: AIConfig,
+        session: URLSession = .shared
+    ) async throws -> String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty || !trimmedDetail.isEmpty else {
+            throw CommitMessageError.invalidResponse("没有可用于分析的错误详情")
+        }
+
+        let prompt = Self.buildErrorAnalysisPrompt(
+            title: trimmedTitle,
+            detail: trimmedDetail,
+            language: config.language
+        )
+
+        return try await requestChatCompletion(
+            systemPrompt: prompt.system,
+            userPrompt: prompt.user,
+            config: config,
+            sanitize: false,
+            session: session
+        )
+    }
+
+    private func requestChatCompletion(
+        systemPrompt: String,
+        userPrompt: String,
+        config: AIConfig,
+        sanitize: Bool,
+        session: URLSession
+    ) async throws -> String {
         let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedModel.isEmpty else {
             throw CommitMessageError.missingConfiguration("请先配置 AI 模型名称")
@@ -282,19 +378,11 @@ struct CommitMessageGenerator: Sendable {
             throw CommitMessageError.missingConfiguration("请先配置 API Key")
         }
 
-        let prompt = Self.buildPrompt(
-            diffContext: trimmedDiff,
-            language: config.language,
-            useConventionalCommits: config.useConventionalCommits,
-            customPrompt: config.customPrompt,
-            amendMessage: amendMessage
-        )
-
         let payload = ChatCompletionRequest(
             model: trimmedModel,
             messages: [
-                .init(role: "system", content: prompt.system),
-                .init(role: "user", content: prompt.user)
+                .init(role: "system", content: systemPrompt),
+                .init(role: "user", content: userPrompt)
             ],
             temperature: 0.2
         )
@@ -327,6 +415,6 @@ struct CommitMessageGenerator: Sendable {
             throw CommitMessageError.httpError(statusCode: httpResponse.statusCode, message: errorMessage)
         }
 
-        return try Self.parseChatCompletionResponse(data)
+        return try Self.parseChatCompletionResponse(data, sanitize: sanitize)
     }
 }

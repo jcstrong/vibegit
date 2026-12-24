@@ -87,23 +87,27 @@ struct SideBySideDiffView: NSViewRepresentable {
         splitView.dividerStyle = .thin
 
         let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
+        let initialIsDark = XcodeTheme.isDarkAppearance(container.effectiveAppearance)
 
         let leftPane = makePane(
             title: "旧版本 (只读)",
             editable: false,
             showsCurrentLine: false,
+            isDark: initialIsDark,
             delegate: nil
         )
         let rightPane = makePane(
             title: effectiveEditable ? "工作区版本" : "提交版本",
             editable: effectiveEditable,
             showsCurrentLine: true,
+            isDark: initialIsDark,
             delegate: context.coordinator
         )
         let unifiedPane = makePane(
             title: "单栏统一 Diff (只读)",
             editable: false,
             showsCurrentLine: false,
+            isDark: initialIsDark,
             delegate: nil
         )
         unifiedPane.container.frame = container.bounds
@@ -123,7 +127,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         coordinator.rootView = container
         coordinator.lastClearToken = clearToken
         coordinator.lastFontSize = fontSize
-        coordinator.lastIsDark = XcodeTheme.isDarkAppearance(container.effectiveAppearance)
+        coordinator.lastIsDark = initialIsDark
         coordinator.splitView = splitView
         coordinator.leftContainer = leftPane.container
         coordinator.rightContainer = rightPane.container
@@ -233,16 +237,16 @@ struct SideBySideDiffView: NSViewRepresentable {
         title: String,
         editable: Bool,
         showsCurrentLine: Bool,
+        isDark: Bool,
         delegate: NSTextViewDelegate?
     ) -> PaneComponents {
-        let isDark = XcodeTheme.isDarkAppearance()
-
         let scrollView = AutoSizingDiffScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 377))
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.drawsBackground = false
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
 
         let textStorage = NSTextStorage()
         let layoutManager = NSLayoutManager()
@@ -369,10 +373,16 @@ struct SideBySideDiffView: NSViewRepresentable {
     fileprivate func renderUnifiedPane(to coordinator: Coordinator) {
         guard let unifiedTV = coordinator.unifiedTextView else { return }
         let isDark = XcodeTheme.isDarkAppearance(coordinator.rootView?.effectiveAppearance)
+        let bgColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+        let selColor = XcodeTheme.editorSelectionColor(isDark: isDark)
+        unifiedTV.backgroundColor = bgColor
+        unifiedTV.selectedTextAttributes = [.backgroundColor: selColor]
+        coordinator.unifiedScroll?.backgroundColor = bgColor
         let unifiedAttr = buildUnifiedAttributedText(diffResult.unifiedDiff, fontSize: fontSize, isDark: isDark)
         unifiedTV.textStorage?.setAttributedString(unifiedAttr)
         unifiedTV.undoManager?.removeAllActions()
         unifiedTV.typingAttributes = XcodeTheme.codeTypingAttributes(size: fontSize, isDark: isDark)
+        unifiedTV.needsDisplay = true
         let unifiedIndex = LineIndex(text: diffResult.unifiedDiff)
         coordinator.unifiedRuler?.codeFontSize = fontSize
         coordinator.unifiedRuler?.lineIndex = unifiedIndex
@@ -390,6 +400,20 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         guard let leftTV = coordinator.leftTextView,
               let rightTV = coordinator.rightTextView else { return }
+
+        let bgColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+        let selColor = XcodeTheme.editorSelectionColor(isDark: isDark)
+        leftTV.backgroundColor = bgColor
+        rightTV.backgroundColor = bgColor
+        coordinator.unifiedTextView?.backgroundColor = bgColor
+        coordinator.leftScroll?.backgroundColor = bgColor
+        coordinator.rightScroll?.backgroundColor = bgColor
+        coordinator.unifiedScroll?.backgroundColor = bgColor
+        leftTV.selectedTextAttributes = [.backgroundColor: selColor]
+        rightTV.selectedTextAttributes = [.backgroundColor: selColor]
+        coordinator.unifiedTextView?.selectedTextAttributes = [.backgroundColor: selColor]
+        leftTV.needsDisplay = true
+        rightTV.needsDisplay = true
 
         let savedLeftOrigin = isSameFile ? coordinator.leftScroll?.contentView.bounds.origin : nil
         let savedRightOrigin = isSameFile ? coordinator.rightScroll?.contentView.bounds.origin : nil
@@ -696,12 +720,18 @@ struct SideBySideDiffView: NSViewRepresentable {
             let savedRightOrigin = rightScroll?.contentView.bounds.origin
             let savedSelection = rightTV.selectedRange()
 
-            leftTV.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
-            rightTV.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
-            unifiedTextView?.backgroundColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
-            leftTV.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
-            rightTV.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
-            unifiedTextView?.selectedTextAttributes = [.backgroundColor: XcodeTheme.editorSelectionColor(isDark: isDark)]
+            let bgColor = XcodeTheme.editorBackgroundColor(isDark: isDark)
+            let selColor = XcodeTheme.editorSelectionColor(isDark: isDark)
+            leftTV.backgroundColor = bgColor
+            rightTV.backgroundColor = bgColor
+            unifiedTextView?.backgroundColor = bgColor
+            leftScroll?.backgroundColor = bgColor
+            rightScroll?.backgroundColor = bgColor
+            unifiedScroll?.backgroundColor = bgColor
+            leftTV.selectedTextAttributes = [.backgroundColor: selColor]
+            rightTV.selectedTextAttributes = [.backgroundColor: selColor]
+            unifiedTextView?.selectedTextAttributes = [.backgroundColor: selColor]
+            unifiedTextView?.needsDisplay = true
             leftTV.typingAttributes = typingAttrs
             rightTV.typingAttributes = typingAttrs
 
@@ -1214,6 +1244,14 @@ fileprivate final class DiffRootView: NSView {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onAppearanceChanged?()
+        }
+    }
+
     override func layout() {
         super.layout()
         guard bounds.width > 0 && bounds.height > 0 else { return }
@@ -1234,6 +1272,7 @@ fileprivate final class EditablePaneContainerView: NSView {
     let editableBadge: NSTextField
     let separator = NSBox()
     let scrollView: AutoSizingDiffScrollView
+    private var isEditableAccent: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -1241,11 +1280,11 @@ fileprivate final class EditablePaneContainerView: NSView {
         self.headerLabel = NSTextField(labelWithString: title)
         self.editableBadge = NSTextField(labelWithString: editable ? "● 可直接编辑" : "只读")
         self.scrollView = scrollView
+        self.isEditableAccent = editable
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
 
         wantsLayer = true
         headerBar.wantsLayer = true
-        headerBar.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
 
         headerLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         headerLabel.textColor = .secondaryLabelColor
@@ -1297,9 +1336,30 @@ fileprivate final class EditablePaneContainerView: NSView {
     }
 
     func setEditableAccent(_ editable: Bool) {
+        isEditableAccent = editable
         wantsLayer = true
         layer?.borderWidth = editable ? 1.0 : 0.0
-        layer?.borderColor = editable ? NSColor.systemGreen.withAlphaComponent(0.32).cgColor : NSColor.clear.cgColor
+        updateLayerColors()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        updateLayerColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            headerBar.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
+            layer?.borderColor = isEditableAccent
+                ? NSColor.systemGreen.withAlphaComponent(0.32).cgColor
+                : NSColor.clear.cgColor
+        }
     }
 }
 

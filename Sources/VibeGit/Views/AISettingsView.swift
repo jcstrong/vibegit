@@ -23,23 +23,6 @@ struct AISettingsView: View {
                 Label("VibeGit 设置", systemImage: "gearshape")
                     .font(.headline)
                 Spacer()
-                HStack(spacing: 6) {
-                    Button("OpenAI") {
-                        baseURL = "https://api.openai.com/v1"
-                        model = "gpt-4o-mini"
-                    }
-                    .controlSize(.small)
-                    Button("DeepSeek") {
-                        baseURL = "https://api.deepseek.com/v1"
-                        model = "deepseek-chat"
-                    }
-                    .controlSize(.small)
-                    Button("Ollama") {
-                        baseURL = "http://localhost:11434/v1"
-                        model = "qwen2.5-coder:7b"
-                    }
-                    .controlSize(.small)
-                }
             }
 
             Form {
@@ -79,7 +62,7 @@ struct AISettingsView: View {
                     Toggle("双击工作区文件直接用外部编辑器打开（关闭则切至内置源码编辑）", isOn: $doubleClickExternal)
                 }
 
-                Section("AI 提交信息生成") {
+                Section {
                     TextField("Base URL", text: $baseURL, prompt: Text("https://api.openai.com/v1"))
                         .textFieldStyle(.roundedBorder)
 
@@ -118,6 +101,28 @@ struct AISettingsView: View {
 
                     TextField("附加提示词（可选）", text: $customPrompt, prompt: Text("例如：控制在 50 字以内"))
                         .textFieldStyle(.roundedBorder)
+                } header: {
+                    HStack {
+                        Text("AI 功能 API 配置")
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Button("OpenAI") {
+                                baseURL = "https://api.openai.com/v1"
+                                model = "gpt-4o-mini"
+                            }
+                            .controlSize(.small)
+                            Button("DeepSeek") {
+                                baseURL = "https://api.deepseek.com/v1"
+                                model = "deepseek-chat"
+                            }
+                            .controlSize(.small)
+                            Button("Ollama") {
+                                baseURL = "http://localhost:11434/v1"
+                                model = "qwen2.5-coder:7b"
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)

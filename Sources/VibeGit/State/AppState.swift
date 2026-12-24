@@ -115,6 +115,10 @@ final class AppState {
     var errorMessage: String?
     var errorInfo: RepoErrorInfo?
     var showErrorDetailSheet: Bool = false
+    var isAnalyzingError: Bool = false
+    var errorAnalysisResult: String?
+    var errorAnalysisFailure: String?
+    private var analyzeErrorTask: Task<Void, Never>?
     var statusBanner: String?
 
     private var memoryTimer: Timer?
@@ -299,6 +303,9 @@ final class AppState {
     }
 
     private func reportError(_ error: Error, title: String = "操作失败") {
+        cancelAnalyzeError()
+        errorAnalysisResult = nil
+        errorAnalysisFailure = nil
         if let gitErr = error as? GitError {
             let short = gitErr.errorDescription ?? title
             errorMessage = short
@@ -311,8 +318,11 @@ final class AppState {
     }
 
     func clearError() {
+        cancelAnalyzeError()
         errorMessage = nil
         errorInfo = nil
+        errorAnalysisResult = nil
+        errorAnalysisFailure = nil
         showErrorDetailSheet = false
     }
 
@@ -1109,6 +1119,58 @@ final class AppState {
         aiConfig = config
         config.save()
         statusBanner = "已保存 AI 配置"
+    }
+
+    func cancelAnalyzeError() {
+        analyzeErrorTask?.cancel()
+        analyzeErrorTask = nil
+        isAnalyzingError = false
+    }
+
+    func analyzeCurrentError() {
+        if isAnalyzingError {
+            cancelAnalyzeError()
+            return
+        }
+        guard let info = errorInfo else { return }
+        if !aiConfig.isReadyForRequest {
+            showErrorDetailSheet = false
+            showAISettingsSheet = true
+            statusBanner = "请先配置 AI 接口参数"
+            return
+        }
+
+        isAnalyzingError = true
+        errorAnalysisResult = nil
+        errorAnalysisFailure = nil
+
+        let errorID = info.id
+        let title = info.title
+        let detail = info.detail
+        let config = aiConfig
+
+        analyzeErrorTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAnalyzingError = false
+                self.analyzeErrorTask = nil
+            }
+            do {
+                let analysis = try await self.commitMessageGenerator.analyzeError(
+                    title: title,
+                    detail: detail,
+                    config: config
+                )
+                try Task.checkCancellation()
+                guard self.errorInfo?.id == errorID else { return }
+                self.errorAnalysisResult = analysis
+            } catch is CancellationError {
+                // Handled by cancelAnalyzeError() / error reset.
+            } catch {
+                guard self.errorInfo?.id == errorID else { return }
+                self.errorAnalysisFailure = error.localizedDescription
+            }
+        }
     }
 
     func cancelGenerateCommitMessage() {

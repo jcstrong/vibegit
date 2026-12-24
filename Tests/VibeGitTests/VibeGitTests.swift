@@ -470,6 +470,41 @@ struct VibeGitTests {
         #expect(parsed == "feat: 添加 AI 生成按钮")
     }
 
+    @Test("CommitMessageGenerator builds error analysis prompts and preserves markdown when sanitize is false")
+    func commitMessageGeneratorErrorAnalysis() throws {
+        let zhPrompt = CommitMessageGenerator.buildErrorAnalysisPrompt(
+            title: "推送失败",
+            detail: "fatal: non-fast-forward",
+            language: .zh
+        )
+        #expect(zhPrompt.system.contains("Simplified Chinese"))
+        #expect(zhPrompt.user.contains("Error title: 推送失败"))
+        #expect(zhPrompt.user.contains("fatal: non-fast-forward"))
+
+        let enPrompt = CommitMessageGenerator.buildErrorAnalysisPrompt(
+            title: "Pull failed",
+            detail: "error: Your local changes would be overwritten",
+            language: .en
+        )
+        #expect(enPrompt.system.contains("Respond in English."))
+        #expect(enPrompt.user.contains("Pull failed"))
+
+        let analysisJSON = """
+        {
+          "choices": [
+            {
+              "message": {
+                "content": "原因：远程分支有更新。\\n```bash\\ngit pull --rebase\\n```"
+              }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let analysis = try CommitMessageGenerator.parseChatCompletionResponse(analysisJSON, sanitize: false)
+        #expect(analysis.contains("```bash"))
+        #expect(analysis.contains("git pull --rebase"))
+    }
+
     @Test("GitRunner.commitDiffContext collects tracked diff, untracked content, and amend context")
     func gitRunnerCommitDiffContext() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -956,6 +991,81 @@ struct VibeGitTests {
         #expect(appState.isGitLogVisible == true)
 
         appState.terminateAllTerminals()
+    }
+
+    @Test("SideBySideDiffView updates editor backgrounds when window switches from dark to light and opens a new file")
+    @MainActor
+    func sideBySideDiffViewUpdatesBackgroundOnLightSwitch() async throws {
+        _ = NSApplication.shared
+        let firstDiff = DiffParser.buildSideBySide(
+            leftContent: "let a = 1\n",
+            rightContent: "let a = 2\n",
+            unifiedDiff: ""
+        )
+        let secondDiff = DiffParser.buildSideBySide(
+            leftContent: "let b = 1\n",
+            rightContent: "let b = 3\n",
+            unifiedDiff: ""
+        )
+
+        let initialView = SideBySideDiffView(
+            diffResult: firstDiff,
+            filePath: "first.swift",
+            isEditable: true,
+            displayMode: .sideBySide,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { _ in }
+        .frame(width: 800, height: 500)
+
+        let hosting = NSHostingView(rootView: initialView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        let textViews = findViews(of: NSTextView.self, in: hosting)
+        #expect(textViews.count == 3)
+        for tv in textViews {
+            #expect(tv.backgroundColor == XcodeTheme.editorBackgroundColor(isDark: true))
+        }
+
+        // Switch window to Light mode and simultaneously load a new file
+        window.appearance = NSAppearance(named: .aqua)
+        let updatedView = SideBySideDiffView(
+            diffResult: secondDiff,
+            filePath: "second.swift",
+            isEditable: true,
+            displayMode: .sideBySide,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { _ in }
+        .frame(width: 800, height: 500)
+
+        hosting.rootView = updatedView
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+
+        for tv in textViews {
+            #expect(tv.backgroundColor == XcodeTheme.editorBackgroundColor(isDark: false))
+        }
     }
 
     private func runSyncGit(_ args: [String], in directory: String) throws {

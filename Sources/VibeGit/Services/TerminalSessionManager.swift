@@ -4,6 +4,11 @@ import Observation
 import SwiftTerm
 import Darwin
 
+enum TerminalPane: String, Sendable {
+    case overlay
+    case runBottom
+}
+
 enum TerminalTabKind: Equatable {
     case shell
     case run(configID: UUID, configName: String)
@@ -15,6 +20,7 @@ final class TerminalTab: Identifiable {
     let id: UUID
     let repoKey: String
     let workingDirectory: String
+    let pane: TerminalPane
     let kind: TerminalTabKind
     var title: String
     var isRunning: Bool
@@ -40,6 +46,7 @@ final class TerminalTab: Identifiable {
         id: UUID = UUID(),
         repoKey: String,
         workingDirectory: String,
+        pane: TerminalPane = .overlay,
         kind: TerminalTabKind = .shell,
         title: String,
         terminalView: LocalProcessTerminalView
@@ -47,6 +54,7 @@ final class TerminalTab: Identifiable {
         self.id = id
         self.repoKey = repoKey
         self.workingDirectory = workingDirectory
+        self.pane = pane
         self.kind = kind
         self.title = title
         self.isRunning = true
@@ -90,6 +98,8 @@ fileprivate final class TerminalTabDelegateProxy: LocalProcessTerminalViewDelega
 final class TerminalSessionManager {
     var tabsByRepo: [String: [TerminalTab]] = [:]
     var selectedTabIDByRepo: [String: UUID] = [:]
+    var selectedOverlayTabIDByRepo: [String: UUID] = [:]
+    var selectedRunBottomTabIDByRepo: [String: UUID] = [:]
     var focusRequestToken: Int = 0
 
     var onTabProcessExited: ((String, UUID) -> Void)?
@@ -98,6 +108,10 @@ final class TerminalSessionManager {
 
     func tabs(for repoKey: String) -> [TerminalTab] {
         tabsByRepo[repoKey] ?? []
+    }
+
+    func tabs(for repoKey: String, pane: TerminalPane) -> [TerminalTab] {
+        tabs(for: repoKey).filter { $0.pane == pane }
     }
 
     func selectedTab(for repoKey: String) -> TerminalTab? {
@@ -110,17 +124,29 @@ final class TerminalSessionManager {
         return repoTabs.first
     }
 
-    func ensureInitialTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat) {
-        guard tabs(for: repoKey).isEmpty else { return }
-        createTab(for: repoKey, workingDirectory: workingDirectory, fontSize: fontSize)
+    func selectedTab(for repoKey: String, pane: TerminalPane) -> TerminalTab? {
+        let paneTabs = tabs(for: repoKey, pane: pane)
+        guard !paneTabs.isEmpty else { return nil }
+        let selectedMap = pane == .overlay ? selectedOverlayTabIDByRepo : selectedRunBottomTabIDByRepo
+        if let selectedID = selectedMap[repoKey],
+           let match = paneTabs.first(where: { $0.id == selectedID }) {
+            return match
+        }
+        return paneTabs.first
+    }
+
+    func ensureInitialTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat, pane: TerminalPane = .overlay) {
+        guard tabs(for: repoKey, pane: pane).isEmpty else { return }
+        createTab(for: repoKey, workingDirectory: workingDirectory, fontSize: fontSize, pane: pane)
     }
 
     @discardableResult
-    func createTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat) -> TerminalTab {
-        let existingCount = tabs(for: repoKey).count
+    func createTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat, pane: TerminalPane = .overlay) -> TerminalTab {
+        let existingCount = tabs(for: repoKey, pane: pane).count
         let shellPath = resolveLoginShell()
         let shellName = URL(fileURLWithPath: shellPath).lastPathComponent
-        let defaultTitle = existingCount == 0 ? shellName : "\(shellName) (\(existingCount + 1))"
+        let baseTitle = pane == .runBottom ? "运行终端" : shellName
+        let defaultTitle = existingCount == 0 ? baseTitle : "\(baseTitle) (\(existingCount + 1))"
 
         let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
         let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
@@ -131,6 +157,7 @@ final class TerminalSessionManager {
         let tab = TerminalTab(
             repoKey: repoKey,
             workingDirectory: workingDirectory,
+            pane: pane,
             title: defaultTitle,
             terminalView: terminalView
         )
@@ -142,6 +169,11 @@ final class TerminalSessionManager {
         repoTabs.append(tab)
         tabsByRepo[repoKey] = repoTabs
         selectedTabIDByRepo[repoKey] = tab.id
+        if pane == .overlay {
+            selectedOverlayTabIDByRepo[repoKey] = tab.id
+        } else {
+            selectedRunBottomTabIDByRepo[repoKey] = tab.id
+        }
         focusRequestToken += 1
 
         let env = buildEnvironment()
@@ -176,6 +208,7 @@ final class TerminalSessionManager {
         let tab = TerminalTab(
             repoKey: repoKey,
             workingDirectory: config.resolvedWorkingDirectory(repoPath: repoPath),
+            pane: .runBottom,
             kind: .run(configID: config.id, configName: config.displayName),
             title: config.displayName,
             terminalView: terminalView
@@ -194,6 +227,7 @@ final class TerminalSessionManager {
         }
         tabsByRepo[repoKey] = repoTabs
         selectedTabIDByRepo[repoKey] = tab.id
+        selectedRunBottomTabIDByRepo[repoKey] = tab.id
         focusRequestToken += 1
 
         let env = buildEnvironment(extraVars: config.environmentVariables)
@@ -254,8 +288,24 @@ final class TerminalSessionManager {
     }
 
     func selectTab(id: UUID, for repoKey: String) {
-        guard tabs(for: repoKey).contains(where: { $0.id == id }) else { return }
+        guard let tab = tabs(for: repoKey).first(where: { $0.id == id }) else { return }
         selectedTabIDByRepo[repoKey] = id
+        if tab.pane == .overlay {
+            selectedOverlayTabIDByRepo[repoKey] = id
+        } else {
+            selectedRunBottomTabIDByRepo[repoKey] = id
+        }
+        focusRequestToken += 1
+    }
+
+    func selectTab(id: UUID, for repoKey: String, pane: TerminalPane) {
+        guard tabs(for: repoKey, pane: pane).contains(where: { $0.id == id }) else { return }
+        selectedTabIDByRepo[repoKey] = id
+        if pane == .overlay {
+            selectedOverlayTabIDByRepo[repoKey] = id
+        } else {
+            selectedRunBottomTabIDByRepo[repoKey] = id
+        }
         focusRequestToken += 1
     }
 
@@ -263,15 +313,18 @@ final class TerminalSessionManager {
     func closeTab(id: UUID, for repoKey: String) -> Bool {
         guard var repoTabs = tabsByRepo[repoKey],
               let index = repoTabs.firstIndex(where: { $0.id == id }) else {
-            return tabs(for: repoKey).isEmpty
+            return true
         }
 
         let tab = repoTabs.remove(at: index)
+        let closedPane = tab.pane
         terminateTabProcess(tab)
 
         if repoTabs.isEmpty {
             tabsByRepo.removeValue(forKey: repoKey)
             selectedTabIDByRepo.removeValue(forKey: repoKey)
+            selectedOverlayTabIDByRepo.removeValue(forKey: repoKey)
+            selectedRunBottomTabIDByRepo.removeValue(forKey: repoKey)
             return true
         }
 
@@ -281,12 +334,29 @@ final class TerminalSessionManager {
             selectedTabIDByRepo[repoKey] = repoTabs[nextIndex].id
             focusRequestToken += 1
         }
-        return false
+
+        let remainingInPane = repoTabs.filter { $0.pane == closedPane }
+        if closedPane == .overlay {
+            if remainingInPane.isEmpty {
+                selectedOverlayTabIDByRepo.removeValue(forKey: repoKey)
+            } else if selectedOverlayTabIDByRepo[repoKey] == id {
+                selectedOverlayTabIDByRepo[repoKey] = remainingInPane.first?.id
+            }
+        } else {
+            if remainingInPane.isEmpty {
+                selectedRunBottomTabIDByRepo.removeValue(forKey: repoKey)
+            } else if selectedRunBottomTabIDByRepo[repoKey] == id {
+                selectedRunBottomTabIDByRepo[repoKey] = remainingInPane.first?.id
+            }
+        }
+        return remainingInPane.isEmpty
     }
 
     func closeAllTabs(for repoKey: String) {
         guard let repoTabs = tabsByRepo.removeValue(forKey: repoKey) else { return }
         selectedTabIDByRepo.removeValue(forKey: repoKey)
+        selectedOverlayTabIDByRepo.removeValue(forKey: repoKey)
+        selectedRunBottomTabIDByRepo.removeValue(forKey: repoKey)
         for tab in repoTabs {
             terminateTabProcess(tab)
         }
@@ -296,6 +366,8 @@ final class TerminalSessionManager {
         let allTabs = tabsByRepo.values.flatMap { $0 }
         tabsByRepo.removeAll()
         selectedTabIDByRepo.removeAll()
+        selectedOverlayTabIDByRepo.removeAll()
+        selectedRunBottomTabIDByRepo.removeAll()
         for tab in allTabs {
             terminateTabProcess(tab)
         }

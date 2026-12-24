@@ -4,24 +4,27 @@ import SwiftTerm
 
 struct TerminalPanelView: View {
     @Environment(AppState.self) private var appState
+    var pane: TerminalPane = .overlay
+    var title: String = "终端"
+    var onClose: (() -> Void)? = nil
 
     private var repoKey: String {
         appState.activeTerminalRepoKey
     }
 
     private var tabs: [TerminalTab] {
-        appState.terminalManager.tabs(for: repoKey)
+        appState.terminalManager.tabs(for: repoKey, pane: pane)
     }
 
     private var selectedTab: TerminalTab? {
-        appState.terminalManager.selectedTab(for: repoKey)
+        appState.terminalManager.selectedTab(for: repoKey, pane: pane)
     }
 
     var body: some View {
         VStack(spacing: 0) {
             // Compact Header + Multi-Tab Bar
             HStack(spacing: 8) {
-                Text("终端")
+                Text(title)
                     .font(XcodeTheme.panelHeader)
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -31,7 +34,7 @@ struct TerminalPanelView: View {
                                 tab: tab,
                                 isSelected: tab.id == selectedTab?.id,
                                 onSelect: {
-                                    appState.selectTerminalTab(id: tab.id)
+                                    appState.selectTerminalTab(id: tab.id, pane: pane)
                                 },
                                 onStop: {
                                     if let configID = tab.runConfigID {
@@ -39,7 +42,7 @@ struct TerminalPanelView: View {
                                     }
                                 },
                                 onClose: {
-                                    appState.closeTerminalTab(id: tab.id)
+                                    appState.closeTerminalTab(id: tab.id, pane: pane)
                                 }
                             )
                         }
@@ -48,7 +51,7 @@ struct TerminalPanelView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
-                    appState.createNewTerminalTab()
+                    appState.createNewTerminalTab(in: pane)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
@@ -63,6 +66,19 @@ struct TerminalPanelView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+
+                if let onClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("关闭\(title)")
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -85,7 +101,7 @@ struct TerminalPanelView: View {
                         .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.tertiary)
                     Button("新建终端") {
-                        appState.createNewTerminalTab()
+                        appState.createNewTerminalTab(in: pane)
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)

@@ -25,40 +25,21 @@ struct CommitLogTableView: NSViewRepresentable {
 
         let tableView = NSTableView()
         tableView.headerView = nil
-        tableView.rowHeight = XcodeTheme.logRowHeight
-        tableView.intercellSpacing = NSSize(width: 6, height: 0)
+        tableView.rowHeight = 42
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.selectionHighlightStyle = .regular
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.delegate = context.coordinator
         tableView.dataSource = context.coordinator
+        tableView.target = context.coordinator
+        tableView.action = #selector(Coordinator.handleRowClick(_:))
 
-        let subjectCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("subject"))
-        subjectCol.minWidth = 120
-        subjectCol.width = 300
-        subjectCol.resizingMask = .autoresizingMask
-        tableView.addTableColumn(subjectCol)
-
-        let authorCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("author"))
-        authorCol.width = 74
-        authorCol.minWidth = 56
-        authorCol.maxWidth = 120
-        authorCol.resizingMask = .userResizingMask
-        tableView.addTableColumn(authorCol)
-
-        let dateCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("date"))
-        dateCol.width = 76
-        dateCol.minWidth = 60
-        dateCol.maxWidth = 110
-        dateCol.resizingMask = .userResizingMask
-        tableView.addTableColumn(dateCol)
-
-        let hashCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hash"))
-        hashCol.width = 58
-        hashCol.minWidth = 52
-        hashCol.maxWidth = 72
-        hashCol.resizingMask = .userResizingMask
-        tableView.addTableColumn(hashCol)
+        let entryCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("commitEntry"))
+        entryCol.minWidth = 180
+        entryCol.width = 280
+        entryCol.resizingMask = .autoresizingMask
+        tableView.addTableColumn(entryCol)
 
         let menu = NSMenu()
         menu.delegate = context.coordinator
@@ -227,71 +208,111 @@ struct CommitLogTableView: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard row >= 0 && row < commits.count, let col = tableColumn else { return nil }
+            guard row >= 0 && row < commits.count else { return nil }
             let commit = commits[row]
-            let id = col.identifier
+            let id = NSUserInterfaceItemIdentifier("commitEntryCell")
 
-            let cell: NSTableCellView
-            if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView {
+            let cell: CommitEntryCellView
+            if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? CommitEntryCellView {
                 cell = reused
             } else {
-                cell = NSTableCellView()
+                cell = CommitEntryCellView()
                 cell.identifier = id
-                let tf = NSTextField(labelWithString: "")
-                tf.usesSingleLineMode = true
-                tf.maximumNumberOfLines = 1
-                tf.lineBreakMode = .byTruncatingTail
-                tf.cell?.truncatesLastVisibleLine = true
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                cell.addSubview(tf)
-                cell.textField = tf
-                NSLayoutConstraint.activate([
-                    tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                    tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-                    tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-                ])
             }
-
-            if let tf = cell.textField {
-                switch id.rawValue {
-                case "subject":
-                    tf.stringValue = commit.subject
-                    tf.font = XcodeTheme.logSubjectNSFont
-                    tf.textColor = .labelColor
-                    tf.alignment = .left
-                    tf.toolTip = commit.hasBody ? "\(commit.subject)\n（点击查看完整多行提交信息）" : commit.subject
-                case "author":
-                    tf.stringValue = commit.author
-                    tf.font = XcodeTheme.logMetaNSFont
-                    tf.textColor = .secondaryLabelColor
-                    tf.alignment = .left
-                case "date":
-                    tf.stringValue = commit.relativeDate
-                    tf.font = XcodeTheme.logMetaNSFont
-                    tf.textColor = .secondaryLabelColor
-                    tf.alignment = .right
-                case "hash":
-                    tf.stringValue = commit.shortHash
-                    tf.font = XcodeTheme.logHashNSFont
-                    tf.textColor = .tertiaryLabelColor
-                    tf.alignment = .right
-                default:
-                    break
-                }
-            }
+            cell.configure(with: commit)
             return cell
+        }
+
+        @objc func handleRowClick(_ sender: NSTableView) {
+            let row = sender.clickedRow
+            guard row >= 0 && row < commits.count else { return }
+            let hash = commits[row].hash
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onSelectCommit(hash)
+            }
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !isProgrammaticSelection, let tableView else { return }
             let row = tableView.selectedRow
             guard row >= 0 && row < commits.count else { return }
+            // Skip if this selection change was triggered by a mouse click (handled by handleRowClick)
+            if tableView.clickedRow == row { return }
             let hash = commits[row].hash
             guard hash != parent.selectedCommitID else { return }
             DispatchQueue.main.async { [weak self] in
                 self?.parent.onSelectCommit(hash)
             }
         }
+    }
+}
+
+private final class CommitEntryCellView: NSTableCellView {
+    private let subjectLabel = NSTextField(labelWithString: "")
+    private let hashLabel = NSTextField(labelWithString: "")
+    private let authorLabel = NSTextField(labelWithString: "")
+    private let dateLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupViews()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews() {
+        for tf in [subjectLabel, hashLabel, authorLabel, dateLabel] {
+            tf.usesSingleLineMode = true
+            tf.maximumNumberOfLines = 1
+            tf.lineBreakMode = .byTruncatingTail
+            tf.cell?.truncatesLastVisibleLine = true
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(tf)
+        }
+
+        subjectLabel.font = XcodeTheme.logSubjectNSFont
+        subjectLabel.textColor = .labelColor
+
+        hashLabel.font = XcodeTheme.logHashNSFont
+        hashLabel.textColor = .tertiaryLabelColor
+        hashLabel.setContentHuggingPriority(.required, for: .horizontal)
+        hashLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        authorLabel.font = XcodeTheme.logMetaNSFont
+        authorLabel.textColor = .secondaryLabelColor
+        authorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        dateLabel.font = XcodeTheme.logMetaNSFont
+        dateLabel.textColor = .secondaryLabelColor
+        dateLabel.alignment = .right
+        dateLabel.setContentHuggingPriority(.required, for: .horizontal)
+        dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        NSLayoutConstraint.activate([
+            subjectLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            subjectLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            subjectLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+
+            hashLabel.topAnchor.constraint(equalTo: subjectLabel.bottomAnchor, constant: 2),
+            hashLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+
+            authorLabel.centerYAnchor.constraint(equalTo: hashLabel.centerYAnchor),
+            authorLabel.leadingAnchor.constraint(equalTo: hashLabel.trailingAnchor, constant: 6),
+            authorLabel.trailingAnchor.constraint(lessThanOrEqualTo: dateLabel.leadingAnchor, constant: -6),
+
+            dateLabel.centerYAnchor.constraint(equalTo: hashLabel.centerYAnchor),
+            dateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+        ])
+    }
+
+    func configure(with commit: CommitEntry) {
+        subjectLabel.stringValue = commit.subject
+        subjectLabel.toolTip = commit.hasBody ? "\(commit.subject)\n（点击查看完整多行提交信息）" : commit.subject
+        hashLabel.stringValue = commit.shortHash
+        authorLabel.stringValue = commit.author
+        dateLabel.stringValue = commit.relativeDate
     }
 }
 

@@ -84,11 +84,11 @@ struct AIAssistantDrawerView: View {
             Button {
                 appState.setAIDrawerVisible(false)
             } label: {
-                Image(systemName: "sidebar.right")
+                Image(systemName: "xmark")
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
-            .help("收起 AI 侧边栏 (⌘⇧A)")
+            .help("收起 AI 侧边栏 (⌘⇧I)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

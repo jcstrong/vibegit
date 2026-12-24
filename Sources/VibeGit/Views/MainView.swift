@@ -15,9 +15,26 @@ struct MainView: View {
                 TopBarView()
                 Divider()
 
-                outerWorkspaceWithAIDrawer
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 0) {
+                    ActivityBarView()
+                    Divider()
+
+                    if let activeTab = appState.activeSidebarTab {
+                        leftSidebarView(for: activeTab)
+                            .frame(width: appState.leftSidebarWidth)
+
+                        VerticalSidebarSplitter(
+                            width: $state.leftSidebarWidth,
+                            onCommit: { appState.persistLayoutMetrics() }
+                        )
+                    }
+
+                    rightMainWorkspace
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .ignoresSafeArea(.container, edges: .top)
 
             if appState.showCommandPalette {
                 CommandPaletteView()
@@ -155,6 +172,91 @@ struct MainView: View {
         }
     }
 
+    @ViewBuilder
+    private func leftSidebarView(for tab: PrimarySidebarTab) -> some View {
+        @Bindable var state = appState
+
+        VStack(spacing: 0) {
+            Group {
+                switch tab {
+                case .files:
+                    ProjectFileExplorerView()
+                        .environment(appState)
+                case .git:
+                    CommitPanelView()
+                        .environment(appState)
+                case .ai:
+                    AIAssistantDrawerView()
+                        .environment(appState)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if appState.isLeftBottomSlotVisible {
+                SynchronizedHorizontalSplitter(
+                    height: $state.bottomRowHeight,
+                    onCommit: { appState.persistLayoutMetrics() }
+                )
+
+                Group {
+                    if appState.showRunPanel {
+                        RunSidebarPanelView()
+                            .environment(appState)
+                    } else {
+                        GitLogListPaneView()
+                            .environment(appState)
+                    }
+                }
+                .frame(height: appState.bottomRowHeight)
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var rightMainWorkspace: some View {
+        @Bindable var state = appState
+
+        VStack(spacing: 0) {
+            ZStack {
+                DiffWorkspaceView()
+                    .environment(appState)
+                    .opacity(appState.showTerminalOverlay ? 0 : 1)
+                    .allowsHitTesting(!appState.showTerminalOverlay)
+
+                if appState.showTerminalOverlay {
+                    TerminalPanelView(pane: .overlay, title: "终端") {
+                        appState.closeTerminalOverlay()
+                    }
+                    .environment(appState)
+                    .background(XcodeTheme.editorBackgroundColor)
+                    .zIndex(1)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if appState.isRightBottomSlotVisible {
+                SynchronizedHorizontalSplitter(
+                    height: $state.bottomRowHeight,
+                    onCommit: { appState.persistLayoutMetrics() }
+                )
+
+                Group {
+                    if appState.isRunTerminalVisible {
+                        TerminalPanelView(pane: .runBottom, title: "运行终端") {
+                            appState.closeRunTerminalPane()
+                        }
+                        .environment(appState)
+                    } else {
+                        CommitDetailSplitPaneView()
+                            .environment(appState)
+                    }
+                }
+                .frame(height: appState.bottomRowHeight)
+            }
+        }
+    }
+
     private func installDoubleShiftMonitor() {
         removeDoubleShiftMonitor()
         doubleShiftMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
@@ -198,94 +300,81 @@ struct MainView: View {
             doubleShiftMonitor = nil
         }
     }
+}
 
-    @ViewBuilder
-    private var outerWorkspaceWithAIDrawer: some View {
-        if appState.showAIDrawer {
-            PersistentSplitView(
-                axis: .horizontal,
-                autosaveName: "main.aiDrawer",
-                resetToken: appState.layoutResetToken,
-                firstSpec: SplitPaneSpec(
-                    minSize: 620,
-                    defaultSizing: .flexible,
-                    holdingPriority: .defaultLow
-                ),
-                secondSpec: SplitPaneSpec(
-                    minSize: 280,
-                    maxSize: 520,
-                    defaultSizing: .fixed(335),
-                    holdingPriority: .defaultHigh
-                )
-            ) {
-                mainWorkspaceArea
-            } second: {
-                AIAssistantDrawerView()
-                    .environment(appState)
-            }
-        } else {
-            mainWorkspaceArea
-        }
-    }
+private struct VerticalSidebarSplitter: View {
+    @Binding var width: CGFloat
+    let onCommit: () -> Void
+    @State private var dragStartWidth: CGFloat?
 
-    @ViewBuilder
-    private var mainWorkspaceArea: some View {
-        if appState.showBottomPanel {
-            PersistentSplitView(
-                axis: .vertical,
-                autosaveName: "main.vertical",
-                resetToken: appState.layoutResetToken,
-                firstSpec: SplitPaneSpec(
-                    minSize: 300,
-                    defaultSizing: .flexible,
-                    holdingPriority: .defaultLow
-                ),
-                secondSpec: SplitPaneSpec(
-                    minSize: 160,
-                    defaultSizing: .fraction(0.32),
-                    holdingPriority: .defaultHigh
-                )
-            ) {
-                topWorkspaceArea
-            } second: {
-                switch appState.activeBottomPanel {
-                case .gitLog:
-                    LogPanelView()
-                        .environment(appState)
-                case .terminal:
-                    TerminalPanelView()
-                        .environment(appState)
-                }
-            }
-        } else {
-            topWorkspaceArea
-        }
-    }
-
-    @ViewBuilder
-    private var topWorkspaceArea: some View {
-        PersistentSplitView(
-            axis: .horizontal,
-            autosaveName: "top.commitDiff",
-            resetToken: appState.layoutResetToken,
-            firstSpec: SplitPaneSpec(
-                minSize: 240,
-                maxSize: 420,
-                defaultSizing: .fixed(290),
-                holdingPriority: .defaultHigh
-            ),
-            secondSpec: SplitPaneSpec(
-                minSize: 380,
-                defaultSizing: .flexible,
-                holdingPriority: .defaultLow
+    var body: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(width: 1)
+            .overlay(
+                Color.clear
+                    .frame(width: 7)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering {
+                            NSCursor.resizeLeftRight.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let base = dragStartWidth ?? width
+                                if dragStartWidth == nil {
+                                    dragStartWidth = base
+                                }
+                                width = min(max(base + value.translation.width, 240), 480)
+                            }
+                            .onEnded { _ in
+                                dragStartWidth = nil
+                                onCommit()
+                            }
+                    )
             )
-        ) {
-            CommitPanelView()
-                .environment(appState)
-        } second: {
-            DiffWorkspaceView()
-                .environment(appState)
-        }
+    }
+}
+
+private struct SynchronizedHorizontalSplitter: View {
+    @Binding var height: CGFloat
+    let onCommit: () -> Void
+    @State private var dragStartHeight: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(height: 1)
+            .overlay(
+                Color.clear
+                    .frame(height: 7)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering {
+                            NSCursor.resizeUpDown.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let base = dragStartHeight ?? height
+                                if dragStartHeight == nil {
+                                    dragStartHeight = base
+                                }
+                                height = min(max(base - value.translation.height, 150), 460)
+                            }
+                            .onEnded { _ in
+                                dragStartHeight = nil
+                                onCommit()
+                            }
+                    )
+            )
     }
 }
 

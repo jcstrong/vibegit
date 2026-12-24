@@ -5,6 +5,7 @@ struct CommitDetailView: View {
     let detail: CommitDetail?
     let isLoading: Bool
     var onCherryPick: ((CommitDetail, Bool) -> Void)? = nil
+    var onClose: (() -> Void)? = nil
 
     @State private var copiedToast: String?
 
@@ -64,6 +65,18 @@ struct CommitDetailView: View {
                         .fixedSize()
                         .help("将此提交 Cherry-Pick 到当前分支")
                     }
+                }
+
+                if let onClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("收起提交详情 (b2 + b3)")
                 }
             }
             .padding(.horizontal, 8)

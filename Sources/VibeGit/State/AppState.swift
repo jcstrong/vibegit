@@ -7,6 +7,12 @@ enum BottomPanelMode: String, Sendable {
     case terminal
 }
 
+enum PrimarySidebarTab: String, Sendable {
+    case files
+    case git
+    case ai
+}
+
 enum DiffTarget: Equatable {
     case workingFile(FileChange)
     case commitFile(commitHash: String, file: FileChange)
@@ -41,6 +47,9 @@ final class AppState {
     private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
     private let showPerfMetricsDefaultsKey = "vibegit.showPerfMetrics"
+    private let leftSidebarWidthDefaultsKey = "vibegit.layout.leftSidebarWidth"
+    private let bottomRowHeightDefaultsKey = "vibegit.layout.bottomRowHeight"
+    private let b2WidthFractionDefaultsKey = "vibegit.layout.b2WidthFraction"
 
     static let logPageSize = 300
 
@@ -57,6 +66,24 @@ final class AppState {
     var settingsInitialTab: AppSettingsTab = .general
     var commitMessageFocusToken: Int = 0
     var logSearchFocusToken: Int = 0
+
+    // New VS Code-style sidebar & synchronized bottom-band state
+    var activeSidebarTab: PrimarySidebarTab? = .git
+    var lastSidebarTab: PrimarySidebarTab = .git
+    var showRunPanel: Bool = false
+    var showCommitDetailPane: Bool = false
+    var showRunTerminalPane: Bool = false
+    var showTerminalOverlay: Bool = false
+    var leftSidebarWidth: CGFloat = 310
+    var bottomRowHeight: CGFloat = 250
+    var b2WidthFraction: CGFloat = 0.42
+
+    var isB1Visible: Bool { activeSidebarTab == .git && !showRunPanel }
+    var isRunPanelVisible: Bool { activeSidebarTab != nil && showRunPanel }
+    var isLeftBottomSlotVisible: Bool { isB1Visible || isRunPanelVisible }
+    var isCommitDetailVisible: Bool { isB1Visible && showCommitDetailPane && selectedCommitID != nil }
+    var isRunTerminalVisible: Bool { isRunPanelVisible && showRunTerminalPane }
+    var isRightBottomSlotVisible: Bool { isCommitDetailVisible || isRunTerminalVisible }
 
     var isGitLogVisible: Bool { showBottomPanel && activeBottomPanel == .gitLog }
     var isTerminalVisible: Bool { showBottomPanel && activeBottomPanel == .terminal }
@@ -209,6 +236,17 @@ final class AppState {
         if UserDefaults.standard.object(forKey: showAIDrawerDefaultsKey) != nil {
             showAIDrawer = UserDefaults.standard.bool(forKey: showAIDrawerDefaultsKey)
         }
+        activeSidebarTab = showAIDrawer ? .ai : .git
+        lastSidebarTab = activeSidebarTab ?? .git
+        if let savedSidebarWidth = UserDefaults.standard.object(forKey: leftSidebarWidthDefaultsKey) as? Double {
+            leftSidebarWidth = min(max(CGFloat(savedSidebarWidth), 240), 480)
+        }
+        if let savedBottomHeight = UserDefaults.standard.object(forKey: bottomRowHeightDefaultsKey) as? Double {
+            bottomRowHeight = min(max(CGFloat(savedBottomHeight), 150), 460)
+        }
+        if let savedB2Frac = UserDefaults.standard.object(forKey: b2WidthFractionDefaultsKey) as? Double {
+            b2WidthFraction = min(max(CGFloat(savedB2Frac), 0.22), 0.70)
+        }
         if UserDefaults.standard.object(forKey: showPerfMetricsDefaultsKey) != nil {
             showPerfMetrics = UserDefaults.standard.bool(forKey: showPerfMetricsDefaultsKey)
         }
@@ -217,10 +255,18 @@ final class AppState {
         }
         terminalManager.onTabProcessExited = { [weak self] repoKey, tabID in
             guard let self else { return }
-            let wasLast = self.terminalManager.closeTab(id: tabID, for: repoKey)
-            if wasLast, repoKey == self.activeTerminalRepoKey, self.isTerminalVisible {
-                self.showBottomPanel = false
-                UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
+            let closedPane = self.terminalManager.tabs(for: repoKey).first(where: { $0.id == tabID })?.pane ?? .overlay
+            let wasLastInPane = self.terminalManager.closeTab(id: tabID, for: repoKey)
+            if wasLastInPane, repoKey == self.activeTerminalRepoKey {
+                if closedPane == .overlay {
+                    self.showTerminalOverlay = false
+                    if self.isTerminalVisible {
+                        self.showBottomPanel = false
+                        UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
+                    }
+                } else {
+                    self.showRunTerminalPane = false
+                }
             }
         }
         if showPerfMetrics {
@@ -285,16 +331,126 @@ final class AppState {
     }
 
     func focusCommitMessage() {
+        activeSidebarTab = .git
+        lastSidebarTab = .git
         commitMessageFocusToken += 1
     }
 
     func focusLogSearch() {
+        activeSidebarTab = .git
+        lastSidebarTab = .git
+        showRunPanel = false
         if !isGitLogVisible {
             activeBottomPanel = .gitLog
             showBottomPanel = true
             UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
         }
         logSearchFocusToken += 1
+    }
+
+    func persistLayoutMetrics() {
+        UserDefaults.standard.set(Double(leftSidebarWidth), forKey: leftSidebarWidthDefaultsKey)
+        UserDefaults.standard.set(Double(bottomRowHeight), forKey: bottomRowHeightDefaultsKey)
+        UserDefaults.standard.set(Double(b2WidthFraction), forKey: b2WidthFractionDefaultsKey)
+    }
+
+    func selectSidebarTab(_ tab: PrimarySidebarTab) {
+        if activeSidebarTab == tab {
+            activeSidebarTab = nil
+            if tab == .ai {
+                showAIDrawer = false
+                UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
+                if !isAISessionOperating {
+                    activeAISession = nil
+                }
+            }
+            return
+        }
+
+        activeSidebarTab = tab
+        lastSidebarTab = tab
+        if tab == .git {
+            showRunPanel = false
+        }
+        if tab == .ai {
+            showAIDrawer = true
+            UserDefaults.standard.set(true, forKey: showAIDrawerDefaultsKey)
+        } else if showAIDrawer {
+            showAIDrawer = false
+            UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
+            if !isAISessionOperating {
+                activeAISession = nil
+            }
+        }
+    }
+
+    func toggleRunPanel() {
+        showRunPanel.toggle()
+        if showRunPanel {
+            if activeSidebarTab == nil {
+                activeSidebarTab = lastSidebarTab
+            }
+            showRunTerminalPane = true
+            terminalManager.createTab(
+                for: activeTerminalRepoKey,
+                workingDirectory: activeTerminalWorkingDirectory,
+                fontSize: editorFontSize,
+                pane: .runBottom
+            )
+        } else {
+            showRunTerminalPane = false
+        }
+    }
+
+    func closeRunPanel() {
+        showRunPanel = false
+        showRunTerminalPane = false
+    }
+
+    func closeRunTerminalPane() {
+        showRunTerminalPane = false
+    }
+
+    func closeCommitDetailPane() {
+        showCommitDetailPane = false
+    }
+
+    func toggleTerminalOverlay() {
+        toggleBottomPanel(.terminal)
+    }
+
+    func closeTerminalOverlay() {
+        showTerminalOverlay = false
+        if activeBottomPanel == .terminal {
+            showBottomPanel = false
+            UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+        }
+    }
+
+    func handleCommitClick(hash: String) {
+        if selectedCommitID == hash && showCommitDetailPane {
+            showCommitDetailPane = false
+        } else if selectedCommitID == hash {
+            showCommitDetailPane = true
+            if selectedCommitDetail == nil {
+                requestNavigationWithUnsavedGuard { [weak self] in
+                    await self?.selectCommit(hash: hash)
+                }
+            }
+        } else {
+            showCommitDetailPane = true
+            requestNavigationWithUnsavedGuard { [weak self] in
+                await self?.selectCommit(hash: hash)
+            }
+        }
+    }
+
+    func openProjectFile(relativePath: String) {
+        let file = workingChanges.first(where: { $0.path == relativePath })
+            ?? FileChange(path: relativePath, status: .modified, isChecked: false)
+        requestNavigationWithUnsavedGuard { [weak self] in
+            await self?.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+        }
     }
 
     func selectAdjacentChangedFile(offset: Int) {
@@ -473,46 +629,81 @@ final class AppState {
     }
 
     func toggleBottomPanel(_ mode: BottomPanelMode) {
-        if showBottomPanel && activeBottomPanel == mode {
-            showBottomPanel = false
-            UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
-        } else {
-            activeBottomPanel = mode
-            showBottomPanel = true
-            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
-            if mode == .terminal {
+        switch mode {
+        case .terminal:
+            if showBottomPanel && activeBottomPanel == .terminal {
+                showBottomPanel = false
+                showTerminalOverlay = false
+                UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+            } else {
+                activeBottomPanel = .terminal
+                showBottomPanel = true
+                showTerminalOverlay = true
+                UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
                 terminalManager.ensureInitialTab(
                     for: activeTerminalRepoKey,
                     workingDirectory: activeTerminalWorkingDirectory,
-                    fontSize: editorFontSize
+                    fontSize: editorFontSize,
+                    pane: .overlay
                 )
                 terminalManager.focusRequestToken += 1
+            }
+        case .gitLog:
+            if showBottomPanel && activeBottomPanel == .gitLog && isB1Visible {
+                showBottomPanel = false
+                activeSidebarTab = nil
+                UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+            } else {
+                activeSidebarTab = .git
+                lastSidebarTab = .git
+                showRunPanel = false
+                showTerminalOverlay = false
+                activeBottomPanel = .gitLog
+                showBottomPanel = true
+                UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
             }
         }
     }
 
-    func createNewTerminalTab() {
-        if !isTerminalVisible {
-            activeBottomPanel = .terminal
-            showBottomPanel = true
-            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+    func createNewTerminalTab(in pane: TerminalPane = .overlay) {
+        if pane == .overlay {
+            if !isTerminalVisible {
+                activeBottomPanel = .terminal
+                showBottomPanel = true
+                UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+            }
+            showTerminalOverlay = true
+        } else {
+            if activeSidebarTab == nil {
+                activeSidebarTab = lastSidebarTab
+            }
+            showRunPanel = true
+            showRunTerminalPane = true
         }
         terminalManager.createTab(
             for: activeTerminalRepoKey,
             workingDirectory: activeTerminalWorkingDirectory,
-            fontSize: editorFontSize
+            fontSize: editorFontSize,
+            pane: pane
         )
     }
 
-    func selectTerminalTab(id: UUID) {
-        terminalManager.selectTab(id: id, for: activeTerminalRepoKey)
+    func selectTerminalTab(id: UUID, pane: TerminalPane = .overlay) {
+        terminalManager.selectTab(id: id, for: activeTerminalRepoKey, pane: pane)
     }
 
-    func closeTerminalTab(id: UUID) {
+    func closeTerminalTab(id: UUID, pane: TerminalPane = .overlay) {
         let wasLast = terminalManager.closeTab(id: id, for: activeTerminalRepoKey)
-        if wasLast, isTerminalVisible {
-            showBottomPanel = false
-            UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+        if wasLast {
+            if pane == .overlay {
+                showTerminalOverlay = false
+                if isTerminalVisible {
+                    showBottomPanel = false
+                    UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+                }
+            } else {
+                showRunTerminalPane = false
+            }
         }
     }
 
@@ -636,6 +827,11 @@ final class AppState {
         if selectedRunConfigIDByRepo[repo.path] != config.id {
             selectRunConfiguration(id: config.id)
         }
+        if activeSidebarTab == nil {
+            activeSidebarTab = lastSidebarTab
+        }
+        showRunPanel = true
+        showRunTerminalPane = true
         activeBottomPanel = .terminal
         showBottomPanel = true
         UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
@@ -665,6 +861,20 @@ final class AppState {
 
     func resetDefaultLayout() {
         PersistentSplitDefaults.clearAllSavedLayouts()
+        UserDefaults.standard.removeObject(forKey: leftSidebarWidthDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: bottomRowHeightDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: b2WidthFractionDefaultsKey)
+        leftSidebarWidth = 310
+        bottomRowHeight = 250
+        b2WidthFraction = 0.42
+        activeSidebarTab = .git
+        lastSidebarTab = .git
+        showRunPanel = false
+        showRunTerminalPane = false
+        showTerminalOverlay = false
+        showCommitDetailPane = false
+        showAIDrawer = false
+        UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
         showBottomPanel = true
         activeBottomPanel = .gitLog
         UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
@@ -1967,6 +2177,7 @@ final class AppState {
         guard let repo = activeRepo else { return }
         let repoPath = repo.path
         diffLoadTask?.cancel()
+        showTerminalOverlay = false
         diffTarget = .workingFile(file)
         diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
 
@@ -2058,6 +2269,7 @@ final class AppState {
         guard let repo = activeRepo else { return }
         let repoPath = repo.path
         diffLoadTask?.cancel()
+        showTerminalOverlay = false
         diffTarget = .commitFile(commitHash: commitHash, file: file)
         diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: true)
 
@@ -2163,9 +2375,17 @@ final class AppState {
     func setAIDrawerVisible(_ visible: Bool) {
         showAIDrawer = visible
         UserDefaults.standard.set(visible, forKey: showAIDrawerDefaultsKey)
-        if !visible && !isAISessionOperating {
-            // Release full session message history from RAM when drawer is collapsed
-            activeAISession = nil
+        if visible {
+            activeSidebarTab = .ai
+            lastSidebarTab = .ai
+        } else {
+            if activeSidebarTab == .ai {
+                activeSidebarTab = nil
+            }
+            if !isAISessionOperating {
+                // Release full session message history from RAM when drawer is collapsed
+                activeAISession = nil
+            }
         }
     }
 

@@ -2190,6 +2190,54 @@ struct VibeGitTests {
         #expect(logAfterContinue.first?.subject == "feat: edit shared on feature")
     }
 
+    @MainActor
+    @Test("Refactored layout invariants: b2+b3 hide with b1, Run opens runBottom tab, Terminal covers Diff")
+    func refactoredLayoutInvariants() async throws {
+        let appState = AppState()
+        appState.activeSidebarTab = .git
+        appState.showRunPanel = false
+        appState.selectedCommitID = "abc1234"
+        appState.showCommitDetailPane = true
+
+        #expect(appState.isB1Visible == true)
+        #expect(appState.isCommitDetailVisible == true)
+
+        // 1. Switching away from Git (hiding b1) must immediately hide b2+b3
+        appState.selectSidebarTab(.files)
+        #expect(appState.isB1Visible == false)
+        #expect(appState.isCommitDetailVisible == false)
+
+        // Switching back to Git restores b1 and b2+b3
+        appState.selectSidebarTab(.git)
+        #expect(appState.isB1Visible == true)
+        #expect(appState.isCommitDetailVisible == true)
+
+        // Collapsing sidebar hides b1 and b2+b3
+        appState.selectSidebarTab(.git)
+        #expect(appState.activeSidebarTab == nil)
+        #expect(appState.isB1Visible == false)
+        #expect(appState.isCommitDetailVisible == false)
+
+        // 2. Switching to Run opens Run in b1 slot and spawns a fresh .runBottom terminal tab in b2+b3 slot
+        appState.toggleRunPanel()
+        #expect(appState.isRunPanelVisible == true)
+        #expect(appState.isRunTerminalVisible == true)
+        #expect(appState.isCommitDetailVisible == false)
+        #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .runBottom).count == 1)
+
+        // 3. Opening Terminal overlay covers Diff without hiding bottom-right panes
+        appState.toggleRunPanel() // close Run -> activeSidebarTab is still .git
+        #expect(appState.isB1Visible == true)
+        #expect(appState.isCommitDetailVisible == true)
+
+        appState.toggleTerminalOverlay()
+        #expect(appState.showTerminalOverlay == true)
+        #expect(appState.isCommitDetailVisible == true)
+        #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .overlay).count == 1)
+
+        appState.terminateAllTerminals()
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

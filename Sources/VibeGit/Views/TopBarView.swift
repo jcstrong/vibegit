@@ -4,6 +4,7 @@ import AppKit
 struct TopBarView: View {
     @Environment(AppState.self) private var appState
     @State private var isHoveringRepoButton = false
+    @State private var isFullScreen = false
 
     var body: some View {
         @Bindable var state = appState
@@ -114,50 +115,6 @@ struct TopBarView: View {
                     BranchPopoverView(isPresented: $state.showBranchPopover)
                         .environment(appState)
                 }
-
-                // Compact Fetch / Pull / Push Controls
-                if repo.isGitRepo {
-                    HStack(spacing: 2) {
-                        Button {
-                            Task { await appState.fetchActiveRepo() }
-                        } label: {
-                            Label("Fetch", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption)
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                        .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git fetch --all --prune", for: .fetch))
-
-                        Button {
-                            Task { await appState.pullActiveRepo() }
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "arrow.down")
-                                Text(repo.aheadBehind.behind > 0 ? "Pull (\(repo.aheadBehind.behind))" : "Pull")
-                            }
-                            .font(.caption)
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                        .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git pull", for: .pull))
-
-                        Button {
-                            Task { await appState.pushActiveRepo() }
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "arrow.up")
-                                Text(repo.aheadBehind.ahead > 0 ? "Push (\(repo.aheadBehind.ahead))" : "Push")
-                            }
-                            .font(.caption)
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                        .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git push", for: .push))
-                    }
-                }
             }
 
             if let banner = appState.statusBanner {
@@ -204,7 +161,8 @@ struct TopBarView: View {
                 }
             }
 
-            Spacer()
+            WindowDragArea()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // Optional Performance Probe Metrics
             if appState.showPerfMetrics {
@@ -227,8 +185,6 @@ struct TopBarView: View {
                 }
             }
 
-            RunConfigurationBarView()
-
             Button {
                 Task { await appState.refreshActiveRepo(forceReloadLog: true) }
             } label: {
@@ -237,63 +193,60 @@ struct TopBarView: View {
             .controlSize(.small)
             .help(appState.shortcutManager.tooltip("刷新当前仓库", for: .refresh))
             .disabled(appState.isLoading)
-
-            Button {
-                appState.toggleBottomPanel(.gitLog)
-            } label: {
-                Image(systemName: "rectangle.bottomthird.inset.filled")
-                    .foregroundStyle(appState.isGitLogVisible ? Color.accentColor : Color.secondary)
-            }
-            .controlSize(.small)
-            .help(appState.shortcutManager.tooltip("显示/隐藏 Git 日志底栏", for: .toggleGitLog))
-
-            Button {
-                appState.toggleBottomPanel(.terminal)
-            } label: {
-                Image(systemName: "terminal")
-                    .foregroundStyle(appState.isTerminalVisible ? Color.accentColor : Color.secondary)
-            }
-            .controlSize(.small)
-            .help(appState.shortcutManager.tooltip("显示/隐藏终端底栏", for: .toggleTerminal))
-
-            Button {
-                appState.toggleAIDrawer()
-            } label: {
-                HStack(spacing: 3) {
-                    if appState.isAISessionOperating {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: AIPromptOperation.gitAgent.systemImage)
-                            .foregroundStyle(appState.showAIDrawer ? Color.accentColor : Color.secondary)
-                    }
-                    if appState.pendingChoiceSessionCount > 0 {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 6, height: 6)
-                    }
-                }
-            }
-            .controlSize(.small)
-            .help(appState.shortcutManager.tooltip("显示/隐藏右侧 AI 历史与助手侧边栏", for: .toggleAIDrawer))
-
-            Button {
-                appState.openSettings(tab: .general)
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .controlSize(.small)
-            .help(appState.shortcutManager.tooltip("设置（快捷键、外部编辑器与 AI 配置）", for: .openSettings))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.leading, isFullScreen ? 12 : 78)
+        .padding(.trailing, 12)
+        .frame(height: 38)
+        .background(
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                WindowTitlebarConfigurator()
+            }
+        )
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
+            isFullScreen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
+            isFullScreen = false
+        }
         .sheet(isPresented: $state.showErrorDetailSheet) {
             if let info = appState.errorInfo {
                 ErrorDetailSheet(info: info) {
                     appState.clearError()
                 }
             }
+        }
+    }
+}
+
+private struct WindowTitlebarConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitlebarConfiguratorNSView {
+        TitlebarConfiguratorNSView()
+    }
+
+    func updateNSView(_ nsView: TitlebarConfiguratorNSView, context: Context) {}
+
+    final class TitlebarConfiguratorNSView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
+        }
+    }
+}
+
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragAreaNSView {
+        DragAreaNSView()
+    }
+
+    func updateNSView(_ nsView: DragAreaNSView, context: Context) {}
+
+    final class DragAreaNSView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
         }
     }
 }

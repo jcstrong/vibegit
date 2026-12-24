@@ -32,6 +32,7 @@ struct VibeGitApp: App {
                 }
         }
         .defaultSize(width: 1440, height: 880)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             let shortcuts = appState.shortcutManager
 

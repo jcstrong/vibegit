@@ -1,0 +1,135 @@
+import SwiftUI
+
+struct ActivityBarView: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        VStack(spacing: 4) {
+            // 1. 文件浏览器
+            ActivityIconButton(
+                systemImage: "doc.text",
+                isActive: appState.activeSidebarTab == .files,
+                tooltip: "文件浏览器"
+            ) {
+                appState.selectSidebarTab(.files)
+            }
+
+            // 2. Git 源代码管理 (a1 + a2 + b1)
+            ActivityIconButton(
+                systemImage: "arrow.triangle.branch",
+                isActive: appState.activeSidebarTab == .git,
+                badgeCount: appState.workingChanges.count,
+                tooltip: "Git 源代码管理 (a1 + a2 + b1)"
+            ) {
+                appState.selectSidebarTab(.git)
+            }
+
+            // 3. 终端 (覆盖 Diff 编辑器区域)
+            ActivityIconButton(
+                systemImage: "terminal",
+                isActive: appState.showTerminalOverlay,
+                tooltip: appState.shortcutManager.tooltip("显示/隐藏终端（覆盖 Diff 编辑器区域）", for: .toggleTerminal)
+            ) {
+                appState.toggleTerminalOverlay()
+            }
+
+            // 4. 运行 (打开在 b1 位置，并在 b2+b3 位置自动打开新运行终端)
+            ActivityIconButton(
+                systemImage: "play.fill",
+                isActive: appState.isRunPanelVisible,
+                statusDotColor: appState.hasAnyRunningRunConfigurationInActiveRepo ? .green : nil,
+                tooltip: "显示/隐藏运行配置（位于 b1 位置，并在右侧打开运行终端）"
+            ) {
+                appState.toggleRunPanel()
+            }
+
+            // 5. AI Git 助手
+            ActivityIconButton(
+                systemImage: AIPromptOperation.gitAgent.systemImage,
+                isActive: appState.activeSidebarTab == .ai,
+                isLoading: appState.isAISessionOperating,
+                statusDotColor: appState.pendingChoiceSessionCount > 0 ? .orange : nil,
+                tooltip: appState.shortcutManager.tooltip("AI Git 助手", for: .toggleAIDrawer)
+            ) {
+                appState.selectSidebarTab(.ai)
+            }
+
+            Spacer()
+
+            // 底部: 设置
+            ActivityIconButton(
+                systemImage: "gearshape",
+                isActive: appState.showAISettingsSheet,
+                tooltip: appState.shortcutManager.tooltip("设置（快捷键、外部编辑器与 AI 配置）", for: .openSettings)
+            ) {
+                appState.openSettings(tab: .general)
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(width: 46)
+        .frame(maxHeight: .infinity)
+        .background(Color(nsColor: .underPageBackgroundColor))
+    }
+}
+
+private struct ActivityIconButton: View {
+    let systemImage: String
+    let isActive: Bool
+    var badgeCount: Int = 0
+    var isLoading: Bool = false
+    var statusDotColor: Color? = nil
+    let tooltip: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 16, weight: isActive ? .semibold : .regular))
+                        .foregroundStyle(isActive ? Color.primary : (isHovering ? Color.primary.opacity(0.85) : Color.secondary))
+                }
+
+                if badgeCount > 0 {
+                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor)
+                        .clipShape(Capsule())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(.trailing, 5)
+                        .padding(.bottom, 5)
+                } else if let statusDotColor {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.top, 8)
+                        .padding(.trailing, 9)
+                }
+            }
+            .frame(width: 46, height: 40)
+            .background(isHovering && !isActive ? Color.secondary.opacity(0.08) : Color.clear)
+            .overlay(alignment: .leading) {
+                if isActive {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5, height: 24)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help(tooltip)
+    }
+}

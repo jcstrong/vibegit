@@ -1,16 +1,10 @@
 import SwiftUI
+import AppKit
 
-struct LogPanelView: View {
+/// b1: Left-bottom Git panel (header with inline Fetch/Pull/Push, search/legend subbar, commit list).
+struct GitLogListPaneView: View {
     @Environment(AppState.self) private var appState
-    @State private var commitFilesViewMode: FileListViewMode = .tree
     @FocusState private var isLogSearchFocused: Bool
-
-    private var selectedCommitFilePath: String? {
-        if case let .commitFile(_, file) = appState.diffTarget {
-            return file.path
-        }
-        return nil
-    }
 
     private var isUnfilteredLog: Bool {
         !appState.isFullHistorySearchActive &&
@@ -40,11 +34,12 @@ struct LogPanelView: View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Git 日志")
+            // Row 1: "Git" + branch scope + inline Fetch / Pull / Push
+            HStack(spacing: 4) {
+                Text("Git")
                     .font(XcodeTheme.panelHeader)
 
-                if appState.activeRepo?.isGitRepo == true {
+                if let repo = appState.activeRepo, repo.isGitRepo {
                     Menu {
                         Button {
                             Task { await appState.setLogBranchScope(.currentBranch) }
@@ -100,41 +95,74 @@ struct LogPanelView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.caption2)
+                        HStack(spacing: 2) {
                             Text(logBranchScopeTitle)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        .font(.caption)
+                        .font(.system(size: 10.5))
                     }
-                    .controlSize(.small)
+                    .controlSize(.mini)
                     .menuStyle(.borderedButton)
-                    .frame(maxWidth: 160)
-                    .help("切换查看当前分支、所有分支或指定分支的提交历史（便于跨分支 Cherry-Pick）")
+                    .frame(maxWidth: 92)
+                    .help("切换查看当前分支、所有分支或指定分支的提交历史")
                     .onAppear {
                         if appState.branches.isEmpty {
                             Task { await appState.loadBranches() }
                         }
                     }
 
-                    Button {
-                        appState.showCherryPickSheet = true
-                    } label: {
-                        Label("Cherry-Pick", systemImage: "arrow.triangle.branch")
-                            .font(.caption)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                    .disabled(appState.isCherryPicking)
-                    .help("输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支")
-                }
+                    Spacer(minLength: 2)
 
-                TextField("筛选提交信息 / 哈希 / 作者...", text: $state.logSearchText)
+                    HStack(spacing: 3) {
+                        Button {
+                            Task { await appState.fetchActiveRepo() }
+                        } label: {
+                            Text("↻ Fetch")
+                                .font(.system(size: 10.5))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help(appState.shortcutManager.tooltip("git fetch --all --prune", for: .fetch))
+
+                        Button {
+                            Task { await appState.pullActiveRepo() }
+                        } label: {
+                            Text(repo.aheadBehind.behind > 0 ? "↓ Pull(\(repo.aheadBehind.behind))" : "↓ Pull")
+                                .font(.system(size: 10.5))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help(appState.shortcutManager.tooltip("git pull", for: .pull))
+
+                        Button {
+                            Task { await appState.pushActiveRepo() }
+                        } label: {
+                            Text(repo.aheadBehind.ahead > 0 ? "↑ Push(\(repo.aheadBehind.ahead))" : "↑ Push")
+                                .font(.system(size: 10.5))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(appState.isRemoteOperating)
+                        .help(appState.shortcutManager.tooltip("git push", for: .push))
+                    }
+                } else {
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            // Row 2: Search + Cherry-Pick + Legend + Count
+            HStack(spacing: 5) {
+                TextField("筛选提交 / 哈希 / 作者...", text: $state.logSearchText)
                     .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .frame(maxWidth: 320)
+                    .controlSize(.mini)
                     .focused($isLogSearchFocused)
                     .onSubmit {
                         Task { await appState.searchFullHistory() }
@@ -144,10 +172,10 @@ struct LogPanelView: View {
                     }
 
                 if !appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button("搜全量历史") {
+                    Button("全量") {
                         Task { await appState.searchFullHistory() }
                     }
-                    .controlSize(.small)
+                    .controlSize(.mini)
                     .buttonStyle(.bordered)
                     .help("使用 git log --grep 在完整历史中按需搜索")
                 }
@@ -157,118 +185,121 @@ struct LogPanelView: View {
                         Task { await appState.clearFullHistorySearch() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10.5))
                     }
                     .buttonStyle(.borderless)
                     .help("清除全量历史搜索")
                 }
 
-                Spacer()
-
-                if !appState.commits.isEmpty {
-                    HStack(spacing: 10) {
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(XcodeTheme.logUnpushedLegendColor)
-                                .frame(width: 10, height: 10)
-                            Text(appState.unpushedCommitHashes.isEmpty ? "未 Push" : "未 Push (\(appState.unpushedCommitHashes.count))")
-                                .font(XcodeTheme.sidebarSecondary)
-                                .foregroundStyle(.secondary)
-                        }
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(XcodeTheme.logPushedLegendColor)
-                                .frame(width: 10, height: 10)
-                            Text("已 Push")
-                                .font(XcodeTheme.sidebarSecondary)
-                                .foregroundStyle(.secondary)
-                        }
+                if appState.activeRepo?.isGitRepo == true {
+                    Button {
+                        appState.showCherryPickSheet = true
+                    } label: {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10.5))
                     }
-                    .padding(.trailing, 4)
+                    .buttonStyle(.borderless)
+                    .disabled(appState.isCherryPicking)
+                    .help("输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支")
                 }
 
-                Text("\(appState.filteredCommits.count) 条提交")
-                    .font(XcodeTheme.sidebarSecondary)
+                if !appState.commits.isEmpty {
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(XcodeTheme.logUnpushedLegendColor)
+                            .frame(width: 8, height: 8)
+                            .help("未 Push 提交")
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(XcodeTheme.logPushedLegendColor)
+                            .frame(width: 8, height: 8)
+                            .help("已 Push 提交")
+                    }
+                }
+
+                Text("\(appState.filteredCommits.count)")
+                    .font(XcodeTheme.monoBadge)
                     .foregroundStyle(.secondary)
+                    .help("已显示提交条数")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
 
             Divider()
 
-            // Full-width 3-column horizontal split: Commit Table (50%) | Changed Files (23%) | Commit Detail (27%)
-            PersistentThreeSplitView(
-                axis: .horizontal,
-                autosaveName: "log.threeColumns",
-                resetToken: appState.layoutResetToken,
-                firstSpec: SplitPaneSpec(
-                    minSize: 260,
-                    defaultSizing: .fraction(0.50),
-                    holdingPriority: .defaultLow
-                ),
-                secondSpec: SplitPaneSpec(
-                    minSize: 170,
-                    defaultSizing: .fraction(0.23),
-                    holdingPriority: .defaultHigh
-                ),
-                thirdSpec: SplitPaneSpec(
-                    minSize: 180,
-                    defaultSizing: .flexible,
-                    holdingPriority: .defaultHigh
-                )
-            ) {
-                // Left (50%): Paginated Commit Table
-                VStack(spacing: 0) {
-                    CommitLogTableView(
-                        commits: appState.filteredCommits,
-                        unpushedCommitHashes: appState.unpushedCommitHashes,
-                        selectedCommitID: appState.selectedCommitID,
-                        selectionSyncToken: appState.selectionSyncToken,
-                        canUndoHeadCommit: isUnfilteredLog && appState.logBranchScope == .currentBranch,
-                        onSelectCommit: { hash in
-                            appState.requestNavigationWithUnsavedGuard {
-                                await appState.selectCommit(hash: hash)
-                            }
-                        },
-                        onUndoHeadCommit: { commit in
-                            appState.requestUndoLastCommit(commit)
-                        },
-                        onCherryPickCommit: { commit, noCommit in
-                            appState.requestCherryPick(commit, noCommit: noCommit)
-                        },
-                        onNearBottom: {
-                            Task { await appState.loadMoreCommits() }
-                        }
-                    )
-
-                    if appState.isLoadingMoreCommits || appState.hasMoreCommits {
-                        Divider()
-                        HStack(spacing: 6) {
-                            if appState.isLoadingMoreCommits {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text("正在加载更多提交...")
-                                    .font(XcodeTheme.sidebarSecondary)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("已加载 \(appState.commits.count) 条提交")
-                                    .font(XcodeTheme.sidebarSecondary)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("加载更多") {
-                                    Task { await appState.loadMoreCommits() }
-                                }
-                                .buttonStyle(.borderless)
-                                .font(XcodeTheme.sidebarSecondary)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color(nsColor: .controlBackgroundColor))
+            // Commit List
+            VStack(spacing: 0) {
+                CommitLogTableView(
+                    commits: appState.filteredCommits,
+                    unpushedCommitHashes: appState.unpushedCommitHashes,
+                    selectedCommitID: appState.selectedCommitID,
+                    selectionSyncToken: appState.selectionSyncToken,
+                    canUndoHeadCommit: isUnfilteredLog && appState.logBranchScope == .currentBranch,
+                    onSelectCommit: { hash in
+                        appState.handleCommitClick(hash: hash)
+                    },
+                    onUndoHeadCommit: { commit in
+                        appState.requestUndoLastCommit(commit)
+                    },
+                    onCherryPickCommit: { commit, noCommit in
+                        appState.requestCherryPick(commit, noCommit: noCommit)
+                    },
+                    onNearBottom: {
+                        Task { await appState.loadMoreCommits() }
                     }
+                )
+
+                if appState.isLoadingMoreCommits || appState.hasMoreCommits {
+                    Divider()
+                    HStack(spacing: 6) {
+                        if appState.isLoadingMoreCommits {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("正在加载更多提交...")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("已加载 \(appState.commits.count) 条提交")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("加载更多") {
+                                Task { await appState.loadMoreCommits() }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(XcodeTheme.sidebarSecondary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(nsColor: .controlBackgroundColor))
                 }
-            } second: {
-                // Middle (23%): Changed Files Tree
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// b2 + b3: Right-bottom Commit Changed Files + Commit Detail split pane.
+struct CommitDetailSplitPaneView: View {
+    @Environment(AppState.self) private var appState
+    @State private var commitFilesViewMode: FileListViewMode = .tree
+    @State private var dragStartFraction: CGFloat?
+
+    private var selectedCommitFilePath: String? {
+        if case let .commitFile(_, file) = appState.diffTarget {
+            return file.path
+        }
+        return nil
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(400, geo.size.width)
+            let b2Width = min(max(180, floor(totalWidth * appState.b2WidthFraction)), totalWidth - 220)
+
+            HStack(spacing: 0) {
+                // b2: Changed Files Tree
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
                         Text("变更文件 (\(appState.commitFiles.count))")
@@ -336,17 +367,53 @@ struct LogPanelView: View {
                         )
                     }
                 }
-            } third: {
-                // Right (27%): Full Multiline Commit Detail
+                .frame(width: b2Width)
+
+                // Draggable vertical splitter between b2 and b3
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(width: 1)
+                    .overlay(
+                        Color.clear
+                            .frame(width: 7)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering {
+                                    NSCursor.resizeLeftRight.push()
+                                } else {
+                                    NSCursor.pop()
+                                }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                    .onChanged { value in
+                                        let base = dragStartFraction ?? appState.b2WidthFraction
+                                        if dragStartFraction == nil {
+                                            dragStartFraction = base
+                                        }
+                                        let next = base + value.translation.width / totalWidth
+                                        appState.b2WidthFraction = min(max(next, 0.22), 0.70)
+                                    }
+                                    .onEnded { _ in
+                                        dragStartFraction = nil
+                                        appState.persistLayoutMetrics()
+                                    }
+                            )
+                    )
+
+                // b3: Full Multiline Commit Detail
                 CommitDetailView(
                     detail: appState.selectedCommitDetail,
                     isLoading: appState.isLoadingCommitDetail,
                     onCherryPick: { detail, noCommit in
                         appState.requestCherryPick(detail: detail, noCommit: noCommit)
+                    },
+                    onClose: {
+                        appState.closeCommitDetailPane()
                     }
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

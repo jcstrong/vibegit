@@ -1,0 +1,2529 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-annotations="on">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VibeGit — UI 重构效果图 (VS Code 左侧集中式布局)</title>
+<style>
+  :root {
+    --sidebar-width: 320px;
+    --bottom-row-height: 250px;
+    --b2-width: 42%;
+    --activity-width: 46px;
+    --titlebar-height: 38px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", Menlo, Monaco, Consolas, "Courier New", monospace;
+    --accent: #0A84FF;
+    --accent-soft: rgba(10, 132, 255, 0.16);
+    --green: #2EA043;
+    --green-soft: rgba(46, 160, 67, 0.16);
+    --red: #F85149;
+    --red-soft: rgba(248, 81, 73, 0.17);
+    --amber: #D29922;
+    --amber-soft: rgba(210, 153, 34, 0.16);
+  }
+
+  [data-theme="dark"] {
+    --bg-window: #1B1B1F;
+    --bg-titlebar: #232329;
+    --bg-activity: #18181C;
+    --bg-sidebar: #202026;
+    --bg-panel-header: #26262D;
+    --bg-editor: #1F1F24;
+    --bg-gutter: #1F1F24;
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-active-row: rgba(10, 132, 255, 0.22);
+    --bg-control: rgba(255, 255, 255, 0.08);
+    --bg-control-hover: rgba(255, 255, 255, 0.14);
+    --bg-input: #16161A;
+    --bg-popover: #26262E;
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text-primary: rgba(255, 255, 255, 0.90);
+    --text-secondary: rgba(255, 255, 255, 0.58);
+    --text-tertiary: rgba(255, 255, 255, 0.36);
+    --gutter-text: rgba(108, 121, 134, 0.82);
+    --log-unpushed-bg: rgba(210, 153, 34, 0.14);
+    --log-pushed-bg: rgba(46, 160, 67, 0.07);
+    --diff-add-bg: rgba(46, 160, 67, 0.16);
+    --diff-del-bg: rgba(248, 81, 73, 0.17);
+    --diff-add-inline: rgba(46, 160, 67, 0.36);
+    --diff-del-inline: rgba(248, 81, 73, 0.38);
+    --syn-kw: #FC5FA3;
+    --syn-str: #FC6A5D;
+    --syn-num: #D0BF69;
+    --syn-cmt: #6C7986;
+    --syn-type: #5DD8FF;
+    --syn-fn: #67B7A4;
+    --syn-plain: rgba(255, 255, 255, 0.86);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+
+  [data-theme="light"] {
+    --bg-window: #F3F3F5;
+    --bg-titlebar: #EAEAEF;
+    --bg-activity: #E4E4EA;
+    --bg-sidebar: #F6F6F8;
+    --bg-panel-header: #EFEFF3;
+    --bg-editor: #FFFFFF;
+    --bg-gutter: #FFFFFF;
+    --bg-hover: rgba(0, 0, 0, 0.045);
+    --bg-active-row: rgba(10, 132, 255, 0.14);
+    --bg-control: rgba(0, 0, 0, 0.06);
+    --bg-control-hover: rgba(0, 0, 0, 0.11);
+    --bg-input: #FFFFFF;
+    --bg-popover: #FFFFFF;
+    --border: rgba(0, 0, 0, 0.10);
+    --border-strong: rgba(0, 0, 0, 0.18);
+    --text-primary: rgba(0, 0, 0, 0.88);
+    --text-secondary: rgba(0, 0, 0, 0.55);
+    --text-tertiary: rgba(0, 0, 0, 0.36);
+    --gutter-text: #8E8E93;
+    --log-unpushed-bg: rgba(219, 171, 9, 0.14);
+    --log-pushed-bg: rgba(40, 167, 69, 0.06);
+    --diff-add-bg: rgba(40, 167, 69, 0.13);
+    --diff-del-bg: rgba(215, 58, 73, 0.13);
+    --diff-add-inline: rgba(40, 167, 69, 0.28);
+    --diff-del-inline: rgba(215, 58, 73, 0.28);
+    --syn-kw: #9B2393;
+    --syn-str: #C41A16;
+    --syn-num: #1C00CF;
+    --syn-cmt: #5D6C79;
+    --syn-type: #0B4F79;
+    --syn-fn: #326D74;
+    --syn-plain: rgba(0, 0, 0, 0.85);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.16);
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-window);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  /* App Window Shell */
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-window);
+  }
+
+  /* 1. Unified macOS Titlebar */
+  .titlebar {
+    height: var(--titlebar-height);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    background: var(--bg-titlebar);
+    border-bottom: 1px solid var(--border);
+    position: relative;
+    z-index: 40;
+  }
+
+  .traffic-lights {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 6px;
+    flex-shrink: 0;
+  }
+  .tl-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 0.5px solid rgba(0,0,0,0.18);
+  }
+  .tl-close { background: #FF5F56; }
+  .tl-min { background: #FFBD2E; }
+  .tl-max { background: #27C93F; }
+
+  .tb-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 25px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s;
+  }
+  .tb-btn:hover {
+    background: var(--bg-control-hover);
+  }
+  .tb-btn.active {
+    background: var(--accent-soft);
+    border-color: rgba(10, 132, 255, 0.35);
+    color: var(--accent);
+  }
+  .tb-btn.branch-pill {
+    background: var(--accent-soft);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .tb-btn.compact-git {
+    font-size: 11px;
+    height: 24px;
+    padding: 0 7px;
+    background: transparent;
+    border: 1px solid var(--border-strong);
+  }
+  .tb-btn.compact-git:hover {
+    background: var(--bg-control);
+  }
+  .tb-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .dirty-pill {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 0 5px;
+    border-radius: 999px;
+    line-height: 16px;
+  }
+
+  .ahead-behind {
+    display: inline-flex;
+    gap: 3px;
+    font-weight: 600;
+    font-size: 11px;
+  }
+  .ahead { color: var(--green); }
+  .behind { color: var(--amber); }
+
+  .tb-spacer { flex: 1; }
+
+  .status-toast {
+    font-size: 11px;
+    color: var(--green);
+    background: var(--green-soft);
+    padding: 2px 8px;
+    border-radius: 4px;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+  }
+  .status-toast.visible { opacity: 1; }
+
+  .tb-icon-btn {
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .tb-icon-btn:hover {
+    background: var(--bg-control);
+    color: var(--text-primary);
+  }
+
+  .tb-divider {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+
+  /* Popovers */
+  .popover {
+    position: absolute;
+    top: calc(var(--titlebar-height) + 4px);
+    background: var(--bg-popover);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: var(--shadow-popover);
+    padding: 10px;
+    z-index: 100;
+    display: none;
+  }
+  .popover.open { display: block; }
+  .popover-repo { left: 74px; width: 320px; }
+  .popover-branch { left: 215px; width: 280px; }
+
+  .popover-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .popover-search {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    outline: none;
+    margin-bottom: 8px;
+  }
+  .popover-search:focus { border-color: var(--accent); }
+  .popover-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .popover-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    gap: 8px;
+  }
+  .popover-item:hover { background: var(--bg-hover); }
+  .popover-item.selected { background: var(--bg-active-row); }
+  .popover-item-sub {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+  }
+
+  /* 2. Main Body: Activity Bar + Sidebar + Workspace */
+  .main-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  /* VS Code Left Activity Bar */
+  .activity-bar {
+    width: var(--activity-width);
+    flex-shrink: 0;
+    background: var(--bg-activity);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 6px 0;
+    gap: 4px;
+    z-index: 20;
+  }
+
+  .act-btn {
+    position: relative;
+    width: 46px;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: color 0.12s;
+  }
+  .act-btn:hover { color: var(--text-primary); }
+  .act-btn.active { color: var(--text-primary); }
+  .act-btn.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    background: var(--accent);
+  }
+  .act-btn.running-dot::after {
+    content: "";
+    position: absolute;
+    right: 10px;
+    top: 9px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    border: 1.5px solid var(--bg-activity);
+  }
+  .act-badge {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 9.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }
+  .act-spacer { flex: 1; }
+
+  /* Tooltip on hover */
+  .act-btn[data-tip]:hover::after {
+    /* handled cleanly via title or custom tooltip if not running-dot */
+  }
+
+  /* Left Sidebar */
+  .left-sidebar {
+    width: var(--sidebar-width);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    min-width: 240px;
+    max-width: 520px;
+    overflow: hidden;
+  }
+  .left-sidebar.collapsed {
+    display: none;
+  }
+
+  .sidebar-view {
+    display: none;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .sidebar-view.active {
+    display: flex;
+  }
+
+  /* Vertical resizer between sidebar and right workspace */
+  .resizer-v {
+    width: 4px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    background: transparent;
+    transition: background 0.15s;
+    z-index: 15;
+    margin-left: -2px;
+    margin-right: -2px;
+  }
+  .resizer-v:hover, .resizer-v.dragging {
+    background: var(--accent);
+  }
+
+  /* Horizontal resizer (synchronized between left b1 and right b2+b3) */
+  .resizer-h {
+    height: 4px;
+    flex-shrink: 0;
+    cursor: row-resize;
+    background: transparent;
+    transition: background 0.15s;
+    z-index: 15;
+    margin-top: -2px;
+    margin-bottom: -2px;
+  }
+  .resizer-h:hover, .resizer-h.dragging {
+    background: var(--accent);
+  }
+
+  /* Panel Headers */
+  .panel-header {
+    height: 30px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    background: var(--bg-panel-header);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .panel-title {
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+  .panel-spacer { flex: 1; }
+
+  /* Region Annotation Badges (a1, a2, b1, b2, b3) */
+  .region-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(10, 132, 255, 0.18);
+    color: #5AC8FA;
+    border: 1px solid rgba(10, 132, 255, 0.38);
+    letter-spacing: 0.2px;
+    flex-shrink: 0;
+  }
+  [data-theme="light"] .region-badge {
+    background: rgba(10, 132, 255, 0.12);
+    color: #0066CC;
+    border-color: rgba(10, 132, 255, 0.32);
+  }
+  [data-annotations="off"] .region-badge {
+    display: none;
+  }
+
+  .mini-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .mini-btn:hover {
+    background: var(--bg-control);
+    color: var(--text-primary);
+  }
+  .mini-btn.active {
+    background: var(--bg-control-hover);
+    color: var(--text-primary);
+  }
+
+  /* Sidebar Top Area & Bottom Slot (b1 or Run) */
+  .sidebar-top-area {
+    flex: 1;
+    min-height: 180px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .left-bottom-slot {
+    height: var(--bottom-row-height);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--border);
+    overflow: hidden;
+    background: var(--bg-sidebar);
+  }
+  .left-bottom-slot.hidden {
+    display: none;
+  }
+
+  /* Git Top Area: a1 + a2 */
+  .git-top-area {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .a1-area {
+    flex: 1;
+    min-height: 80px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .file-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 0;
+    background: var(--bg-editor);
+  }
+
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1.3;
+  }
+  .file-row:hover { background: var(--bg-hover); }
+  .file-row.selected { background: var(--bg-active-row); }
+
+  .file-row input[type="checkbox"] {
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .file-folder {
+    padding: 4px 10px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .file-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-dir {
+    font-size: 10.5px;
+    color: var(--text-tertiary);
+    margin-left: 4px;
+  }
+  .status-tag {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .st-M { color: var(--amber); }
+  .st-A { color: var(--green); }
+  .st-D { color: var(--red); }
+
+  /* a2: Commit Message Composer */
+  .a2-area {
+    flex-shrink: 0;
+    background: var(--bg-panel-header);
+    border-top: 1px solid var(--border);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .a2-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .a2-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    color: var(--text-primary);
+  }
+  .ai-chip-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(168, 85, 247, 0.4);
+    background: rgba(168, 85, 247, 0.14);
+    color: #C084FC;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  [data-theme="light"] .ai-chip-btn {
+    color: #7E22CE;
+    background: rgba(168, 85, 247, 0.10);
+  }
+  .ai-chip-btn:hover { background: rgba(168, 85, 247, 0.24); }
+
+  .commit-textarea {
+    width: 100%;
+    height: 62px;
+    resize: none;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-editor);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.4;
+    padding: 6px 8px;
+    outline: none;
+  }
+  .commit-textarea:focus { border-color: var(--accent); }
+
+  .a2-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn-primary {
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-secondary {
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-control);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .btn-secondary:hover { background: var(--bg-control-hover); }
+
+  /* b1: Git Log List in Left Bottom */
+  .b1-area, .run-bottom-panel {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-sidebar);
+  }
+  .b1-area.active, .run-bottom-panel.active {
+    display: flex;
+  }
+
+  .b1-git-btn {
+    height: 20px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .b1-git-btn:hover {
+    background: var(--bg-control);
+  }
+
+  .b1-subbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--bg-panel-header);
+    border-bottom: 1px solid var(--border);
+  }
+  .b1-search {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11px;
+    outline: none;
+  }
+  .b1-search:focus { border-color: var(--accent); }
+
+  .legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .legend-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .commit-list {
+    flex: 1;
+    overflow-y: auto;
+    background: var(--bg-editor);
+  }
+  .commit-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    position: relative;
+  }
+  .commit-row.unpushed { background: var(--log-unpushed-bg); }
+  .commit-row.pushed { background: var(--log-pushed-bg); }
+  .commit-row:hover { filter: brightness(1.08); }
+  .commit-row.selected {
+    background: var(--bg-active-row) !important;
+    box-shadow: inset 2.5px 0 0 var(--accent);
+  }
+  .commit-subject {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .commit-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+  .commit-hash {
+    font-family: var(--font-mono);
+    color: var(--text-tertiary);
+  }
+  .ref-pill {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 3px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* 3. Right Main Workspace */
+  .right-workspace {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-editor);
+  }
+
+  /* Top Diff / Editor Area */
+  .diff-workspace {
+    position: relative;
+    flex: 1;
+    min-height: 180px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .diff-toolbar {
+    height: 32px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    background: var(--bg-panel-header);
+    border-bottom: 1px solid var(--border);
+  }
+  .diff-filepath {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lang-badge {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    background: var(--bg-control);
+    padding: 1px 6px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .diff-stat-add { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--green); }
+  .diff-stat-del { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--red); }
+
+  .seg-control {
+    display: inline-flex;
+    background: var(--bg-control);
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .seg-btn.active {
+    background: var(--bg-editor);
+    color: var(--text-primary);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+  }
+
+  .diff-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.52;
+    background: var(--bg-editor);
+  }
+
+  /* Side-by-Side Diff Grid */
+  .sbs-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    min-width: 720px;
+  }
+  .sbs-pane {
+    border-right: 1px solid var(--border);
+  }
+  .sbs-pane:last-child { border-right: none; }
+  .code-line {
+    display: flex;
+    align-items: stretch;
+    min-height: 20px;
+    padding-right: 10px;
+  }
+  .code-line.add { background: var(--diff-add-bg); }
+  .code-line.del { background: var(--diff-del-bg); }
+  .gutter-num {
+    width: 44px;
+    flex-shrink: 0;
+    text-align: right;
+    padding-right: 10px;
+    color: var(--gutter-text);
+    background: var(--bg-gutter);
+    border-right: 1px solid var(--border);
+    font-size: 11px;
+    user-select: none;
+  }
+  .gutter-sign {
+    width: 18px;
+    flex-shrink: 0;
+    text-align: center;
+    font-weight: 700;
+    user-select: none;
+  }
+  .code-line.add .gutter-sign { color: var(--green); }
+  .code-line.del .gutter-sign { color: var(--red); }
+  .code-text {
+    white-space: pre;
+    color: var(--syn-plain);
+  }
+  .hl-add { background: var(--diff-add-inline); border-radius: 2px; }
+  .hl-del { background: var(--diff-del-inline); border-radius: 2px; }
+  .kw { color: var(--syn-kw); font-weight: 600; }
+  .str { color: var(--syn-str); }
+  .typ { color: var(--syn-type); }
+  .fn { color: var(--syn-fn); }
+  .cmt { color: var(--syn-cmt); }
+  .num { color: var(--syn-num); }
+
+  /* Bottom Right Panel: b2 + b3 OR Terminal */
+  .bottom-right-panel {
+    height: var(--bottom-row-height);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--border);
+    background: var(--bg-editor);
+    overflow: hidden;
+  }
+  .bottom-right-panel.hidden {
+    display: none;
+  }
+  .resizer-h.hidden {
+    display: none;
+  }
+
+  .b2-b3-container {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .b2-area {
+    width: var(--b2-width);
+    min-width: 180px;
+    max-width: 70%;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .b3-area {
+    flex: 1;
+    min-width: 220px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-editor);
+  }
+
+  .b3-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .b3-subject {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.4;
+  }
+  .b3-body {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    background: var(--bg-panel-header);
+    padding: 8px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    white-space: pre-wrap;
+  }
+  .b3-meta-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+  }
+  .b3-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .b3-meta-row code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .run-terminal-container {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    flex-direction: column;
+    background: #141418;
+    color: #E4E4E7;
+  }
+  [data-theme="light"] .run-terminal-container {
+    background: #1E1E24;
+    color: #EAEAF0;
+  }
+  .run-terminal-container.active { display: flex; }
+
+  /* Terminal Overlay (covers Diff Editor area) */
+  .terminal-container {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    display: none;
+    flex-direction: column;
+    background: #141418;
+    color: #E4E4E7;
+  }
+  [data-theme="light"] .terminal-container {
+    background: #1E1E24;
+    color: #EAEAF0;
+  }
+  .terminal-container.active { display: flex; }
+
+  .term-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    overflow-x: auto;
+  }
+  .term-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    background: rgba(255,255,255,0.06);
+    color: rgba(255,255,255,0.65);
+    cursor: pointer;
+  }
+  .term-pill.active {
+    background: rgba(10,132,255,0.25);
+    color: #fff;
+  }
+  .term-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .term-prompt { color: #34D399; }
+  .term-cmd { color: #F4F4F5; }
+  .term-out { color: #A1A1AA; }
+
+  /* Other Left Sidebar Views (Files / Run / AI) */
+  .sidebar-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px 0;
+    background: var(--bg-editor);
+  }
+  .tree-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .tree-item:hover { background: var(--bg-hover); }
+  .tree-item.selected { background: var(--bg-active-row); }
+
+  .run-card {
+    margin: 6px 10px;
+    padding: 9px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel-header);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .run-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .run-card-title { font-weight: 600; font-size: 12px; }
+  .run-card-cmd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .ai-chat-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--bg-editor);
+  }
+  .ai-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ai-msg {
+    padding: 8px 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+  .ai-msg.user {
+    background: var(--accent-soft);
+    align-self: flex-end;
+    max-width: 88%;
+  }
+  .ai-msg.bot {
+    background: var(--bg-panel-header);
+    border: 1px solid var(--border);
+    align-self: flex-start;
+    max-width: 94%;
+  }
+  .ai-composer {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-panel-header);
+    display: flex;
+    gap: 6px;
+  }
+  .ai-input {
+    flex: 1;
+    padding: 5px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    outline: none;
+  }
+
+  /* Settings Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.45);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 200;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 420px;
+    background: var(--bg-popover);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    box-shadow: var(--shadow-popover);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+
+  <!-- 1. Unified macOS Titlebar (Traffic Lights + Repo & Worktrees + Branch + Git Remote Controls) -->
+  <header class="titlebar">
+    <div class="traffic-lights" title="macOS 窗口控制按钮（红绿灯）">
+      <span class="tl-dot tl-close"></span>
+      <span class="tl-dot tl-min"></span>
+      <span class="tl-dot tl-max"></span>
+    </div>
+
+    <!-- 切换仓库 & Worktrees -->
+    <button class="tb-btn" id="btnRepoSwitcher" title="切换仓库 & Worktrees (⌘O)">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2l1.3 1.5H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5Z" stroke="var(--accent)" stroke-width="1.3"/></svg>
+      <strong id="activeRepoName">vibegit</strong>
+      <span class="dirty-pill" id="activeRepoDirty">4</span>
+      <svg width="10" height="10" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+    </button>
+
+    <!-- Branch Selector -->
+    <button class="tb-btn branch-pill" id="btnBranchSwitcher" title="切换或新建分支">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M5 3v7a2 2 0 0 0 2 2h4M5 3a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm6 10.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm0-7a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm0 0v2.5a2 2 0 0 1-2 2H7" stroke="var(--accent)" stroke-width="1.3" stroke-linecap="round"/></svg>
+      <span id="activeBranchName">main</span>
+      <span class="ahead-behind">
+        <span class="ahead">↑2</span>
+        <span class="behind">↓1</span>
+      </span>
+      <svg width="10" height="10" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+    </button>
+
+    <div class="tb-spacer"></div>
+
+    <span class="status-toast" id="statusToast">已刷新</span>
+
+    <button class="tb-icon-btn" title="刷新当前仓库" onclick="showToast('已刷新仓库状态与日志')">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+
+    <div class="tb-divider"></div>
+
+    <!-- Preview Utility Toggles -->
+    <button class="tb-btn active" id="btnToggleAnnotations" title="显示/隐藏 a1, a2, b1, b2, b3 区域标注">
+      区域标注
+    </button>
+    <button class="tb-btn" id="btnToggleTheme" title="切换深色 / 浅色主题">
+      深色/浅色
+    </button>
+  </header>
+
+  <!-- Repo Switcher Popover -->
+  <div class="popover popover-repo" id="repoPopover">
+    <div class="popover-header">
+      <span>切换仓库 &amp; Worktrees</span>
+      <span style="font-size:10.5px; color:var(--text-secondary);">3 个仓库</span>
+    </div>
+    <input class="popover-search" id="repoSearchInput" placeholder="搜索仓库、Worktree 或分支..." />
+    <div class="popover-list" id="repoPopoverList"></div>
+  </div>
+
+  <!-- Branch Switcher Popover -->
+  <div class="popover popover-branch" id="branchPopover">
+    <div class="popover-header">
+      <span>分支管理</span>
+      <span style="font-size:10.5px; color:var(--text-secondary);">当前: main</span>
+    </div>
+    <input class="popover-search" id="branchSearchInput" placeholder="搜索本地 / 远程分支..." />
+    <div class="popover-list" id="branchPopoverList"></div>
+  </div>
+
+  <!-- 2. Main Body -->
+  <div class="main-body">
+
+    <!-- VS Code Left Activity Bar -->
+    <nav class="activity-bar" aria-label="主导航栏">
+      <!-- 文件图标 (第1位) -->
+      <button class="act-btn" data-panel="files" title="项目文件浏览器">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+          <line x1="8" y1="13" x2="16" y2="13"/>
+          <line x1="8" y1="17" x2="13" y2="17"/>
+        </svg>
+      </button>
+
+      <!-- Git 图标 -->
+      <button class="act-btn active" data-panel="git" title="Git 源代码管理 (a1 + a2 + b1)">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+          <path d="M6 9v6"/><path d="M18 9a6 6 0 0 1-6 6H9"/>
+        </svg>
+        <span class="act-badge" id="gitBadgeCount">4</span>
+      </button>
+
+      <!-- 终端图标 (covers Diff editor area) -->
+      <button class="act-btn" id="btnActivityTerminal" title="显示/隐藏终端（覆盖 Diff 编辑器区域）">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+      </button>
+
+      <!-- 运行图标 (opens in b1 bottom-left slot) -->
+      <button class="act-btn" id="btnActivityRun" title="显示/隐藏运行窗口（位于 b1 位置）">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="6 4 20 12 6 20 6 4"/>
+        </svg>
+      </button>
+
+      <!-- AI 图标 -->
+      <button class="act-btn" data-panel="ai" title="AI Git 助手">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 5.2L19 10l-5.1 1.8L12 17l-1.9-5.2L5 10l5.1-1.8L12 3z"/>
+          <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/>
+        </svg>
+      </button>
+
+      <div class="act-spacer"></div>
+
+      <!-- 设置图标 -->
+      <button class="act-btn" id="btnActivitySettings" title="设置（快捷键、外部编辑器与 AI 配置）">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </nav>
+
+    <!-- Left Sidebar (Top: Git a1+a2 / Files / AI; Bottom b1 slot: Git Log b1 or Run) -->
+    <aside class="left-sidebar" id="leftSidebar">
+      <div class="sidebar-top-area">
+        <!-- GIT TOP VIEW: a1 + a2 -->
+        <div class="sidebar-view active" id="viewGit">
+          <div class="git-top-area">
+            <!-- a1: Working Changes File Tree -->
+            <div class="a1-area">
+              <div class="panel-header">
+                <span class="panel-title" id="a1Title">提交 (4)</span>
+                <span class="region-badge">a1</span>
+                <div class="panel-spacer"></div>
+                <button class="mini-btn active" id="btnViewTree" title="树状视图">树</button>
+                <button class="mini-btn" id="btnViewList" title="扁平列表">表</button>
+                <button class="mini-btn" onclick="toggleAllWorking(true)">全选</button>
+                <button class="mini-btn" onclick="toggleAllWorking(false)">全不选</button>
+              </div>
+              <div class="file-list" id="a1FileList"></div>
+            </div>
+
+            <!-- a2: Commit Message Editor -->
+            <div class="a2-area">
+              <div class="a2-toolbar">
+                <span class="region-badge">a2</span>
+                <label><input type="checkbox" id="chkAmend" /> Amend</label>
+                <button class="ai-chip-btn" id="btnAIGenMsg" title="根据已勾选的变更生成 Git 提交信息">✦ AI</button>
+                <div class="panel-spacer"></div>
+                <span id="charCounter" style="font-family:var(--font-mono); color:var(--text-secondary);">0字</span>
+                <span id="checkedCounter" style="color:var(--text-secondary);">已选 3</span>
+              </div>
+              <textarea class="commit-textarea" id="commitMsgInput" placeholder="输入提交信息（首行建议 50 字以内）..."></textarea>
+              <div class="a2-actions">
+                <button class="btn-primary" id="btnCommit" onclick="performMockCommit(false)">提交</button>
+                <button class="btn-secondary" id="btnCommitPush" onclick="performMockCommit(true)">提交并推送</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- FILES VIEW -->
+        <div class="sidebar-view" id="viewFiles">
+          <div class="panel-header">
+            <span class="panel-title">文件浏览器</span>
+            <div class="panel-spacer"></div>
+            <span style="font-size:10.5px; color:var(--text-secondary);">vibegit</span>
+          </div>
+          <div class="sidebar-scroll" id="projectFileTree"></div>
+        </div>
+
+        <!-- AI VIEW -->
+        <div class="sidebar-view" id="viewAI">
+          <div class="panel-header">
+            <span class="panel-title">AI Git 助手</span>
+            <div class="panel-spacer"></div>
+            <div class="seg-control">
+              <button class="seg-btn active" onclick="toggleAIScope(this)">当前仓库</button>
+              <button class="seg-btn" onclick="toggleAIScope(this)">全部</button>
+            </div>
+          </div>
+          <div class="ai-chat-wrap">
+            <div class="ai-messages" id="aiMessages">
+              <div class="ai-msg user">帮我检查当前工作区 4 个改动是否有遗漏的布局绑定。</div>
+              <div class="ai-msg bot">
+                已检查工作区改动：<br/>
+                • <code>MainView.swift</code> 已将导航栏移至左侧 Activity Bar。<br/>
+                • <code>LogPanelView.swift</code> 的 <code>b1</code> 与右侧 <code>b2+b3</code> 共享底部高度变量，缩放时高度完全对齐。<br/>
+                • 建议提交前运行一次 <code>swift build</code> 验证编译。
+              </div>
+            </div>
+            <div class="ai-composer">
+              <input class="ai-input" id="aiChatInput" placeholder="向 AI Git 助手提问或执行操作..." />
+              <button class="btn-primary" onclick="sendAIMessage()">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Synchronized Left Horizontal Resizer -->
+      <div class="resizer-h" id="leftResizerH" title="拖动调整 b1 与右侧 b2+b3 统一高度"></div>
+
+      <!-- Left Bottom Slot: b1 (Git Log) OR Run Window -->
+      <div class="left-bottom-slot" id="leftBottomSlot">
+        <!-- b1: Git Log Commit List -->
+        <div class="b1-area active" id="b1Panel">
+          <div class="panel-header" style="gap:4px;">
+            <span class="panel-title">Git</span>
+            <span class="region-badge">b1</span>
+            <button class="mini-btn" style="border:1px solid var(--border-strong); padding:1px 5px; font-size:10.5px;" onclick="showToast('已切换分支作用域：当前分支')">
+              当前分支 ▾
+            </button>
+            <div class="panel-spacer"></div>
+            <button class="b1-git-btn" onclick="showToast('git fetch --all --prune 完成')" title="git fetch --all --prune">↻ Fetch</button>
+            <button class="b1-git-btn" onclick="showToast('git pull 完成 (1 条更新)')" title="git pull">↓ Pull(1)</button>
+            <button class="b1-git-btn" onclick="showToast('git push 完成 (2 条提交)')" title="git push">↑ Push(2)</button>
+          </div>
+          <div class="b1-subbar">
+            <input class="b1-search" id="b1SearchInput" placeholder="筛选提交 / 哈希 / 作者..." />
+            <span class="legend-wrap">
+              <span><i class="legend-dot" style="background:rgba(210,153,34,0.65);"></i> 未Push</span>
+              <span><i class="legend-dot" style="background:rgba(46,160,67,0.55);"></i> 已Push</span>
+            </span>
+            <span id="b1Count" style="font-size:10px; color:var(--text-secondary); flex-shrink:0;">8 条</span>
+          </div>
+          <div class="commit-list" id="b1CommitList"></div>
+        </div>
+
+        <!-- Run Window (occupies b1 position when Run icon is active) -->
+        <div class="run-bottom-panel" id="runBottomPanel">
+          <div class="panel-header">
+            <span class="panel-title">运行配置</span>
+            <span class="region-badge">b1 位置</span>
+            <div class="panel-spacer"></div>
+            <button class="mini-btn" onclick="showToast('已重新检测项目运行配置')">↻ 自动检测</button>
+            <button class="mini-btn" title="关闭运行窗口" onclick="closeRunPanel()">✕</button>
+          </div>
+          <div class="sidebar-scroll" id="runConfigList"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Vertical Resizer between Left Sidebar and Right Workspace -->
+    <div class="resizer-v" id="sidebarResizerV" title="拖动调整左侧栏宽度"></div>
+
+    <!-- 3. Right Main Workspace -->
+    <main class="right-workspace">
+
+      <!-- Top: Diff & Source Editor Workspace -->
+      <section class="diff-workspace">
+        <div class="diff-toolbar">
+          <span class="diff-filepath" id="diffFilePath">Sources/VibeGit/Views/MainView.swift</span>
+          <span class="lang-badge" id="diffLangBadge">Swift</span>
+          <span class="diff-stat-add" id="diffStatAdd">+18</span>
+          <span class="diff-stat-del" id="diffStatDel">-12</span>
+          <div class="tb-spacer"></div>
+
+          <div class="seg-control" id="diffModeControl">
+            <button class="seg-btn active" data-mode="sbs">双排</button>
+            <button class="seg-btn" data-mode="unified">单栏</button>
+            <button class="seg-btn" data-mode="source">源码</button>
+          </div>
+
+          <button class="mini-btn" title="上一个差异块" onclick="showToast('已跳转到上一个差异块')">↑</button>
+          <span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-secondary);">1/2</span>
+          <button class="mini-btn" title="下一个差异块" onclick="showToast('已跳转到下一个差异块')">↓</button>
+          <button class="mini-btn" title="在外部编辑器打开" onclick="showToast('已在外部编辑器打开')">↗</button>
+          <button class="mini-btn" title="在 Finder 中显示" onclick="showToast('已在 Finder 中定位文件')">📁</button>
+        </div>
+
+        <div class="diff-body" id="diffBody"></div>
+
+        <!-- Terminal View (covers Diff Editor area when active) -->
+        <div class="terminal-container" id="terminalContainer">
+          <div class="panel-header" style="background:#1F1F26; border-bottom-color:rgba(255,255,255,0.1); color:#E4E4E7;">
+            <span class="panel-title" style="color:#E4E4E7;">终端</span>
+            <div class="term-tabs" id="termTabs"></div>
+            <button class="mini-btn" style="color:#E4E4E7;" onclick="addTerminalTab()" title="新建终端标签页">＋</button>
+            <button class="mini-btn" style="color:#E4E4E7;" onclick="toggleTerminal(false)" title="关闭终端面板">✕</button>
+          </div>
+          <div class="term-body" id="termBody"></div>
+        </div>
+      </section>
+
+      <!-- Synchronized Right Horizontal Resizer (aligns strictly with leftResizerH) -->
+      <div class="resizer-h" id="rightResizerH" title="拖动调整底部统一面板高度"></div>
+
+      <!-- Bottom Right Panel: b2 + b3 (when commit selected) -->
+      <section class="bottom-right-panel" id="bottomRightPanel">
+
+        <!-- b2 + b3: Commit Files & Commit Detail -->
+        <div class="b2-b3-container" id="b2b3Container">
+          <!-- b2: Changed Files -->
+          <div class="b2-area">
+            <div class="panel-header">
+              <span class="panel-title" id="b2Title">变更文件 (3)</span>
+              <span class="region-badge">b2</span>
+              <div class="panel-spacer"></div>
+              <span style="font-size:10.5px; color:var(--text-secondary);">树状</span>
+            </div>
+            <div class="file-list" id="b2FileList"></div>
+          </div>
+
+          <!-- Vertical Resizer between b2 and b3 -->
+          <div class="resizer-v" id="b2b3ResizerV" title="拖动调整 b2 / b3 比例"></div>
+
+          <!-- b3: Commit Detail -->
+          <div class="b3-area">
+            <div class="panel-header">
+              <span class="panel-title">提交详情</span>
+              <span class="region-badge">b3</span>
+              <span id="b3ShortHash" style="font-family:var(--font-mono); font-size:11px; color:var(--text-tertiary);">9f4a21c</span>
+              <div class="panel-spacer"></div>
+              <button class="mini-btn" onclick="showToast('已复制完整 Commit Hash')"># Hash</button>
+              <button class="mini-btn" onclick="showToast('已复制完整提交信息')">复制信息</button>
+              <button class="mini-btn" onclick="showToast('已准备 Cherry-Pick 到当前分支')">Cherry-Pick</button>
+              <button class="mini-btn" title="收起提交详情 (b2 + b3)" onclick="closeCommitDetail()">✕</button>
+            </div>
+            <div class="b3-content" id="b3Content"></div>
+          </div>
+        </div>
+
+        <!-- Run Terminal (occupies b2+b3 position when Run panel or task is active) -->
+        <div class="run-terminal-container" id="runTerminalContainer">
+          <div class="panel-header" style="background:#1F1F26; border-bottom-color:rgba(255,255,255,0.1); color:#E4E4E7;">
+            <span class="panel-title" style="color:#E4E4E7;">运行终端</span>
+            <span class="region-badge">b2+b3 位置</span>
+            <div class="term-tabs" id="runTermTabs"></div>
+            <button class="mini-btn" style="color:#E4E4E7;" onclick="addRunTerminalTab()" title="新建运行终端标签页">＋</button>
+            <button class="mini-btn" style="color:#F87171;" onclick="stopActiveRunTask()" title="停止当前运行任务">■ 停止</button>
+            <button class="mini-btn" style="color:#E4E4E7;" onclick="closeRunTerminal()" title="关闭运行终端">✕</button>
+          </div>
+          <div class="term-body" id="runTermBody"></div>
+        </div>
+
+      </section>
+    </main>
+
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-backdrop" id="settingsModal">
+  <div class="modal-card">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <strong style="font-size:13.5px;">VibeGit 设置</strong>
+      <button class="mini-btn" onclick="toggleSettings(false)">✕</button>
+    </div>
+    <div style="font-size:12px; color:var(--text-secondary); line-height:1.6;">
+      • 外观主题：Xcode Default Dark / Light（与 <code>XcodeTheme.swift</code> 同步）<br/>
+      • 左侧集中导航：Git (a1+a2+b1) / 文件 / 终端 / 运行 / AI<br/>
+      • 顶部红绿灯同行：切换仓库 &amp; Worktrees、分支切换、Fetch / Pull / Push<br/>
+      • 底部统一对齐：<code>b1</code> 与 <code>b2 + b3</code> 共享高度并在底部齐平
+    </div>
+    <div style="display:flex; justify-content:flex-end;">
+      <button class="btn-primary" onclick="toggleSettings(false)">完成</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  // --- Mock Data ---
+  const repos = [
+    { name: "vibegit", branch: "main", dirty: 4, worktree: false, path: "/Volumes/MacMini512GSSD/CODE/vibegit" },
+    { name: "vibegit (wt-ui)", branch: "feat/vscode-sidebar", dirty: 2, worktree: true, path: "/Volumes/MacMini512GSSD/CODE/vibegit-wt-ui" },
+    { name: "swift-term-fork", branch: "fix/scroll-perf", dirty: 0, worktree: false, path: "/Volumes/MacMini512GSSD/CODE/swift-term-fork" }
+  ];
+
+  const branches = [
+    { name: "main", current: true, remote: false, upstream: "origin/main" },
+    { name: "feat/vscode-sidebar", current: false, remote: false, upstream: "origin/feat/vscode-sidebar" },
+    { name: "fix/diff-gutter-align", current: false, remote: false, upstream: null },
+    { name: "origin/main", current: false, remote: true, upstream: null }
+  ];
+
+  let workingFiles = [
+    { path: "Sources/VibeGit/Views/MainView.swift", status: "M", checked: true, added: 18, deleted: 12 },
+    { path: "Sources/VibeGit/Views/ActivityBarView.swift", status: "A", checked: true, added: 94, deleted: 0 },
+    { path: "Sources/VibeGit/Views/TopBarView.swift", status: "M", checked: true, added: 24, deleted: 31 },
+    { path: "Sources/VibeGit/Views/LogPanelView.swift", status: "M", checked: false, added: 11, deleted: 9 }
+  ];
+
+  const commits = [
+    {
+      hash: "9f4a21c8e3b104d7a12b4c5e6f7a8b9c0d1e2f3a",
+      short: "9f4a21c",
+      subject: "refactor(ui): unify bottom band alignment for log and detail panes",
+      body: "Ensure b1 (commit list) and b2+b3 (changed files & commit detail) share the exact same bottom row height variable so the horizontal split stays flush across the window.",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-24 21:42",
+      unpushed: true,
+      refs: ["HEAD -> main"],
+      files: [
+        { path: "Sources/VibeGit/Views/MainView.swift", status: "M", added: 28, deleted: 14 },
+        { path: "Sources/VibeGit/Views/LogPanelView.swift", status: "M", added: 16, deleted: 8 },
+        { path: "Sources/VibeGit/State/AppState.swift", status: "M", added: 9, deleted: 2 }
+      ]
+    },
+    {
+      hash: "4b81e02f9a3d12c5e6f7a8b9c0d1e2f3a4b5c6d7",
+      short: "4b81e02",
+      subject: "feat(titlebar): merge repo switcher & worktrees into traffic lights row",
+      body: "Move repository/worktree picker, branch selector, and Fetch/Pull/Push into the unified macOS titlebar.",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-24 20:15",
+      unpushed: true,
+      refs: [],
+      files: [
+        { path: "Sources/VibeGit/Views/TopBarView.swift", status: "M", added: 42, deleted: 19 },
+        { path: "Sources/VibeGit/VibeGitApp.swift", status: "M", added: 6, deleted: 1 }
+      ]
+    },
+    {
+      hash: "a31c9d4e7f2b8a01c2d3e4f5a6b7c8d9e0f1a2b3",
+      short: "a31c9d4",
+      subject: "feat(sidebar): add VS Code-style left activity bar icons",
+      body: "Consolidate Git, Files, Terminal, Run, AI, and Settings icons on the far-left activity rail.",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-24 18:03",
+      unpushed: false,
+      refs: ["origin/main"],
+      files: [
+        { path: "Sources/VibeGit/Views/ActivityBarView.swift", status: "A", added: 112, deleted: 0 },
+        { path: "Sources/VibeGit/Views/MainView.swift", status: "M", added: 15, deleted: 24 }
+      ]
+    },
+    {
+      hash: "7d0e5b1c2a9f4e8b1234567890abcdef12345678",
+      short: "7d0e5b1",
+      subject: "perf(diff): optimize XcodeTheme syntax token caching for large Swift files",
+      body: "Avoid re-allocating NSAttributedString styles on scroll.",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-24 15:40",
+      unpushed: false,
+      refs: [],
+      files: [
+        { path: "Sources/VibeGit/Theme/XcodeTheme.swift", status: "M", added: 22, deleted: 11 },
+        { path: "Sources/VibeGit/Services/SyntaxHighlighter.swift", status: "M", added: 19, deleted: 7 }
+      ]
+    },
+    {
+      hash: "2c9a8f0e1b3d5c7a908172635445362718192021",
+      short: "2c9a8f0",
+      subject: "fix(terminal): preserve active repo PTY session across sidebar switches",
+      body: "",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-23 22:18",
+      unpushed: false,
+      refs: [],
+      files: [
+        { path: "Sources/VibeGit/Services/TerminalSessionManager.swift", status: "M", added: 14, deleted: 5 }
+      ]
+    },
+    {
+      hash: "8e4d1f2a6c9b0e3d77889900aabbccddeeff1122",
+      short: "8e4d1f2",
+      subject: "feat(ai): support single-click commit message generation from checked files",
+      body: "",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-23 19:05",
+      unpushed: false,
+      refs: [],
+      files: [
+        { path: "Sources/VibeGit/Services/CommitMessageGenerator.swift", status: "M", added: 31, deleted: 6 }
+      ]
+    },
+    {
+      hash: "5f1b2e3d4c5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c",
+      short: "5f1b2e3",
+      subject: "chore(tests): add DiffParser hunk revert unit tests",
+      body: "",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-23 14:22",
+      unpushed: false,
+      refs: [],
+      files: [
+        { path: "Tests/VibeGitTests/VibeGitTests.swift", status: "M", added: 48, deleted: 0 }
+      ]
+    },
+    {
+      hash: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
+      short: "1a2b3c4",
+      subject: "docs: update PROJECT.md with Phase 2 roadmap",
+      body: "",
+      author: "Jun",
+      email: "jun@vibegit.dev",
+      date: "2026-12-22 17:50",
+      unpushed: false,
+      refs: [],
+      files: [
+        { path: "PROJECT.md", status: "M", added: 12, deleted: 3 }
+      ]
+    }
+  ];
+
+  const projectFiles = [
+    { name: "PROJECT.md", path: "PROJECT.md", type: "file" },
+    { name: "Package.swift", path: "Package.swift", type: "file" },
+    { name: "Sources/VibeGit/VibeGitApp.swift", path: "Sources/VibeGit/VibeGitApp.swift", type: "file" },
+    { name: "Sources/VibeGit/State/AppState.swift", path: "Sources/VibeGit/State/AppState.swift", type: "file" },
+    { name: "Sources/VibeGit/Theme/XcodeTheme.swift", path: "Sources/VibeGit/Theme/XcodeTheme.swift", type: "file" },
+    { name: "Sources/VibeGit/Views/MainView.swift", path: "Sources/VibeGit/Views/MainView.swift", type: "file" },
+    { name: "Sources/VibeGit/Views/TopBarView.swift", path: "Sources/VibeGit/Views/TopBarView.swift", type: "file" },
+    { name: "Sources/VibeGit/Views/ActivityBarView.swift", path: "Sources/VibeGit/Views/ActivityBarView.swift", type: "file" },
+    { name: "Sources/VibeGit/Views/LogPanelView.swift", path: "Sources/VibeGit/Views/LogPanelView.swift", type: "file" },
+    { name: "Sources/VibeGit/Views/CommitPanelView.swift", path: "Sources/VibeGit/Views/CommitPanelView.swift", type: "file" }
+  ];
+
+  const runConfigs = [
+    { id: "run-app", name: "swift run VibeGit", cmd: "swift run VibeGit", status: "idle" },
+    { id: "build-app", name: "swift build", cmd: "swift build --configuration debug", status: "idle" },
+    { id: "test-app", name: "swift test", cmd: "swift test --parallel", status: "idle" }
+  ];
+
+  let terminalTabs = [
+    { id: "t1", title: "zsh — vibegit", output: [
+      "<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>git status -sb</span>",
+      "<span class='term-out'>## main...origin/main [ahead 2, behind 1]</span>",
+      "<span class='term-out'> M Sources/VibeGit/Views/MainView.swift</span>",
+      "<span class='term-out'>?? Sources/VibeGit/Views/ActivityBarView.swift</span>",
+      "<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>"
+    ]},
+    { id: "t2", title: "swift run VibeGit", output: [
+      "<span class='term-prompt'>[Run]</span> <span class='term-cmd'>swift run VibeGit</span>",
+      "<span class='term-out'>Building for debugging...</span>",
+      "<span class='term-out'>Build complete! (1.42s) — phys_footprint: 68.4 MB</span>"
+    ]}
+  ];
+
+  // --- App State ---
+  let state = {
+    activePanel: "git",          // git | files | ai | null (collapsed)
+    lastPanel: "git",
+    runPanelOpen: false,         // true when Run window is shown in b1 slot
+    runTerminalOpen: false,      // true when Run terminal is shown in b2+b3 slot
+    activeRunConfigId: "run-app",
+    selectedWorkingPath: workingFiles[0].path,
+    selectedCommitHash: commits[0].hash, // Default selected so b2+b3 are visible on load
+    selectedCommitFilePath: commits[0].files[0].path,
+    diffTargetPath: workingFiles[0].path,
+    diffMode: "sbs",             // sbs | unified | source
+    fileViewMode: "tree",        // tree | list
+    terminalOpen: false,
+    activeTerminalId: "t1",
+    activeRunTerminalId: null,
+    activeRepoIdx: 0,
+    activeBranch: "main"
+  };
+
+  let runTerminalTabs = [];
+  let runTerminalSeq = 0;
+
+  // --- DOM Helpers ---
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("statusToast");
+    el.textContent = msg;
+    el.classList.add("visible");
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => el.classList.remove("visible"), 2200);
+  }
+
+  // --- Render Titlebar Popovers ---
+  function renderRepoPopover(filter = "") {
+    const list = $("repoPopoverList");
+    const q = filter.trim().toLowerCase();
+    list.innerHTML = repos
+      .map((r, idx) => ({ r, idx }))
+      .filter(({ r }) => !q || r.name.toLowerCase().includes(q) || r.branch.toLowerCase().includes(q))
+      .map(({ r, idx }) => `
+        <div class="popover-item ${idx === state.activeRepoIdx ? "selected" : ""}" onclick="selectRepo(${idx})">
+          <div>
+            <div style="font-weight:600;">${r.worktree ? "⑂ " : "📁 "}${r.name}</div>
+            <div class="popover-item-sub">${r.branch}</div>
+          </div>
+          ${r.dirty > 0 ? `<span class="dirty-pill">${r.dirty}</span>` : ""}
+        </div>
+      `).join("");
+  }
+
+  function selectRepo(idx) {
+    state.activeRepoIdx = idx;
+    const r = repos[idx];
+    $("activeRepoName").textContent = r.name;
+    $("activeRepoDirty").textContent = r.dirty;
+    $("activeRepoDirty").style.display = r.dirty > 0 ? "inline-block" : "none";
+    $("activeBranchName").textContent = r.branch;
+    $("repoPopover").classList.remove("open");
+    showToast(`已切换仓库：${r.name}`);
+    renderRepoPopover($("repoSearchInput").value);
+  }
+
+  function renderBranchPopover(filter = "") {
+    const list = $("branchPopoverList");
+    const q = filter.trim().toLowerCase();
+    list.innerHTML = branches
+      .filter((b) => !q || b.name.toLowerCase().includes(q))
+      .map((b) => `
+        <div class="popover-item ${b.name === state.activeBranch ? "selected" : ""}" onclick="selectBranch('${b.name}')">
+          <span style="font-family:var(--font-mono); font-size:11.5px;">${b.name === state.activeBranch ? "✓ " : ""}${b.name}</span>
+          <span class="popover-item-sub">${b.remote ? "remote" : "local"}</span>
+        </div>
+      `).join("");
+  }
+
+  function selectBranch(name) {
+    state.activeBranch = name;
+    $("activeBranchName").textContent = name;
+    $("branchPopover").classList.remove("open");
+    showToast(`已切换分支：${name}`);
+    renderBranchPopover($("branchSearchInput").value);
+  }
+
+  // --- Activity Bar & Sidebar Switching ---
+  document.querySelectorAll(".act-btn[data-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.panel;
+      if (state.activePanel === target) {
+        // Clicking active icon collapses/expands sidebar like VS Code
+        state.activePanel = null;
+      } else {
+        state.activePanel = target;
+        state.lastPanel = target;
+        if (target === "git") {
+          state.runPanelOpen = false;
+        }
+      }
+      syncSidebarAndActivity();
+    });
+  });
+
+  $("btnActivityTerminal").addEventListener("click", () => {
+    toggleTerminal(!state.terminalOpen);
+  });
+
+  $("btnActivityRun").addEventListener("click", () => {
+    state.runPanelOpen = !state.runPanelOpen;
+    if (state.runPanelOpen) {
+      if (!state.activePanel) {
+        state.activePanel = state.lastPanel || "files";
+      }
+      addRunTerminalTab();
+    }
+    syncSidebarAndActivity();
+  });
+
+  $("btnActivitySettings").addEventListener("click", () => {
+    toggleSettings(true);
+  });
+
+  function syncSidebarAndActivity() {
+    document.querySelectorAll(".act-btn[data-panel]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.panel === state.activePanel);
+    });
+    $("btnActivityRun").classList.toggle("active", state.runPanelOpen);
+
+    const sidebar = $("leftSidebar");
+    const resizerV = $("sidebarResizerV");
+    const bottomSlot = $("leftBottomSlot");
+    const leftResizerH = $("leftResizerH");
+    const b1Panel = $("b1Panel");
+    const runBottomPanel = $("runBottomPanel");
+
+    if (!state.activePanel) {
+      sidebar.classList.add("collapsed");
+      resizerV.style.display = "none";
+    } else {
+      sidebar.classList.remove("collapsed");
+      resizerV.style.display = "block";
+      ["viewGit", "viewFiles", "viewAI"].forEach((id) => $(id).classList.remove("active"));
+      const map = { git: "viewGit", files: "viewFiles", ai: "viewAI" };
+      $(map[state.activePanel]).classList.add("active");
+
+      const showB1 = state.activePanel === "git" && !state.runPanelOpen;
+      const showRun = state.runPanelOpen;
+
+      b1Panel.classList.toggle("active", showB1);
+      runBottomPanel.classList.toggle("active", showRun);
+
+      if (showB1 || showRun) {
+        bottomSlot.classList.remove("hidden");
+        leftResizerH.classList.remove("hidden");
+      } else {
+        bottomSlot.classList.add("hidden");
+        leftResizerH.classList.add("hidden");
+      }
+    }
+    syncBottomRightPanel();
+  }
+
+  // --- Render a1 (Working Changes) ---
+  function renderA1() {
+    const container = $("a1FileList");
+    $("a1Title").textContent = `提交 (${workingFiles.length})`;
+    const checkedCount = workingFiles.filter((f) => f.checked).length;
+    $("checkedCounter").textContent = `已选 ${checkedCount}`;
+    $("gitBadgeCount").textContent = workingFiles.length;
+    $("btnCommit").disabled = checkedCount === 0 || !$("commitMsgInput").value.trim();
+
+    if (state.fileViewMode === "tree") {
+      container.innerHTML = `
+        <div class="file-folder">▾ Sources/VibeGit/Views</div>
+        ${workingFiles.map((f, i) => {
+          const base = f.path.split("/").pop();
+          const sel = state.diffTargetPath === f.path ? "selected" : "";
+          return `
+            <div class="file-row ${sel}" style="padding-left:22px;" onclick="openDiffForWorking('${f.path}')">
+              <input type="checkbox" ${f.checked ? "checked" : ""} onclick="event.stopPropagation(); toggleFileCheck(${i})" />
+              <span class="file-name">${base}</span>
+              <span class="status-tag st-${f.status}">${f.status}</span>
+            </div>
+          `;
+        }).join("")}
+      `;
+    } else {
+      container.innerHTML = workingFiles.map((f, i) => {
+        const parts = f.path.split("/");
+        const base = parts.pop();
+        const dir = parts.join("/");
+        const sel = state.diffTargetPath === f.path ? "selected" : "";
+        return `
+          <div class="file-row ${sel}" onclick="openDiffForWorking('${f.path}')">
+            <input type="checkbox" ${f.checked ? "checked" : ""} onclick="event.stopPropagation(); toggleFileCheck(${i})" />
+            <span class="file-name">${base}<span class="file-dir">${dir}</span></span>
+            <span class="status-tag st-${f.status}">${f.status}</span>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  function toggleFileCheck(idx) {
+    workingFiles[idx].checked = !workingFiles[idx].checked;
+    renderA1();
+  }
+
+  function toggleAllWorking(val) {
+    workingFiles.forEach((f) => (f.checked = val));
+    renderA1();
+  }
+
+  function openDiffForWorking(path) {
+    state.selectedWorkingPath = path;
+    state.diffTargetPath = path;
+    if (state.terminalOpen) {
+      state.terminalOpen = false;
+      syncBottomRightPanel();
+    }
+    const f = workingFiles.find((x) => x.path === path);
+    renderA1();
+    renderDiffWorkspace(path, f ? f.added : 10, f ? f.deleted : 4);
+  }
+
+  // --- a2 Composer ---
+  $("commitMsgInput").addEventListener("input", () => {
+    const val = $("commitMsgInput").value;
+    const firstLine = val.split("\n")[0] || "";
+    $("charCounter").textContent = `${firstLine.length}字`;
+    const checkedCount = workingFiles.filter((f) => f.checked).length;
+    $("btnCommit").disabled = checkedCount === 0 || !val.trim();
+  });
+
+  $("btnAIGenMsg").addEventListener("click", () => {
+    const msg = "refactor(ui): migrate navigation to left VS Code activity bar\n\n- Align b1 log pane and b2+b3 detail panes into one unified bottom row\n- Move repo & worktree switcher into macOS traffic lights titlebar";
+    $("commitMsgInput").value = msg;
+    $("commitMsgInput").dispatchEvent(new Event("input"));
+    showToast("AI 已生成提交信息");
+  });
+
+  function performMockCommit(andPush) {
+    const msg = $("commitMsgInput").value.trim();
+    if (!msg) return;
+    showToast(andPush ? "提交并推送成功！" : "本地提交成功！");
+    $("commitMsgInput").value = "";
+    $("commitMsgInput").dispatchEvent(new Event("input"));
+  }
+
+  $("btnViewTree").addEventListener("click", () => {
+    state.fileViewMode = "tree";
+    $("btnViewTree").classList.add("active");
+    $("btnViewList").classList.remove("active");
+    renderA1();
+  });
+  $("btnViewList").addEventListener("click", () => {
+    state.fileViewMode = "list";
+    $("btnViewList").classList.add("active");
+    $("btnViewTree").classList.remove("active");
+    renderA1();
+  });
+
+  // --- Render b1 (Git Log List) ---
+  function renderB1(filter = "") {
+    const q = filter.trim().toLowerCase();
+    const filtered = commits.filter((c) =>
+      !q || c.subject.toLowerCase().includes(q) || c.short.toLowerCase().includes(q) || c.author.toLowerCase().includes(q)
+    );
+    $("b1Count").textContent = `${filtered.length} 条`;
+    $("b1CommitList").innerHTML = filtered.map((c) => {
+      const sel = state.selectedCommitHash === c.hash ? "selected" : "";
+      const cls = c.unpushed ? "unpushed" : "pushed";
+      const refsHtml = c.refs.map((r) => `<span class="ref-pill">${r}</span>`).join("");
+      return `
+        <div class="commit-row ${cls} ${sel}" onclick="selectCommit('${c.hash}')">
+          <div class="commit-subject">${c.subject}</div>
+          <div class="commit-meta">
+            ${refsHtml}
+            <span class="commit-hash">${c.short}</span>
+            <span>${c.author}</span>
+            <span style="margin-left:auto;">${c.date.slice(5)}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  $("b1SearchInput").addEventListener("input", (e) => renderB1(e.target.value));
+
+  function selectCommit(hash) {
+    if (state.selectedCommitHash === hash) {
+      // Clicking already-selected commit toggles b2+b3 closed
+      state.selectedCommitHash = null;
+    } else {
+      state.selectedCommitHash = hash;
+      const c = commits.find((x) => x.hash === hash);
+      if (c && c.files.length > 0) {
+        state.selectedCommitFilePath = c.files[0].path;
+      }
+    }
+    syncBottomRightPanel();
+    renderB1($("b1SearchInput").value);
+  }
+
+  function closeCommitDetail() {
+    state.selectedCommitHash = null;
+    syncBottomRightPanel();
+    renderB1($("b1SearchInput").value);
+  }
+
+  // --- Sync Bottom Right Panel (b2+b3 / Run Terminal) & Diff Terminal Overlay ---
+  function syncBottomRightPanel() {
+    const panel = $("bottomRightPanel");
+    const resizer = $("rightResizerH");
+    const b2b3 = $("b2b3Container");
+    const runTerm = $("runTerminalContainer");
+    const term = $("terminalContainer");
+
+    $("btnActivityTerminal").classList.toggle("active", state.terminalOpen);
+
+    if (state.terminalOpen) {
+      term.classList.add("active");
+      renderTerminal();
+    } else {
+      term.classList.remove("active");
+    }
+
+    const showRunTerminal = state.activePanel !== null && state.runPanelOpen && state.runTerminalOpen;
+    const showCommitDetail = state.activePanel === "git" && !state.runPanelOpen && state.selectedCommitHash;
+
+    if (showRunTerminal) {
+      panel.classList.remove("hidden");
+      resizer.classList.remove("hidden");
+      b2b3.style.display = "none";
+      runTerm.classList.add("active");
+      renderRunTerminal();
+    } else if (showCommitDetail) {
+      panel.classList.remove("hidden");
+      resizer.classList.remove("hidden");
+      runTerm.classList.remove("active");
+      b2b3.style.display = "flex";
+      renderB2B3();
+    } else {
+      panel.classList.add("hidden");
+      resizer.classList.add("hidden");
+      runTerm.classList.remove("active");
+    }
+  }
+
+  function renderB2B3() {
+    const c = commits.find((x) => x.hash === state.selectedCommitHash);
+    if (!c) return;
+
+    $("b2Title").textContent = `变更文件 (${c.files.length})`;
+    $("b2FileList").innerHTML = c.files.map((f) => {
+      const base = f.path.split("/").pop();
+      const sel = state.selectedCommitFilePath === f.path ? "selected" : "";
+      return `
+        <div class="file-row ${sel}" onclick="openDiffForCommit('${c.hash}', '${f.path}', ${f.added}, ${f.deleted})">
+          <span class="file-name">${base}<span class="file-dir">${f.path.split("/").slice(0, -1).join("/")}</span></span>
+          <span class="status-tag st-${f.status}">${f.status}</span>
+        </div>
+      `;
+    }).join("");
+
+    $("b3ShortHash").textContent = c.short;
+    $("b3Content").innerHTML = `
+      <div class="b3-subject">${c.subject}</div>
+      ${c.body ? `<div class="b3-body">${c.body}</div>` : ""}
+      <div class="b3-meta-grid">
+        <div class="b3-meta-row"><span>作者：</span><strong>${c.author}</strong> &lt;${c.email}&gt;</div>
+        <div class="b3-meta-row"><span>时间：</span><span>${c.date}</span></div>
+        <div class="b3-meta-row"><span>Hash：</span><code>${c.hash}</code></div>
+      </div>
+    `;
+  }
+
+  function openDiffForCommit(hash, path, added, deleted) {
+    state.selectedCommitFilePath = path;
+    state.diffTargetPath = path;
+    if (state.terminalOpen) {
+      state.terminalOpen = false;
+      syncBottomRightPanel();
+    }
+    renderB2B3();
+    renderDiffWorkspace(path, added, deleted);
+  }
+
+  // --- Diff & Source Workspace ---
+  document.querySelectorAll("#diffModeControl .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#diffModeControl .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.diffMode = btn.dataset.mode;
+      renderDiffWorkspace(state.diffTargetPath);
+    });
+  });
+
+  function renderDiffWorkspace(filePath, added = 18, deleted = 12) {
+    $("diffFilePath").textContent = filePath;
+    const ext = filePath.split(".").pop();
+    $("diffLangBadge").textContent = ext === "swift" ? "Swift" : ext === "md" ? "Markdown" : "Text";
+    $("diffStatAdd").textContent = `+${added}`;
+    $("diffStatDel").textContent = `-${deleted}`;
+
+    const body = $("diffBody");
+    const leftLines = [
+      { n: 12, t: `<span class="kw">struct</span> <span class="typ">MainView</span>: <span class="typ">View</span> {`, cls: "" },
+      { n: 13, t: `    <span class="kw">@Environment</span>(<span class="typ">AppState</span>.<span class="kw">self</span>) <span class="kw">private var</span> appState`, cls: "" },
+      { n: 14, t: `    <span class="kw">var</span> body: <span class="kw">some</span> <span class="typ">View</span> {`, cls: "" },
+      { n: 15, t: `        <span class="typ">VStack</span>(spacing: <span class="num">0</span>) {`, cls: "del" },
+      { n: 16, t: `            <span class="typ">TopBarView</span>() <span class="cmt">// legacy top toolbar</span>`, cls: "del" },
+      { n: 17, t: `            <span class="typ">Divider</span>()`, cls: "" },
+      { n: 18, t: `            <span class="fn">mainWorkspaceArea</span>`, cls: "" },
+      { n: 19, t: `        }`, cls: "" },
+      { n: 20, t: `    }`, cls: "" },
+      { n: 21, t: `}`, cls: "" }
+    ];
+    const rightLines = [
+      { n: 12, t: `<span class="kw">struct</span> <span class="typ">MainView</span>: <span class="typ">View</span> {`, cls: "" },
+      { n: 13, t: `    <span class="kw">@Environment</span>(<span class="typ">AppState</span>.<span class="kw">self</span>) <span class="kw">private var</span> appState`, cls: "" },
+      { n: 14, t: `    <span class="kw">var</span> body: <span class="kw">some</span> <span class="typ">View</span> {`, cls: "" },
+      { n: 15, t: `        <span class="typ">HStack</span>(spacing: <span class="num">0</span>) {`, cls: "add" },
+      { n: 16, t: `            <span class="typ">ActivityBarView</span>() <span class="cmt">// VS Code left rail</span>`, cls: "add" },
+      { n: 17, t: `            <span class="typ">Divider</span>()`, cls: "" },
+      { n: 18, t: `            <span class="fn">unifiedWorkspaceGrid</span> <span class="cmt">// a1+a2+b1 | Diff+b2+b3</span>`, cls: "add" },
+      { n: 19, t: `        }`, cls: "" },
+      { n: 20, t: `    }`, cls: "" },
+      { n: 21, t: `}`, cls: "" }
+    ];
+
+    if (state.diffMode === "sbs") {
+      const renderPane = (lines, sign) => lines.map((l) => `
+        <div class="code-line ${l.cls}">
+          <span class="gutter-num">${l.n}</span>
+          <span class="gutter-sign">${l.cls ? sign : " "}</span>
+          <span class="code-text">${l.t}</span>
+        </div>
+      `).join("");
+      body.innerHTML = `
+        <div class="sbs-grid">
+          <div class="sbs-pane">${renderPane(leftLines, "−")}</div>
+          <div class="sbs-pane">${renderPane(rightLines, "+")}</div>
+        </div>
+      `;
+    } else if (state.diffMode === "unified") {
+      const merged = [
+        leftLines[0], leftLines[1], leftLines[2],
+        { ...leftLines[3], sign: "−" }, { ...leftLines[4], sign: "−" },
+        { ...rightLines[3], sign: "+" }, { ...rightLines[4], sign: "+" },
+        rightLines[5], { ...rightLines[6], sign: "+" }, rightLines[7], rightLines[8], rightLines[9]
+      ];
+      body.innerHTML = merged.map((l) => `
+        <div class="code-line ${l.cls}">
+          <span class="gutter-num">${l.n}</span>
+          <span class="gutter-sign">${l.sign || " "}</span>
+          <span class="code-text">${l.t}</span>
+        </div>
+      `).join("");
+    } else {
+      body.innerHTML = rightLines.map((l) => `
+        <div class="code-line">
+          <span class="gutter-num">${l.n}</span>
+          <span class="gutter-sign"> </span>
+          <span class="code-text">${l.t}</span>
+        </div>
+      `).join("");
+    }
+  }
+
+  // --- Terminal ---
+  function toggleTerminal(open) {
+    state.terminalOpen = open;
+    syncBottomRightPanel();
+  }
+
+  function renderTerminal() {
+    $("termTabs").innerHTML = terminalTabs.map((t) => `
+      <div class="term-pill ${t.id === state.activeTerminalId ? "active" : ""}" onclick="selectTerminalTab('${t.id}')">
+        <span>›_</span>
+        <span>${t.title}</span>
+      </div>
+    `).join("");
+    const active = terminalTabs.find((t) => t.id === state.activeTerminalId) || terminalTabs[0];
+    $("termBody").innerHTML = active.output.map((line) => `<div>${line}</div>`).join("");
+  }
+
+  function selectTerminalTab(id) {
+    state.activeTerminalId = id;
+    renderTerminal();
+  }
+
+  function addTerminalTab() {
+    const id = "t" + (terminalTabs.length + 1);
+    terminalTabs.push({
+      id,
+      title: `zsh (${terminalTabs.length + 1})`,
+      output: [`<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>`]
+    });
+    state.activeTerminalId = id;
+    renderTerminal();
+  }
+
+  // --- Files / Run / AI Sidebars ---
+  function renderProjectFiles() {
+    $("projectFileTree").innerHTML = projectFiles.map((f) => `
+      <div class="tree-item ${state.diffTargetPath === f.path ? "selected" : ""}" onclick="openSourceFile('${f.path}')">
+        <span style="color:var(--accent);">📄</span>
+        <span class="file-name">${f.name}</span>
+      </div>
+    `).join("");
+  }
+
+  function openSourceFile(path) {
+    state.diffTargetPath = path;
+    state.diffMode = "source";
+    if (state.terminalOpen) {
+      state.terminalOpen = false;
+      syncBottomRightPanel();
+    }
+    document.querySelectorAll("#diffModeControl .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === "source");
+    });
+    renderProjectFiles();
+    renderDiffWorkspace(path, 0, 0);
+  }
+
+  function renderRunConfigs() {
+    $("runConfigList").innerHTML = runConfigs.map((cfg) => `
+      <div class="run-card">
+        <div class="run-card-top">
+          <span class="run-card-title">${cfg.status === "running" ? "● " : ""}${cfg.name}</span>
+          <div style="display:flex; gap:4px;">
+            <button class="btn-primary" style="padding:2px 8px; font-size:11px;" onclick="runTask('${cfg.id}')">▶ 运行</button>
+            ${cfg.status === "running" ? `<button class="btn-secondary" style="padding:2px 8px; font-size:11px;" onclick="stopTask('${cfg.id}')">■</button>` : ""}
+          </div>
+        </div>
+        <div class="run-card-cmd">${cfg.cmd}</div>
+      </div>
+    `).join("");
+  }
+
+  function addRunTerminalTab(title, outputLines, configId = null) {
+    runTerminalSeq += 1;
+    const id = "rt" + runTerminalSeq;
+    const tabTitle = title || `运行终端 #${runTerminalSeq}`;
+    const lines = outputLines || [
+      `<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-out'>已就绪 — 点击左侧运行配置或直接执行命令</span>`,
+      `<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>`
+    ];
+    runTerminalTabs.push({ id, title: tabTitle, configId, output: lines });
+    state.activeRunTerminalId = id;
+    state.runTerminalOpen = true;
+    renderRunTerminal();
+  }
+
+  function selectRunTerminalTab(id) {
+    state.activeRunTerminalId = id;
+    renderRunTerminal();
+  }
+
+  function runTask(id) {
+    runConfigs.forEach((c) => { if (c.id === id) c.status = "running"; });
+    $("btnActivityRun").classList.add("running-dot");
+    state.activeRunConfigId = id;
+    state.runPanelOpen = true;
+    state.runTerminalOpen = true;
+    if (!state.activePanel) {
+      state.activePanel = state.lastPanel || "files";
+    }
+    const cfg = runConfigs.find((c) => c.id === id) || runConfigs[0];
+    addRunTerminalTab(`▶ ${cfg.name}`, [
+      `<span class='term-prompt'>[Run]</span> <span class='term-cmd'>${cfg.cmd}</span>`,
+      `<span class='term-out'>Building for debugging...</span>`,
+      `<span class='term-out'>Build complete! (1.42s) — phys_footprint: 68.4 MB</span>`,
+      `<span class='term-prompt'>▶</span> <span class='term-out'>Running ${cfg.name} (PID 48291)...</span>`
+    ], id);
+    renderRunConfigs();
+    syncSidebarAndActivity();
+    showToast("已在 b2+b3 位置启动运行终端");
+  }
+
+  function stopTask(id) {
+    runConfigs.forEach((c) => { if (c.id === id) c.status = "idle"; });
+    if (!runConfigs.some((c) => c.status === "running")) {
+      $("btnActivityRun").classList.remove("running-dot");
+    }
+    const activeTab = runTerminalTabs.find((t) => t.id === state.activeRunTerminalId);
+    if (activeTab && activeTab.configId === id) {
+      activeTab.output.push(`<span class='term-out'>Process exited with status 0.</span>`);
+    }
+    renderRunConfigs();
+    renderRunTerminal();
+    showToast("已停止运行任务");
+  }
+
+  function stopActiveRunTask() {
+    const activeTab = runTerminalTabs.find((t) => t.id === state.activeRunTerminalId);
+    const targetId = (activeTab && activeTab.configId) || state.activeRunConfigId;
+    if (targetId) {
+      stopTask(targetId);
+    }
+  }
+
+  function closeRunPanel() {
+    state.runPanelOpen = false;
+    state.runTerminalOpen = false;
+    syncSidebarAndActivity();
+  }
+
+  function closeRunTerminal() {
+    state.runTerminalOpen = false;
+    syncBottomRightPanel();
+  }
+
+  function renderRunTerminal() {
+    if (runTerminalTabs.length === 0) {
+      $("runTermTabs").innerHTML = "";
+      $("runTermBody").innerHTML = "";
+      return;
+    }
+    $("runTermTabs").innerHTML = runTerminalTabs.map((t) => `
+      <div class="term-pill ${t.id === state.activeRunTerminalId ? "active" : ""}" onclick="selectRunTerminalTab('${t.id}')">
+        <span>›_</span>
+        <span>${t.title}</span>
+      </div>
+    `).join("");
+    const active = runTerminalTabs.find((t) => t.id === state.activeRunTerminalId) || runTerminalTabs[runTerminalTabs.length - 1];
+    $("runTermBody").innerHTML = active.output.map((line) => `<div>${line}</div>`).join("");
+  }
+
+  function toggleAIScope(btn) {
+    btn.parentElement.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+  }
+
+  function sendAIMessage() {
+    const input = $("aiChatInput");
+    const txt = input.value.trim();
+    if (!txt) return;
+    const wrap = $("aiMessages");
+    wrap.innerHTML += `<div class="ai-msg user">${txt}</div>`;
+    input.value = "";
+    setTimeout(() => {
+      wrap.innerHTML += `<div class="ai-msg bot">收到：已分析当前仓库 <code>${repos[state.activeRepoIdx].name}</code> 的提交与工作区状态，随时可点击上方按钮执行提交或 Cherry-Pick。</div>`;
+      wrap.scrollTop = wrap.scrollHeight;
+    }, 250);
+  }
+
+  // --- Titlebar Controls & Popover Handlers ---
+  $("btnRepoSwitcher").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("branchPopover").classList.remove("open");
+    $("repoPopover").classList.toggle("open");
+    if ($("repoPopover").classList.contains("open")) $("repoSearchInput").focus();
+  });
+
+  $("btnBranchSwitcher").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("repoPopover").classList.remove("open");
+    $("branchPopover").classList.toggle("open");
+    if ($("branchPopover").classList.contains("open")) $("branchSearchInput").focus();
+  });
+
+  $("repoSearchInput").addEventListener("input", (e) => renderRepoPopover(e.target.value));
+  $("branchSearchInput").addEventListener("input", (e) => renderBranchPopover(e.target.value));
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".popover") && !e.target.closest("#btnRepoSwitcher") && !e.target.closest("#btnBranchSwitcher")) {
+      $("repoPopover").classList.remove("open");
+      $("branchPopover").classList.remove("open");
+    }
+  });
+
+  $("btnToggleAnnotations").addEventListener("click", () => {
+    const root = document.documentElement;
+    const isOn = root.getAttribute("data-annotations") === "on";
+    root.setAttribute("data-annotations", isOn ? "off" : "on");
+    $("btnToggleAnnotations").classList.toggle("active", !isOn);
+  });
+
+  $("btnToggleTheme").addEventListener("click", () => {
+    const root = document.documentElement;
+    const isDark = root.getAttribute("data-theme") === "dark";
+    root.setAttribute("data-theme", isDark ? "light" : "dark");
+  });
+
+  function toggleSettings(open) {
+    $("settingsModal").classList.toggle("open", open);
+  }
+
+  // --- Synchronized Resizers ---
+  function setupResizers() {
+    // 1. Left Sidebar Width
+    const vResizer = $("sidebarResizerV");
+    vResizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      vResizer.classList.add("dragging");
+      const onMove = (ev) => {
+        const w = Math.max(240, Math.min(520, ev.clientX - 46));
+        document.documentElement.style.setProperty("--sidebar-width", w + "px");
+      };
+      const onUp = () => {
+        vResizer.classList.remove("dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    // 2. Synchronized Bottom Row Height (b1 & b2+b3 share --bottom-row-height)
+    ["leftResizerH", "rightResizerH"].forEach((id) => {
+      const hResizer = $(id);
+      hResizer.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        hResizer.classList.add("dragging");
+        const onMove = (ev) => {
+          const h = Math.max(150, Math.min(460, window.innerHeight - ev.clientY));
+          document.documentElement.style.setProperty("--bottom-row-height", h + "px");
+        };
+        const onUp = () => {
+          hResizer.classList.remove("dragging");
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    });
+
+    // 3. b2 / b3 Width Splitter
+    const b2b3Resizer = $("b2b3ResizerV");
+    b2b3Resizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      b2b3Resizer.classList.add("dragging");
+      const container = $("b2b3Container");
+      const onMove = (ev) => {
+        const rect = container.getBoundingClientRect();
+        const pct = Math.max(22, Math.min(68, ((ev.clientX - rect.left) / rect.width) * 100));
+        document.documentElement.style.setProperty("--b2-width", pct.toFixed(1) + "%");
+      };
+      const onUp = () => {
+        b2b3Resizer.classList.remove("dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  // --- Init ---
+  renderRepoPopover();
+  renderBranchPopover();
+  renderA1();
+  renderB1();
+  renderProjectFiles();
+  renderRunConfigs();
+  renderDiffWorkspace(state.diffTargetPath);
+  syncBottomRightPanel();
+  setupResizers();
+</script>
+</body>
+</html>

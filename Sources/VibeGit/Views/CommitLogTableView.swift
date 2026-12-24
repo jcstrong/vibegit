@@ -9,6 +9,7 @@ struct CommitLogTableView: NSViewRepresentable {
     var canUndoHeadCommit: Bool = false
     var onSelectCommit: (String) -> Void
     var onUndoHeadCommit: ((CommitEntry) -> Void)?
+    var onCherryPickCommit: ((CommitEntry, Bool) -> Void)?
     var onNearBottom: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -118,6 +119,27 @@ struct CommitLogTableView: NSViewRepresentable {
             copyHash.representedObject = commit.hash
             menu.addItem(copyHash)
 
+            if parent.onCherryPickCommit != nil {
+                menu.addItem(.separator())
+                let cherryPickItem = NSMenuItem(
+                    title: "Cherry-Pick 到当前分支",
+                    action: #selector(cherryPickCommitAction(_:)),
+                    keyEquivalent: ""
+                )
+                cherryPickItem.target = self
+                cherryPickItem.representedObject = commit
+                menu.addItem(cherryPickItem)
+
+                let cherryPickNoCommitItem = NSMenuItem(
+                    title: "Cherry-Pick（仅应用更改，不自动提交）",
+                    action: #selector(cherryPickNoCommitAction(_:)),
+                    keyEquivalent: ""
+                )
+                cherryPickNoCommitItem.target = self
+                cherryPickNoCommitItem.representedObject = commit
+                menu.addItem(cherryPickNoCommitItem)
+            }
+
             if row == 0 && parent.canUndoHeadCommit && parent.onUndoHeadCommit != nil {
                 menu.addItem(.separator())
                 let undoItem = NSMenuItem(
@@ -136,6 +158,16 @@ struct CommitLogTableView: NSViewRepresentable {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(hash, forType: .string)
+        }
+
+        @objc private func cherryPickCommitAction(_ sender: NSMenuItem) {
+            guard let commit = sender.representedObject as? CommitEntry else { return }
+            parent.onCherryPickCommit?(commit, false)
+        }
+
+        @objc private func cherryPickNoCommitAction(_ sender: NSMenuItem) {
+            guard let commit = sender.representedObject as? CommitEntry else { return }
+            parent.onCherryPickCommit?(commit, true)
         }
 
         @objc private func undoHeadCommitAction(_ sender: NSMenuItem) {

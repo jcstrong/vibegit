@@ -333,3 +333,14 @@ struct PerfMetrics: Sendable, Equatable {
     var logDurationMs: Double = 0
     var logCount: Int = 0
 }
+
+enum LogBranchScope: Hashable, Sendable {
+    case currentBranch
+    case allBranches
+    case branch(String)
+}
+
+enum CherryPickOutcome: Equatable, Sendable {
+    case succeeded
+    case conflicts(String)
+}

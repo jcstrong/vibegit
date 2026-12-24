@@ -587,12 +587,29 @@ struct GitRunner: Sendable {
         return changes
     }
 
-    func log(at path: String, limit: Int = 300, skip: Int = 0, grep: String? = nil) async throws -> [CommitEntry] {
+    func log(
+        at path: String,
+        limit: Int = 300,
+        skip: Int = 0,
+        grep: String? = nil,
+        branchScope: LogBranchScope = .currentBranch
+    ) async throws -> [CommitEntry] {
         let format = "%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%b%x1e"
         var args = ["log", "-n", "\(limit)", "--skip=\(skip)", "--format=\(format)"]
         if let query = grep?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
             args.append("--regexp-ignore-case")
             args.append("--grep=\(query)")
+        }
+        switch branchScope {
+        case .currentBranch:
+            break
+        case .allBranches:
+            args.append("--all")
+        case .branch(let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(trimmed)
+            }
         }
 
         let output = try await run(in: path, arguments: args)
@@ -1047,6 +1064,124 @@ struct GitRunner: Sendable {
         let previousMessage = await latestCommitMessage(at: path)
         _ = try await runString(in: path, arguments: ["reset", "--soft", "HEAD~1"])
         return previousMessage
+    }
+
+    // MARK: - Cherry-Pick
+
+    func isCherryPickInProgress(at path: String) async -> Bool {
+        guard let output = try? await run(in: path, arguments: ["rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD"]) else {
+            return false
+        }
+        return output.exitCode == 0
+    }
+
+    func cherryPick(
+        at path: String,
+        commitHash: String,
+        noCommit: Bool = false,
+        mainline: Int? = nil
+    ) async throws -> CherryPickOutcome {
+        let trimmedHash = commitHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHash.isEmpty else {
+            throw GitError.invalidInput("提交 Hash 不能为空")
+        }
+
+        var effectiveMainline = mainline
+        if effectiveMainline == nil,
+           let parentOutput = try? await run(in: path, arguments: ["rev-list", "--parents", "-n", "1", trimmedHash]),
+           parentOutput.exitCode == 0 {
+            let parentLine = String(data: parentOutput.stdout, encoding: .utf8) ?? ""
+            let tokens = parentLine.split(whereSeparator: { $0.isWhitespace })
+            if tokens.count > 2 {
+                effectiveMainline = 1
+            }
+        }
+
+        var args = ["cherry-pick"]
+        if noCommit {
+            args.append("-n")
+        }
+        if let effectiveMainline {
+            args.append(contentsOf: ["-m", "\(effectiveMainline)"])
+        }
+        args.append(trimmedHash)
+
+        let output = try await run(in: path, arguments: args)
+        if output.exitCode == 0 {
+            return .succeeded
+        }
+
+        let errText = String(data: output.stderr, encoding: .utf8) ?? ""
+        let outText = String(data: output.stdout, encoding: .utf8) ?? ""
+        let combined = [outText, errText]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        if await isCherryPickInProgress(at: path) || (noCommit && combined.localizedCaseInsensitiveContains("CONFLICT")) {
+            return .conflicts(errText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? combined : errText)
+        }
+
+        throw GitError.commandFailed(
+            command: "git cherry-pick \(trimmedHash)",
+            code: output.exitCode,
+            stderr: errText
+        )
+    }
+
+    func cherryPickContinue(at path: String) async throws {
+        let unmergedOutput = try await run(in: path, arguments: ["diff", "--name-only", "--diff-filter=U", "-z"])
+        if unmergedOutput.exitCode == 0, !unmergedOutput.stdout.isEmpty {
+            let rawPaths = unmergedOutput.stdout
+                .split(separator: 0, omittingEmptySubsequences: true)
+                .compactMap { String(data: $0, encoding: .utf8) }
+
+            var conflictedFiles: [String] = []
+            var existingResolvedFiles: [String] = []
+            var deletedResolvedFiles: [String] = []
+            let repoURL = URL(fileURLWithPath: path)
+
+            for relativePath in rawPaths {
+                let fileURL = repoURL.appendingPathComponent(relativePath)
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    if let content = try? String(contentsOf: fileURL, encoding: .utf8),
+                       Self.containsConflictMarkers(content) {
+                        conflictedFiles.append(relativePath)
+                    } else {
+                        existingResolvedFiles.append(relativePath)
+                    }
+                } else {
+                    deletedResolvedFiles.append(relativePath)
+                }
+            }
+
+            if !conflictedFiles.isEmpty {
+                throw GitError.invalidInput("以下文件仍包含冲突标记，请先解决冲突：\(conflictedFiles.joined(separator: ", "))")
+            }
+
+            if !existingResolvedFiles.isEmpty {
+                _ = try await runString(in: path, arguments: ["add", "--"] + existingResolvedFiles)
+            }
+            if !deletedResolvedFiles.isEmpty {
+                _ = try await runString(in: path, arguments: ["rm", "--"] + deletedResolvedFiles)
+            }
+        }
+
+        _ = try await runString(in: path, arguments: ["-c", "core.editor=true", "cherry-pick", "--continue"])
+    }
+
+    func cherryPickAbort(at path: String) async throws {
+        _ = try await runString(in: path, arguments: ["cherry-pick", "--abort"])
+    }
+
+    private static func containsConflictMarkers(_ content: String) -> Bool {
+        for line in content.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : String(line)
+            if trimmed.hasPrefix("<<<<<<<") || trimmed == "=======" || trimmed.hasPrefix(">>>>>>>") {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Remotes & Controlled AI Command Execution

@@ -1854,6 +1854,357 @@ struct VibeGitTests {
         #expect(chineseMatches.contains(.newTerminalTab))
     }
 
+    @MainActor
+    @Test("AppState auto-falls back to single-column for single-sided files and restores side-by-side on file switch")
+    func diffDisplayModeAutoSingleColumnAndRestore() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-diffmode-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        // Commit 1: base files (modified.txt, to_delete.txt, empty_head.txt)
+        try "line1\nline2\n".write(to: tempDir.appendingPathComponent("modified.txt"), atomically: true, encoding: .utf8)
+        try "old1\nold2\n".write(to: tempDir.appendingPathComponent("to_delete.txt"), atomically: true, encoding: .utf8)
+        try "".write(to: tempDir.appendingPathComponent("empty_head.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        // Commit 2: add commit_added.txt, delete to_delete.txt, modify modified.txt
+        try "added in commit\n".write(to: tempDir.appendingPathComponent("commit_added.txt"), atomically: true, encoding: .utf8)
+        try fm.removeItem(at: tempDir.appendingPathComponent("to_delete.txt"))
+        try "line1\nline2_c2\n".write(to: tempDir.appendingPathComponent("modified.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "-A"], in: repoPath)
+        try runSyncGit(["commit", "-m", "commit2"], in: repoPath)
+        let commit2Hash = try runSyncGitOutput(["rev-parse", "HEAD"], in: repoPath).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Working tree changes:
+        // - modified.txt (.modified with both sides)
+        // - empty_head.txt (.modified but empty in HEAD -> single-sided content)
+        // - untracked.txt (.untracked)
+        // - commit_added.txt (.deleted)
+        try "line1\nline2_working\n".write(to: tempDir.appendingPathComponent("modified.txt"), atomically: true, encoding: .utf8)
+        try "now has content\n".write(to: tempDir.appendingPathComponent("empty_head.txt"), atomically: true, encoding: .utf8)
+        try "brand new\n".write(to: tempDir.appendingPathComponent("untracked.txt"), atomically: true, encoding: .utf8)
+        try fm.removeItem(at: tempDir.appendingPathComponent("commit_added.txt"))
+
+        let appState = AppState()
+        appState.repos = [RepoItem(name: "DiffModeRepo", path: repoPath, branch: "main", dirtyCount: 0, worktrees: [], isWorktree: false)]
+        appState.activeRepoID = repoPath
+        appState.preferredDiffDisplayMode = .sideBySide
+        appState.diffDisplayMode = .sideBySide
+
+        let modWorking = FileChange(path: "modified.txt", status: .modified)
+        let untrackedWorking = FileChange(path: "untracked.txt", status: .untracked)
+        let deletedWorking = FileChange(path: "commit_added.txt", status: .deleted)
+        let emptyHeadWorking = FileChange(path: "empty_head.txt", status: .modified)
+
+        // 1. Working tree files
+        await appState.openWorkingDiff(for: modWorking)
+        #expect(appState.diffDisplayMode == .sideBySide)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+
+        await appState.openWorkingDiff(for: untrackedWorking)
+        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+
+        await appState.openWorkingDiff(for: deletedWorking)
+        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+
+        await appState.openWorkingDiff(for: modWorking)
+        #expect(appState.diffDisplayMode == .sideBySide)
+
+        // 2. Commit files
+        let commitAdded = FileChange(path: "commit_added.txt", status: .added, isChecked: false)
+        let commitDeleted = FileChange(path: "to_delete.txt", status: .deleted, isChecked: false)
+        let commitModified = FileChange(path: "modified.txt", status: .modified, isChecked: false)
+
+        await appState.openCommitDiff(commitHash: commit2Hash, file: commitAdded)
+        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+
+        await appState.openCommitDiff(commitHash: commit2Hash, file: commitDeleted)
+        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+
+        await appState.openCommitDiff(commitHash: commit2Hash, file: commitModified)
+        #expect(appState.diffDisplayMode == .sideBySide)
+
+        // 3. Cross-panel switch: untracked working file -> modified commit file
+        await appState.openWorkingDiff(for: untrackedWorking)
+        #expect(appState.diffDisplayMode == .unified)
+        await appState.openCommitDiff(commitHash: commit2Hash, file: commitModified)
+        #expect(appState.diffDisplayMode == .sideBySide)
+
+        // 4. Content-based single-side fallback (.modified file empty in HEAD)
+        await appState.openWorkingDiff(for: emptyHeadWorking)
+        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.preferredDiffDisplayMode == .sideBySide)
+        await appState.openWorkingDiff(for: modWorking)
+        #expect(appState.diffDisplayMode == .sideBySide)
+
+        // 5. Explicit user preference (.unified) stays .unified on .modified files
+        appState.setUserDiffDisplayMode(.unified)
+        await appState.openWorkingDiff(for: modWorking)
+        #expect(appState.diffDisplayMode == .unified)
+        await appState.openCommitDiff(commitHash: commit2Hash, file: commitModified)
+        #expect(appState.diffDisplayMode == .unified)
+
+        // 6. SideBySideDiffView updates splitView.isHidden when toggling isEditable in .unified mode
+        let diff = DiffParser.buildSideBySide(
+            leftContent: "let a = 1\n",
+            rightContent: "let a = 2\n",
+            unifiedDiff: "@@ -1,1 +1,1 @@\n-let a = 1\n+let a = 2\n"
+        )
+        let hosting = NSHostingView(
+            rootView: SideBySideDiffView(
+                diffResult: diff,
+                filePath: "test.swift",
+                isEditable: true,
+                displayMode: .unified,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 800, height: 500)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        let split = try #require(findViews(of: BalancedDiffSplitView.self, in: hosting).first)
+        #expect(split.isHidden == false)
+
+        hosting.rootView = SideBySideDiffView(
+            diffResult: diff,
+            filePath: "test.swift",
+            isEditable: false,
+            displayMode: .unified,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { _ in }
+        .frame(width: 800, height: 500)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(split.isHidden == true)
+
+        // Switch back to editable .unified
+        hosting.rootView = SideBySideDiffView(
+            diffResult: diff,
+            filePath: "test.swift",
+            isEditable: true,
+            displayMode: .unified,
+            fontSize: XcodeTheme.defaultCodeFontSize,
+            clearToken: 0,
+            scrollTarget: nil
+        ) { _ in }
+        .frame(width: 800, height: 500)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(split.isHidden == false)
+    }
+
+    @MainActor
+    @Test("AppState.confirmUndoLastCommit succeeds even after alert dismissal clears pendingUndoLastCommit")
+    func appStateUndoLastCommitSurvivesAlertDismissal() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-appstate-undo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let fileA = tempDir.appendingPathComponent("a.txt")
+        try "v1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial commit"], in: repoPath)
+
+        try "v2\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "second commit to undo"], in: repoPath)
+
+        let state = AppState()
+        _ = try #require(await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false))
+        let targetCommit = try #require(state.commits.first)
+        #expect(targetCommit.subject == "second commit to undo")
+
+        state.requestUndoLastCommit(targetCommit)
+        // Simulate SwiftUI dismissing the alert synchronously before the confirm Task runs
+        state.cancelUndoLastCommit()
+        #expect(state.pendingUndoLastCommit == nil)
+
+        await state.confirmUndoLastCommit(targetCommit)
+
+        #expect(state.commits.count == 1)
+        #expect(state.commits.first?.subject == "initial commit")
+        #expect(state.commitMessage == "second commit to undo")
+        #expect(state.workingChanges.contains(where: { $0.path == "a.txt" }))
+    }
+
+    @Test("GitRunner.log supports branchScope .branch and .allBranches")
+    func gitRunnerLogBranchScope() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-log-scope-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init", "-b", "main"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let fileA = tempDir.appendingPathComponent("a.txt")
+        try "base\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "base commit"], in: repoPath)
+
+        try runSyncGit(["checkout", "-b", "feature"], in: repoPath)
+        let fileB = tempDir.appendingPathComponent("b.txt")
+        try "feature work\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "b.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "feature commit"], in: repoPath)
+
+        try runSyncGit(["checkout", "main"], in: repoPath)
+
+        let runner = GitRunner()
+        let mainLog = try await runner.log(at: repoPath, branchScope: .currentBranch)
+        #expect(mainLog.map(\.subject) == ["base commit"])
+
+        let featureLog = try await runner.log(at: repoPath, branchScope: .branch("feature"))
+        #expect(featureLog.map(\.subject) == ["feature commit", "base commit"])
+
+        let allLog = try await runner.log(at: repoPath, branchScope: .allBranches)
+        #expect(allLog.map(\.subject).contains("feature commit"))
+        #expect(allLog.map(\.subject).contains("base commit"))
+    }
+
+    @Test("GitRunner.cherryPick handles clean commit, noCommit, conflicts, abort, and continue")
+    func gitRunnerCherryPickLifecycle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-cherrypick-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init", "-b", "main"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let sharedFile = tempDir.appendingPathComponent("shared.txt")
+        try "line1\n".write(to: sharedFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "shared.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "base"], in: repoPath)
+
+        // Create feature branch with a clean commit and a conflicting commit
+        try runSyncGit(["checkout", "-b", "feature"], in: repoPath)
+        let cleanFile = tempDir.appendingPathComponent("clean.txt")
+        try "hello\n".write(to: cleanFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "clean.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "feat: add clean file"], in: repoPath)
+        let cleanHash = try runSyncGitOutput(["rev-parse", "HEAD"], in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try "from feature\n".write(to: sharedFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "shared.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "feat: edit shared on feature"], in: repoPath)
+        let conflictHash = try runSyncGitOutput(["rev-parse", "HEAD"], in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Switch back to main and create a conflicting change on shared.txt
+        try runSyncGit(["checkout", "main"], in: repoPath)
+        try "from main\n".write(to: sharedFile, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "shared.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "main: edit shared"], in: repoPath)
+
+        let runner = GitRunner()
+
+        // 1. Clean cherry-pick with --no-commit
+        let noCommitOutcome = try await runner.cherryPick(at: repoPath, commitHash: cleanHash, noCommit: true)
+        #expect(noCommitOutcome == .succeeded)
+        #expect(await runner.isCherryPickInProgress(at: repoPath) == false)
+        let statusAfterNoCommit = try await runner.status(at: repoPath)
+        #expect(statusAfterNoCommit.contains(where: { $0.path == "clean.txt" }))
+        try runSyncGit(["reset", "--hard", "HEAD"], in: repoPath)
+
+        // 2. Clean cherry-pick creating a commit
+        let cleanOutcome = try await runner.cherryPick(at: repoPath, commitHash: cleanHash)
+        #expect(cleanOutcome == .succeeded)
+        let logAfterClean = try await runner.log(at: repoPath, limit: 5)
+        #expect(logAfterClean.first?.subject == "feat: add clean file")
+
+        // 3. Conflicting cherry-pick -> abort
+        let conflictOutcome1 = try await runner.cherryPick(at: repoPath, commitHash: conflictHash)
+        if case .conflicts = conflictOutcome1 {
+            // Expected
+        } else {
+            Issue.record("Expected conflicts for \(conflictHash)")
+        }
+        #expect(await runner.isCherryPickInProgress(at: repoPath) == true)
+
+        try await runner.cherryPickAbort(at: repoPath)
+        #expect(await runner.isCherryPickInProgress(at: repoPath) == false)
+
+        // 4. Conflicting cherry-pick -> guard unresolved -> resolve -> continue
+        let conflictOutcome2 = try await runner.cherryPick(at: repoPath, commitHash: conflictHash)
+        if case .conflicts = conflictOutcome2 {
+            // Expected
+        } else {
+            Issue.record("Expected conflicts on second cherry-pick")
+        }
+
+        // Continuing while conflict markers remain should fail
+        await #expect(throws: GitError.self) {
+            try await runner.cherryPickContinue(at: repoPath)
+        }
+
+        // Resolve conflict markers and continue (cherryPickContinue stages resolved files)
+        try "resolved content\n".write(to: sharedFile, atomically: true, encoding: .utf8)
+        try await runner.cherryPickContinue(at: repoPath)
+
+        #expect(await runner.isCherryPickInProgress(at: repoPath) == false)
+        let logAfterContinue = try await runner.log(at: repoPath, limit: 5)
+        #expect(logAfterContinue.first?.subject == "feat: edit shared on feature")
+    }
+
+    private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

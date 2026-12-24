@@ -17,6 +17,25 @@ struct LogPanelView: View {
         appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var logBranchScopeTitle: String {
+        switch appState.logBranchScope {
+        case .currentBranch:
+            return "当前分支"
+        case .allBranches:
+            return "所有分支"
+        case .branch(let name):
+            return name
+        }
+    }
+
+    private var localBranches: [BranchInfo] {
+        appState.branches.filter { !$0.isRemote }
+    }
+
+    private var remoteBranches: [BranchInfo] {
+        appState.branches.filter(\.isRemote)
+    }
+
     var body: some View {
         @Bindable var state = appState
 
@@ -24,6 +43,93 @@ struct LogPanelView: View {
             HStack(spacing: 8) {
                 Text("Git 日志")
                     .font(XcodeTheme.panelHeader)
+
+                if appState.activeRepo?.isGitRepo == true {
+                    Menu {
+                        Button {
+                            Task { await appState.setLogBranchScope(.currentBranch) }
+                        } label: {
+                            if appState.logBranchScope == .currentBranch {
+                                Label("当前分支", systemImage: "checkmark")
+                            } else {
+                                Text("当前分支")
+                            }
+                        }
+
+                        Button {
+                            Task { await appState.setLogBranchScope(.allBranches) }
+                        } label: {
+                            if appState.logBranchScope == .allBranches {
+                                Label("所有分支 (--all)", systemImage: "checkmark")
+                            } else {
+                                Text("所有分支 (--all)")
+                            }
+                        }
+
+                        if !localBranches.isEmpty {
+                            Divider()
+                            Section("本地分支") {
+                                ForEach(localBranches) { branch in
+                                    Button {
+                                        Task { await appState.setLogBranchScope(.branch(branch.name)) }
+                                    } label: {
+                                        if appState.logBranchScope == .branch(branch.name) {
+                                            Label(branch.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(branch.name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !remoteBranches.isEmpty {
+                            Divider()
+                            Section("远程分支") {
+                                ForEach(remoteBranches) { branch in
+                                    Button {
+                                        Task { await appState.setLogBranchScope(.branch(branch.name)) }
+                                    } label: {
+                                        if appState.logBranchScope == .branch(branch.name) {
+                                            Label(branch.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(branch.name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.caption2)
+                            Text(logBranchScopeTitle)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .font(.caption)
+                    }
+                    .controlSize(.small)
+                    .menuStyle(.borderedButton)
+                    .frame(maxWidth: 160)
+                    .help("切换查看当前分支、所有分支或指定分支的提交历史（便于跨分支 Cherry-Pick）")
+                    .onAppear {
+                        if appState.branches.isEmpty {
+                            Task { await appState.loadBranches() }
+                        }
+                    }
+
+                    Button {
+                        appState.showCherryPickSheet = true
+                    } label: {
+                        Label("Cherry-Pick", systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(appState.isCherryPicking)
+                    .help("输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支")
+                }
 
                 TextField("筛选提交信息 / 哈希 / 作者...", text: $state.logSearchText)
                     .textFieldStyle(.roundedBorder)
@@ -118,7 +224,7 @@ struct LogPanelView: View {
                         unpushedCommitHashes: appState.unpushedCommitHashes,
                         selectedCommitID: appState.selectedCommitID,
                         selectionSyncToken: appState.selectionSyncToken,
-                        canUndoHeadCommit: isUnfilteredLog,
+                        canUndoHeadCommit: isUnfilteredLog && appState.logBranchScope == .currentBranch,
                         onSelectCommit: { hash in
                             appState.requestNavigationWithUnsavedGuard {
                                 await appState.selectCommit(hash: hash)
@@ -126,6 +232,9 @@ struct LogPanelView: View {
                         },
                         onUndoHeadCommit: { commit in
                             appState.requestUndoLastCommit(commit)
+                        },
+                        onCherryPickCommit: { commit, noCommit in
+                            appState.requestCherryPick(commit, noCommit: noCommit)
                         },
                         onNearBottom: {
                             Task { await appState.loadMoreCommits() }
@@ -231,7 +340,10 @@ struct LogPanelView: View {
                 // Right (27%): Full Multiline Commit Detail
                 CommitDetailView(
                     detail: appState.selectedCommitDetail,
-                    isLoading: appState.isLoadingCommitDetail
+                    isLoading: appState.isLoadingCommitDetail,
+                    onCherryPick: { detail, noCommit in
+                        appState.requestCherryPick(detail: detail, noCommit: noCommit)
+                    }
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

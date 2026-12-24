@@ -51,6 +51,10 @@ struct MainView: View {
             RunConfigurationEditorSheet()
                 .environment(appState)
         }
+        .sheet(isPresented: $state.showCherryPickSheet) {
+            CherryPickSheet(isPresented: $state.showCherryPickSheet)
+                .environment(appState)
+        }
         .alert("当前文件有未保存的修改", isPresented: $state.showUnsavedChangesAlert) {
             Button("保存并继续") {
                 Task { await appState.confirmSaveAndProceed() }
@@ -82,21 +86,20 @@ struct MainView: View {
             isPresented: Binding(
                 get: { appState.pendingDiscardFile != nil },
                 set: { if !$0 { appState.cancelDiscardFile() } }
-            )
-        ) {
+            ),
+            presenting: appState.pendingDiscardFile
+        ) { file in
             Button("确认回滚", role: .destructive) {
-                Task { await appState.confirmDiscardFile() }
+                Task { await appState.confirmDiscardFile(file) }
             }
             Button("取消", role: .cancel) {
                 appState.cancelDiscardFile()
             }
-        } message: {
-            if let file = appState.pendingDiscardFile {
-                if file.status == .untracked || file.status == .added {
-                    Text("文件「\(file.path)」将被移至废纸篓，确定继续吗？")
-                } else {
-                    Text("文件「\(file.path)」将丢弃所有未提交修改并恢复到 HEAD，此操作不可撤销。")
-                }
+        } message: { file in
+            if file.status == .untracked || file.status == .added {
+                Text("文件「\(file.path)」将被移至废纸篓，确定继续吗？")
+            } else {
+                Text("文件「\(file.path)」将丢弃所有未提交修改并恢复到 HEAD，此操作不可撤销。")
             }
         }
         .alert(
@@ -104,18 +107,39 @@ struct MainView: View {
             isPresented: Binding(
                 get: { appState.pendingUndoLastCommit != nil },
                 set: { if !$0 { appState.cancelUndoLastCommit() } }
-            )
-        ) {
+            ),
+            presenting: appState.pendingUndoLastCommit
+        ) { commit in
             Button("撤销提交", role: .destructive) {
-                Task { await appState.confirmUndoLastCommit() }
+                Task { await appState.confirmUndoLastCommit(commit) }
             }
             Button("取消", role: .cancel) {
                 appState.cancelUndoLastCommit()
             }
-        } message: {
-            if let commit = appState.pendingUndoLastCommit {
-                Text("将执行 git reset --soft HEAD~1 撤销「\(commit.subject)」（\(commit.shortHash)），所有改动将保留在工作区，原提交信息会自动回填。")
+        } message: { commit in
+            Text("将执行 git reset --soft HEAD~1 撤销「\(commit.subject)」（\(commit.shortHash)），所有改动将保留在工作区，原提交信息会自动回填。")
+        }
+        .alert(
+            "确认 Cherry-Pick？",
+            isPresented: Binding(
+                get: { appState.pendingCherryPick != nil },
+                set: { if !$0 { appState.cancelCherryPick() } }
+            ),
+            presenting: appState.pendingCherryPick
+        ) { request in
+            Button(request.noCommit ? "应用更改" : "确认 Cherry-Pick") {
+                Task { await appState.confirmCherryPick(request) }
             }
+            Button("取消", role: .cancel) {
+                appState.cancelCherryPick()
+            }
+        } message: { request in
+            let targetBranch = appState.activeRepo?.branch ?? "当前分支"
+            let modeNote = request.noCommit
+                ? "将仅应用更改到工作区/暂存区（--no-commit），不会自动生成提交。"
+                : "将在当前分支「\(targetBranch)」上创建一个新的提交。"
+            let mergeNote = request.isMergeCommit ? "\n该提交为 Merge Commit，将自动使用 -m 1。" : ""
+            Text("将把「\(request.subject)」（\(request.shortHash)）应用到「\(targetBranch)」。\(modeNote)\(mergeNote)")
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appState.handleAppDidBecomeActive()
@@ -261,6 +285,74 @@ struct MainView: View {
         } second: {
             DiffWorkspaceView()
                 .environment(appState)
+        }
+    }
+}
+
+private struct CherryPickSheet: View {
+    @Environment(AppState.self) private var appState
+    @Binding var isPresented: Bool
+
+    @State private var commitInput: String = ""
+    @State private var noCommit: Bool = false
+
+    private var trimmedInput: String {
+        commitInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Cherry-Pick 提交", systemImage: "arrow.triangle.branch")
+                    .font(.headline)
+                Spacer()
+                if let branch = appState.activeRepo?.branch {
+                    Text("目标分支：\(branch)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("提交 Hash 或引用（例如 commit SHA、分支名~1）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("输入 commit hash 或引用...", text: $commitInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .onSubmit {
+                        submit()
+                    }
+            }
+
+            Toggle("仅应用更改，不自动提交 (--no-commit)", isOn: $noCommit)
+                .font(.caption)
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    isPresented = false
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(noCommit ? "应用更改" : "执行 Cherry-Pick") {
+                    submit()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(trimmedInput.isEmpty || appState.isCherryPicking)
+            }
+        }
+        .padding(16)
+        .frame(width: 420)
+    }
+
+    private func submit() {
+        let target = trimmedInput
+        guard !target.isEmpty, !appState.isCherryPicking else { return }
+        isPresented = false
+        Task {
+            _ = await appState.performCherryPick(commitHash: target, noCommit: noCommit)
         }
     }
 }

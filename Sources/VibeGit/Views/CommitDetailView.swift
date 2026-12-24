@@ -4,6 +4,7 @@ import AppKit
 struct CommitDetailView: View {
     let detail: CommitDetail?
     let isLoading: Bool
+    var onCherryPick: ((CommitDetail, Bool) -> Void)? = nil
 
     @State private var copiedToast: String?
 
@@ -46,6 +47,23 @@ struct CommitDetailView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("复制完整多行提交信息")
+
+                    if let onCherryPick {
+                        Menu {
+                            Button("Cherry-Pick 到当前分支") {
+                                onCherryPick(detail, false)
+                            }
+                            Button("仅应用更改（--no-commit）") {
+                                onCherryPick(detail, true)
+                            }
+                        } label: {
+                            Label("Cherry-Pick", systemImage: "arrow.triangle.branch")
+                                .font(XcodeTheme.sidebarSecondary)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("将此提交 Cherry-Pick 到当前分支")
+                    }
                 }
             }
             .padding(.horizontal, 8)

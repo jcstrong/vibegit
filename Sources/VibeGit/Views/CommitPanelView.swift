@@ -60,6 +60,39 @@ struct CommitPanelView: View {
 
             Divider()
 
+            if appState.isCherryPickInProgress {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("Cherry-Pick 冲突处理中")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("继续") {
+                        Task { await appState.continueCherryPick() }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appState.isCherryPicking)
+                    .help("解决冲突后暂存并执行 git cherry-pick --continue")
+
+                    Button("中止") {
+                        Task { await appState.abortCherryPick() }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(appState.isCherryPicking)
+                    .help("执行 git cherry-pick --abort 放弃本次 Cherry-Pick")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12))
+
+                Divider()
+            }
+
             PersistentSplitView(
                 axis: .vertical,
                 autosaveName: "commit.treeComposer",

@@ -83,6 +83,7 @@ final class AppState {
     var isLoadingMoreCommits: Bool = false
     var logSearchText: String = ""
     var isFullHistorySearchActive: Bool = false
+    var logBranchScope: LogBranchScope = .currentBranch
     var selectedCommitID: String?
     var selectedCommitDetail: CommitDetail?
     var isLoadingCommitDetail: Bool = false
@@ -123,12 +124,24 @@ final class AppState {
     var hunkJumpToken: Int = 0
     var hunkJumpOffset: Int = 0
 
+    struct PendingCherryPick: Equatable {
+        let commitHash: String
+        let shortHash: String
+        let subject: String
+        let isMergeCommit: Bool
+        let noCommit: Bool
+    }
+
     // Confirmation alerts
     var showUnsavedChangesAlert: Bool = false
     var selectionSyncToken: Int = 0
     private var pendingUnsavedAction: (() async -> Void)?
     var pendingDiscardFile: FileChange?
     var pendingUndoLastCommit: CommitEntry?
+    var pendingCherryPick: PendingCherryPick?
+    var isCherryPickInProgress: Bool = false
+    var isCherryPicking: Bool = false
+    var showCherryPickSheet: Bool = false
 
     // Missing file alert (e.g. commit file deleted from working tree)
     var missingFileAlertMessage: String?
@@ -1125,6 +1138,7 @@ final class AppState {
         hasMoreCommits = false
         isLoadingMoreCommits = false
         isFullHistorySearchActive = false
+        logBranchScope = .currentBranch
         logSearchText = ""
         selectedCommitID = nil
         selectedCommitDetail = nil
@@ -1132,6 +1146,8 @@ final class AppState {
         commitFiles = []
         branches = []
         lastKnownHeadHash = nil
+        isCherryPickInProgress = false
+        pendingCherryPick = nil
         diffTarget = nil
         diffResult = nil
         editedRightContent = ""
@@ -1260,6 +1276,7 @@ final class AppState {
             async let abTask = git.aheadBehind(at: repoPath)
             async let headTask = git.headHash(at: repoPath)
             async let unpushedTask = git.unpushedCommitHashes(at: repoPath)
+            async let cherryPickTask = git.isCherryPickInProgress(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
             let statusResult = try await git.statusWithGuard(at: repoPath)
@@ -1278,6 +1295,7 @@ final class AppState {
             let ab = await abTask
             let headHash = await headTask
             let unpushed = await unpushedTask
+            let cherryPickInProgress = await cherryPickTask
             let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
 
             let shouldReloadLog = forceReloadLog || (headHash != lastKnownHeadHash) || commits.isEmpty
@@ -1288,7 +1306,8 @@ final class AppState {
                     at: repoPath,
                     limit: Self.logPageSize,
                     skip: 0,
-                    grep: grepQuery
+                    grep: grepQuery,
+                    branchScope: logBranchScope
                 )
                 let logElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
 
@@ -1304,6 +1323,7 @@ final class AppState {
             lastKnownHeadHash = headHash
             workingChanges = freshChanges
             unpushedCommitHashes = unpushed
+            isCherryPickInProgress = cherryPickInProgress
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
@@ -1372,7 +1392,8 @@ final class AppState {
                 at: repoPath,
                 limit: Self.logPageSize,
                 skip: currentCount,
-                grep: grepQuery
+                grep: grepQuery,
+                branchScope: logBranchScope
             )
             guard activeRepoID == repoPath else { return }
             commits.append(contentsOf: nextPage)
@@ -1402,7 +1423,8 @@ final class AppState {
                 at: repoPath,
                 limit: Self.logPageSize,
                 skip: 0,
-                grep: query
+                grep: query,
+                branchScope: logBranchScope
             )
             guard activeRepoID == repoPath else { return }
             commits = results
@@ -1419,6 +1441,15 @@ final class AppState {
         guard isFullHistorySearchActive else { return }
         isFullHistorySearchActive = false
         logSearchText = ""
+        await refreshActiveRepo(forceReloadLog: true)
+    }
+
+    func setLogBranchScope(_ scope: LogBranchScope) async {
+        guard logBranchScope != scope else { return }
+        logBranchScope = scope
+        selectedCommitID = nil
+        selectedCommitDetail = nil
+        commitFiles = []
         await refreshActiveRepo(forceReloadLog: true)
     }
 
@@ -1715,10 +1746,10 @@ final class AppState {
         pendingDiscardFile = file
     }
 
-    func confirmDiscardFile() async {
-        guard let file = pendingDiscardFile else { return }
+    func confirmDiscardFile(_ file: FileChange? = nil) async {
+        guard let targetFile = file ?? pendingDiscardFile else { return }
         pendingDiscardFile = nil
-        await revertFile(file)
+        await revertFile(targetFile)
     }
 
     func cancelDiscardFile() {
@@ -1729,8 +1760,8 @@ final class AppState {
         pendingUndoLastCommit = commit
     }
 
-    func confirmUndoLastCommit() async {
-        guard let repo = activeRepo, pendingUndoLastCommit != nil else { return }
+    func confirmUndoLastCommit(_ commit: CommitEntry? = nil) async {
+        guard let repo = activeRepo, (commit ?? pendingUndoLastCommit) != nil else { return }
         pendingUndoLastCommit = nil
         clearError()
         do {
@@ -1750,6 +1781,127 @@ final class AppState {
 
     func cancelUndoLastCommit() {
         pendingUndoLastCommit = nil
+    }
+
+    // MARK: - Cherry-Pick
+
+    func requestCherryPick(_ commit: CommitEntry, noCommit: Bool = false) {
+        pendingCherryPick = PendingCherryPick(
+            commitHash: commit.hash,
+            shortHash: commit.shortHash,
+            subject: commit.subject,
+            isMergeCommit: commit.parents.count > 1,
+            noCommit: noCommit
+        )
+    }
+
+    func requestCherryPick(detail: CommitDetail, noCommit: Bool = false) {
+        pendingCherryPick = PendingCherryPick(
+            commitHash: detail.hash,
+            shortHash: detail.shortHash,
+            subject: detail.subject,
+            isMergeCommit: detail.parents.count > 1,
+            noCommit: noCommit
+        )
+    }
+
+    func cancelCherryPick() {
+        pendingCherryPick = nil
+    }
+
+    func confirmCherryPick(_ request: PendingCherryPick) async {
+        pendingCherryPick = nil
+        _ = await performCherryPick(
+            commitHash: request.commitHash,
+            shortHash: request.shortHash,
+            subject: request.subject,
+            noCommit: request.noCommit,
+            isMergeCommit: request.isMergeCommit
+        )
+    }
+
+    func performCherryPick(
+        commitHash: String,
+        shortHash: String? = nil,
+        subject: String? = nil,
+        noCommit: Bool = false,
+        isMergeCommit: Bool = false
+    ) async -> Bool {
+        guard let repo = activeRepo, repo.isGitRepo else { return false }
+        let trimmedHash = commitHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHash.isEmpty else {
+            reportError(GitError.invalidInput("提交 Hash 不能为空"), title: "Cherry-Pick 失败")
+            return false
+        }
+
+        isCherryPicking = true
+        defer { isCherryPicking = false }
+        clearError()
+
+        let displayHash = shortHash ?? String(trimmedHash.prefix(7))
+        let displayLabel = subject.map { "「\($0)」（\(displayHash)）" } ?? displayHash
+
+        do {
+            let outcome = try await git.cherryPick(
+                at: repo.path,
+                commitHash: trimmedHash,
+                noCommit: noCommit,
+                mainline: isMergeCommit ? 1 : nil
+            )
+            switch outcome {
+            case .succeeded:
+                statusBanner = noCommit
+                    ? "已将 \(displayLabel) 的更改应用到工作区"
+                    : "已 Cherry-Pick \(displayLabel) 到当前分支"
+                await refreshActiveRepo(forceReloadLog: true)
+                return true
+            case .conflicts(let stderr):
+                await refreshActiveRepo(forceReloadLog: true)
+                let detailText = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = detailText.isEmpty
+                    ? "请在工作区解决冲突文件后，点击左侧「继续」完成 Cherry-Pick，或点击「中止」撤销。"
+                    : "\(detailText)\n\n请在工作区解决冲突文件后，点击左侧「继续」完成 Cherry-Pick，或点击「中止」撤销。"
+                reportError(
+                    GitError.commandFailed(command: "git cherry-pick \(displayHash)", code: 1, stderr: message),
+                    title: "Cherry-Pick 存在冲突"
+                )
+                return false
+            }
+        } catch {
+            reportError(error, title: "Cherry-Pick 失败")
+            await refreshActiveRepo(forceReloadLog: false)
+            return false
+        }
+    }
+
+    func continueCherryPick() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        isCherryPicking = true
+        defer { isCherryPicking = false }
+        clearError()
+        do {
+            try await git.cherryPickContinue(at: repo.path)
+            statusBanner = "已完成 Cherry-Pick"
+            await refreshActiveRepo(forceReloadLog: true)
+        } catch {
+            reportError(error, title: "继续 Cherry-Pick 失败")
+            await refreshActiveRepo(forceReloadLog: false)
+        }
+    }
+
+    func abortCherryPick() async {
+        guard let repo = activeRepo, repo.isGitRepo else { return }
+        isCherryPicking = true
+        defer { isCherryPicking = false }
+        clearError()
+        do {
+            try await git.cherryPickAbort(at: repo.path)
+            statusBanner = "已中止 Cherry-Pick"
+            await refreshActiveRepo(forceReloadLog: true)
+        } catch {
+            reportError(error, title: "中止 Cherry-Pick 失败")
+            await refreshActiveRepo(forceReloadLog: false)
+        }
     }
 
     func revertFile(_ file: FileChange) async {
@@ -1779,6 +1931,34 @@ final class AppState {
 
     // MARK: - Diff & Log Selection
 
+    private func isSingleSideOnly(status: FileChangeStatus) -> Bool {
+        status == .untracked || status == .added || status == .deleted
+    }
+
+    private func isSingleSideOnly(result: DiffSideResult) -> Bool {
+        result.guardReason == nil && (result.leftContent.isEmpty || result.rightContent.isEmpty)
+    }
+
+    private func resolvedDisplayMode(
+        for file: FileChange,
+        isCommitFile: Bool,
+        explicitMode: DiffDisplayMode? = nil
+    ) -> DiffDisplayMode {
+        if let explicitMode {
+            return (file.status == .deleted && explicitMode == .sourceOnly) ? .unified : explicitMode
+        }
+        let baseMode: DiffDisplayMode = (isCommitFile && preferredDiffDisplayMode == .sourceOnly)
+            ? .sideBySide
+            : preferredDiffDisplayMode
+        if isSingleSideOnly(status: file.status) {
+            if baseMode == .sideBySide || (baseMode == .sourceOnly && file.status == .deleted) {
+                return .unified
+            }
+            return baseMode
+        }
+        return baseMode
+    }
+
     func openWorkingDiff(
         for file: FileChange,
         preferredMode: DiffDisplayMode? = nil,
@@ -1788,14 +1968,7 @@ final class AppState {
         let repoPath = repo.path
         diffLoadTask?.cancel()
         diffTarget = .workingFile(file)
-        if let preferredMode {
-            diffDisplayMode = preferredMode
-        } else if file.status == .untracked || file.status == .added || file.status == .deleted {
-            // Pure add/delete files have one empty side; auto-switch to single-column to avoid half-empty screen
-            diffDisplayMode = .unified
-        } else {
-            diffDisplayMode = preferredDiffDisplayMode
-        }
+        diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1810,6 +1983,9 @@ final class AppState {
                 self.diffResult = parsed
                 self.editedRightContent = parsed.rightContent
                 self.hasUnsavedDiffEdits = false
+                if preferredMode == nil && self.diffDisplayMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
+                    self.diffDisplayMode = .unified
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.reportError(error, title: "加载 Diff 失败")
@@ -1883,9 +2059,7 @@ final class AppState {
         let repoPath = repo.path
         diffLoadTask?.cancel()
         diffTarget = .commitFile(commitHash: commitHash, file: file)
-        if diffDisplayMode == .sourceOnly {
-            diffDisplayMode = .sideBySide
-        }
+        diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: true)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1901,6 +2075,9 @@ final class AppState {
                 self.diffResult = parsed
                 self.editedRightContent = parsed.rightContent
                 self.hasUnsavedDiffEdits = false
+                if self.diffDisplayMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
+                    self.diffDisplayMode = .unified
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.reportError(error, title: "加载历史 Diff 失败")

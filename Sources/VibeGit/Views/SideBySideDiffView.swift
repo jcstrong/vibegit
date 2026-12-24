@@ -181,7 +181,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         )
 
         let modeChanged = coordinator.lastDisplayMode != displayMode
-        if modeChanged {
+        let editableModeChanged = coordinator.lastEffectiveEditable != effectiveEditable
+        if modeChanged || editableModeChanged {
             applyDisplayMode(to: coordinator)
         }
 
@@ -313,6 +314,7 @@ struct SideBySideDiffView: NSViewRepresentable {
               let unifiedContainer = coordinator.unifiedContainer else { return }
 
         let effectiveEditable = isEditable && diffResult.guardReason == nil && !diffResult.isTruncatedPreview && !diffResult.isNonUTF8
+        coordinator.lastEffectiveEditable = effectiveEditable
 
         switch displayMode {
         case .sideBySide:
@@ -646,6 +648,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         var lastAppliedResult: DiffSideResult?
         var lastAppliedFilePath: String = ""
         var lastDisplayMode: DiffDisplayMode = .sideBySide
+        var lastEffectiveEditable: Bool?
         var lastFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
         var lastIsDark: Bool = true
         var lastClearToken: Int = -1

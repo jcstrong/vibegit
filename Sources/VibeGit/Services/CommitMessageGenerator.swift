@@ -25,6 +25,9 @@ struct AIConfig: Equatable, Sendable {
         static let language = "vibegit.ai.language"
         static let useConventionalCommits = "vibegit.ai.useConventionalCommits"
         static let customPrompt = "vibegit.ai.customPrompt"
+        static let githubToken = "vibegit.ai.githubToken"
+        static let gitlabToken = "vibegit.ai.gitlabToken"
+        static let gitlabHost = "vibegit.ai.gitlabHost"
     }
 
     var baseURL: String
@@ -33,6 +36,9 @@ struct AIConfig: Equatable, Sendable {
     var language: CommitMessageLanguage
     var useConventionalCommits: Bool
     var customPrompt: String
+    var githubToken: String
+    var gitlabToken: String
+    var gitlabHost: String
 
     init(
         baseURL: String = AIConfig.defaultBaseURL,
@@ -40,7 +46,10 @@ struct AIConfig: Equatable, Sendable {
         apiKey: String = "",
         language: CommitMessageLanguage = .zh,
         useConventionalCommits: Bool = true,
-        customPrompt: String = ""
+        customPrompt: String = "",
+        githubToken: String = "",
+        gitlabToken: String = "",
+        gitlabHost: String = "https://gitlab.com"
     ) {
         self.baseURL = baseURL
         self.model = model
@@ -48,6 +57,25 @@ struct AIConfig: Equatable, Sendable {
         self.language = language
         self.useConventionalCommits = useConventionalCommits
         self.customPrompt = customPrompt
+        self.githubToken = githubToken
+        self.gitlabToken = gitlabToken
+        self.gitlabHost = gitlabHost
+    }
+
+    var effectiveGitHubToken: String {
+        let trimmed = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let env = ProcessInfo.processInfo.environment
+        return (env["GH_TOKEN"] ?? env["GITHUB_TOKEN"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var effectiveGitLabToken: String {
+        let trimmed = gitlabToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let env = ProcessInfo.processInfo.environment
+        return (env["GITLAB_TOKEN"] ?? env["GLAB_TOKEN"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var effectiveAPIKey: String {
@@ -83,13 +111,19 @@ struct AIConfig: Equatable, Sendable {
             useConventionalCommits = true
         }
         let customPrompt = defaults.string(forKey: Keys.customPrompt) ?? ""
+        let githubToken = defaults.string(forKey: Keys.githubToken) ?? ""
+        let gitlabToken = defaults.string(forKey: Keys.gitlabToken) ?? ""
+        let gitlabHost = defaults.string(forKey: Keys.gitlabHost) ?? "https://gitlab.com"
         return AIConfig(
             baseURL: baseURL,
             model: model,
             apiKey: apiKey,
             language: language,
             useConventionalCommits: useConventionalCommits,
-            customPrompt: customPrompt
+            customPrompt: customPrompt,
+            githubToken: githubToken,
+            gitlabToken: gitlabToken,
+            gitlabHost: gitlabHost
         )
     }
 
@@ -100,6 +134,10 @@ struct AIConfig: Equatable, Sendable {
         defaults.set(language.rawValue, forKey: Keys.language)
         defaults.set(useConventionalCommits, forKey: Keys.useConventionalCommits)
         defaults.set(customPrompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.customPrompt)
+        defaults.set(githubToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.githubToken)
+        defaults.set(gitlabToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.gitlabToken)
+        let host = gitlabHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        defaults.set(host.isEmpty ? "https://gitlab.com" : host, forKey: Keys.gitlabHost)
     }
 }
 

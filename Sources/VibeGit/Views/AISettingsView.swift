@@ -11,6 +11,11 @@ struct AISettingsView: View {
     @State private var language: CommitMessageLanguage = .zh
     @State private var useConventionalCommits: Bool = true
     @State private var customPrompt: String = ""
+    @State private var githubToken: String = ""
+    @State private var showGitHubToken: Bool = false
+    @State private var gitlabToken: String = ""
+    @State private var showGitLabToken: Bool = false
+    @State private var gitlabHost: String = "https://gitlab.com"
 
     @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
     @State private var doubleClickExternal: Bool = false
@@ -124,6 +129,61 @@ struct AISettingsView: View {
                         }
                     }
                 }
+
+                Section("远端一键建仓（CLI 优先 + Token 备用）") {
+                    HStack(spacing: 12) {
+                        let ghReady = appState.hostingCapabilities[.github]?.isAuthenticated == true
+                        let glabReady = appState.hostingCapabilities[.gitlab]?.isAuthenticated == true
+                        Label(
+                            ghReady ? "gh CLI 已登录" : "gh CLI 未登录/未安装",
+                            systemImage: ghReady ? "checkmark.circle.fill" : "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(ghReady ? .green : .secondary)
+
+                        Label(
+                            glabReady ? "glab CLI 已登录" : "glab CLI 未登录/未安装",
+                            systemImage: glabReady ? "checkmark.circle.fill" : "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(glabReady ? .green : .secondary)
+                    }
+
+                    HStack {
+                        if showGitHubToken {
+                            TextField("GitHub Token (可选)", text: $githubToken, prompt: Text("ghp_...（未装 gh CLI 时用于 API 建仓）"))
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("GitHub Token (可选)", text: $githubToken, prompt: Text("ghp_...（未装 gh CLI 时用于 API 建仓）"))
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Button {
+                            showGitHubToken.toggle()
+                        } label: {
+                            Image(systemName: showGitHubToken ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+
+                    HStack {
+                        if showGitLabToken {
+                            TextField("GitLab Token (可选)", text: $gitlabToken, prompt: Text("glpat-...（未装 glab CLI 时用于 API 建仓）"))
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("GitLab Token (可选)", text: $gitlabToken, prompt: Text("glpat-...（未装 glab CLI 时用于 API 建仓）"))
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Button {
+                            showGitLabToken.toggle()
+                        } label: {
+                            Image(systemName: showGitLabToken ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+
+                    TextField("GitLab Host", text: $gitlabHost, prompt: Text("https://gitlab.com"))
+                        .textFieldStyle(.roundedBorder)
+                }
             }
             .formStyle(.grouped)
 
@@ -141,7 +201,10 @@ struct AISettingsView: View {
                         apiKey: apiKey,
                         language: language,
                         useConventionalCommits: useConventionalCommits,
-                        customPrompt: customPrompt
+                        customPrompt: customPrompt,
+                        githubToken: githubToken,
+                        gitlabToken: gitlabToken,
+                        gitlabHost: gitlabHost
                     )
                     appState.saveAIConfig(updated)
                     appState.saveExternalEditorSettings(
@@ -166,6 +229,9 @@ struct AISettingsView: View {
             language = current.language
             useConventionalCommits = current.useConventionalCommits
             customPrompt = current.customPrompt
+            githubToken = current.githubToken
+            gitlabToken = current.gitlabToken
+            gitlabHost = current.gitlabHost
 
             selectedEditorID = appState.defaultExternalEditorID
             doubleClickExternal = appState.doubleClickOpensExternal

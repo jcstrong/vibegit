@@ -39,31 +39,76 @@ struct ChangeFileTreeView: View {
     var onOpenWorkingCopy: ((FileChange) -> Void)?
 
     @State private var collapsedDirectoryIDs: Set<String> = []
+    @State private var collapsedGroupIDs: Set<String> = []
     @State private var lastTappedPath: String?
     @State private var lastTapTimestamp: TimeInterval = 0
     @State private var cachedTreeNodes: [ChangeTreeNode] = []
     @State private var cachedSortedFlatFiles: [FileChange] = []
+    @State private var cachedTrackedTreeNodes: [ChangeTreeNode] = []
+    @State private var cachedUntrackedTreeNodes: [ChangeTreeNode] = []
+    @State private var cachedTrackedFlatFiles: [FileChange] = []
+    @State private var cachedUntrackedFlatFiles: [FileChange] = []
 
     private var checkedPathSet: Set<String> {
         Set(files.filter(\.isChecked).map(\.path))
     }
 
-    private func rebuildCaches() {
-        cachedTreeNodes = ChangeFileTree.build(from: files, compactFolders: true)
-        cachedSortedFlatFiles = files.sorted { lhs, rhs in
+    private var trackedFiles: [FileChange] {
+        files.filter { $0.status != .untracked }
+    }
+
+    private var untrackedFiles: [FileChange] {
+        files.filter { $0.status == .untracked }
+    }
+
+    private func sortFlatFiles(_ list: [FileChange]) -> [FileChange] {
+        list.sorted { lhs, rhs in
             let cmp = lhs.fileName.localizedStandardCompare(rhs.fileName)
             if cmp != .orderedSame { return cmp == .orderedAscending }
             return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
         }
     }
 
+    private func rebuildCaches() {
+        if isWorkingTree {
+            let tracked = trackedFiles
+            let untracked = untrackedFiles
+            cachedTrackedTreeNodes = ChangeFileTree.build(from: tracked, compactFolders: true)
+            cachedUntrackedTreeNodes = ChangeFileTree.build(from: untracked, compactFolders: true)
+            cachedTrackedFlatFiles = sortFlatFiles(tracked)
+            cachedUntrackedFlatFiles = sortFlatFiles(untracked)
+        } else {
+            cachedTreeNodes = ChangeFileTree.build(from: files, compactFolders: true)
+            cachedSortedFlatFiles = sortFlatFiles(files)
+        }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 1) {
-                if viewMode == .tree {
-                    ForEach(flattenedVisibleNodes(), id: \.node.id) { item in
+                if isWorkingTree {
+                    if !trackedFiles.isEmpty {
+                        changeGroupSection(
+                            id: "group:tracked",
+                            title: "更改",
+                            groupFiles: trackedFiles,
+                            treeNodes: cachedTrackedTreeNodes,
+                            flatFiles: cachedTrackedFlatFiles
+                        )
+                    }
+                    if !untrackedFiles.isEmpty {
+                        changeGroupSection(
+                            id: "group:untracked",
+                            title: "未进行版本管理的文件",
+                            groupFiles: untrackedFiles,
+                            treeNodes: cachedUntrackedTreeNodes,
+                            flatFiles: cachedUntrackedFlatFiles
+                        )
+                    }
+                } else if viewMode == .tree {
+                    ForEach(flattenedVisibleNodes(from: cachedTreeNodes, groupID: nil, baseDepth: 0), id: \.id) { item in
                         if item.node.isDirectory {
-                            directoryRow(node: item.node, depth: item.depth)
+                            directoryRow(node: item.node, depth: item.depth, collapseKey: item.collapseKey)
                         } else if let file = item.node.file {
                             fileRow(file: file, depth: item.depth, showDirectorySuffix: false)
                         }
@@ -86,23 +131,99 @@ struct ChangeFileTreeView: View {
         }
     }
 
-    private struct VisibleRow {
+    private struct VisibleRow: Identifiable {
+        let id: String
         let node: ChangeTreeNode
         let depth: Int
+        let collapseKey: String
     }
 
-    private func flattenedVisibleNodes() -> [VisibleRow] {
+    private func flattenedVisibleNodes(
+        from nodes: [ChangeTreeNode],
+        groupID: String?,
+        baseDepth: Int
+    ) -> [VisibleRow] {
         var rows: [VisibleRow] = []
-        func walk(_ nodes: [ChangeTreeNode], depth: Int) {
-            for node in nodes {
-                rows.append(VisibleRow(node: node, depth: depth))
-                if node.isDirectory && !collapsedDirectoryIDs.contains(node.id) {
+        func walk(_ list: [ChangeTreeNode], depth: Int) {
+            for node in list {
+                let collapseKey = groupID.map { "\($0)::\(node.id)" } ?? node.id
+                rows.append(VisibleRow(id: collapseKey, node: node, depth: depth, collapseKey: collapseKey))
+                if node.isDirectory && !collapsedDirectoryIDs.contains(collapseKey) {
                     walk(node.children, depth: depth + 1)
                 }
             }
         }
-        walk(cachedTreeNodes, depth: 0)
+        walk(nodes, depth: baseDepth)
         return rows
+    }
+
+    private func groupCheckState(for groupFiles: [FileChange]) -> CheckboxState {
+        let checkedCount = groupFiles.reduce(0) { $0 + ($1.isChecked ? 1 : 0) }
+        if checkedCount == 0 { return .unchecked }
+        if checkedCount == groupFiles.count { return .checked }
+        return .mixed
+    }
+
+    @ViewBuilder
+    private func changeGroupSection(
+        id: String,
+        title: String,
+        groupFiles: [FileChange],
+        treeNodes: [ChangeTreeNode],
+        flatFiles: [FileChange]
+    ) -> some View {
+        let isCollapsed = collapsedGroupIDs.contains(id)
+        let state = groupCheckState(for: groupFiles)
+
+        HStack(spacing: 5) {
+            Button {
+                toggleGroupCollapse(id)
+            } label: {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12, height: 14)
+            }
+            .buttonStyle(.plain)
+
+            TriStateCheckbox(state: state) {
+                let targetChecked = (state != .checked)
+                onSetPathsChecked?(groupFiles.map(\.path), targetChecked)
+            }
+
+            Text(title)
+                .font(XcodeTheme.sidebarFolder)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text("\(groupFiles.count)")
+                .font(XcodeTheme.sidebarSecondary)
+                .foregroundStyle(.tertiary)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            toggleGroupCollapse(id)
+        }
+
+        if !isCollapsed {
+            if viewMode == .tree {
+                ForEach(flattenedVisibleNodes(from: treeNodes, groupID: id, baseDepth: 1)) { item in
+                    if item.node.isDirectory {
+                        directoryRow(node: item.node, depth: item.depth, collapseKey: item.collapseKey)
+                    } else if let file = item.node.file {
+                        fileRow(file: file, depth: item.depth, showDirectorySuffix: false)
+                    }
+                }
+            } else {
+                ForEach(flatFiles) { file in
+                    fileRow(file: file, depth: 1, showDirectorySuffix: true)
+                }
+            }
+        }
     }
 
     private let indentStep: CGFloat = 14
@@ -123,11 +244,11 @@ struct ChangeFileTreeView: View {
     }
 
     @ViewBuilder
-    private func directoryRow(node: ChangeTreeNode, depth: Int) -> some View {
-        let isCollapsed = collapsedDirectoryIDs.contains(node.id)
+    private func directoryRow(node: ChangeTreeNode, depth: Int, collapseKey: String) -> some View {
+        let isCollapsed = collapsedDirectoryIDs.contains(collapseKey)
         HStack(spacing: 5) {
             Button {
-                toggleCollapse(node.id)
+                toggleCollapse(collapseKey)
             } label: {
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
@@ -168,7 +289,7 @@ struct ChangeFileTreeView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            toggleCollapse(node.id)
+            toggleCollapse(collapseKey)
         }
         .help(node.fullPath)
     }
@@ -253,7 +374,17 @@ struct ChangeFileTreeView: View {
         .contextMenu {
             fileContextMenu(for: file)
         }
-        .help(file.oldPath != nil ? "\(file.oldPath!) → \(file.path)" : file.path)
+        .help(fileHelpText(for: file))
+    }
+
+    private func fileHelpText(for file: FileChange) -> String {
+        if let oldPath = file.oldPath {
+            return "\(oldPath) → \(file.path)"
+        }
+        if file.status == .untracked {
+            return "未进行版本管理 · \(file.path)"
+        }
+        return file.path
     }
 
     @ViewBuilder
@@ -374,10 +505,19 @@ struct ChangeFileTreeView: View {
         }
     }
 
+    private func toggleGroupCollapse(_ id: String) {
+        if collapsedGroupIDs.contains(id) {
+            collapsedGroupIDs.remove(id)
+        } else {
+            collapsedGroupIDs.insert(id)
+        }
+    }
+
     private func statusColor(_ status: FileChangeStatus) -> Color {
         switch status {
         case .modified: return .blue
-        case .added, .untracked: return .green
+        case .added: return .green
+        case .untracked: return .brown
         case .deleted: return .red
         case .renamed, .copied: return .orange
         case .unmerged: return .purple

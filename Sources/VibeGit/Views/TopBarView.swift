@@ -168,28 +168,39 @@ struct TopBarView: View {
             }
 
             if let error = appState.errorMessage {
-                Button {
-                    appState.showErrorDetailSheet = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                        Text(error)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text("详情")
-                            .font(.caption2.weight(.semibold))
-                            .underline()
+                HStack(spacing: 5) {
+                    Button {
+                        appState.showErrorDetailSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                            Text(error)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("详情")
+                                .font(.caption2.weight(.semibold))
+                                .underline()
+                        }
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.red.opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.red.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .buttonStyle(.plain)
+                    .help("点击查看完整错误输出 (stderr)")
+
+                    AIGitButton(
+                        title: "AI 解决",
+                        isRunning: appState.isAISessionOperating,
+                        style: .errorAction,
+                        helpText: "点击由 AI 直接修复该报错（若有多种处理路径会弹出单次选项卡片）"
+                    ) {
+                        appState.resolveCurrentErrorWithAI()
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("点击查看完整错误输出 (stderr)")
             }
 
             Spacer()
@@ -243,13 +254,35 @@ struct TopBarView: View {
             .help("显示/隐藏终端底栏 (⌃`)")
 
             Button {
+                appState.toggleAIDrawer()
+            } label: {
+                HStack(spacing: 3) {
+                    if appState.isAISessionOperating {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(appState.showAIDrawer ? Color.accentColor : Color.secondary)
+                    }
+                    if appState.pendingChoiceSessionCount > 0 {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+            .controlSize(.small)
+            .help("显示/隐藏右侧 AI 历史与助手侧边栏 (⌘⇧A)")
+
+            Button {
                 appState.refreshInstalledEditors()
+                Task { await appState.refreshHostingCapabilities() }
                 appState.showAISettingsSheet = true
             } label: {
                 Image(systemName: "gearshape")
             }
             .controlSize(.small)
-            .help("设置（外部编辑器与 AI 提交信息）")
+            .help("设置（外部编辑器与 AI 配置）")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -451,6 +484,15 @@ private struct ErrorDetailSheet: View {
                     .font(.headline)
                     .foregroundStyle(.red)
                 Spacer()
+                AIGitButton(
+                    title: "AI 直接解决",
+                    isRunning: appState.isAISessionOperating,
+                    style: .errorAction,
+                    helpText: "直接交由右侧 AI 助手自动修复或给出选项卡片"
+                ) {
+                    appState.resolveCurrentErrorWithAI()
+                }
+
                 Button {
                     appState.analyzeCurrentError()
                 } label: {
@@ -461,13 +503,13 @@ private struct ErrorDetailSheet: View {
                             Text("取消")
                         }
                     } else {
-                        Label("AI", systemImage: "sparkles")
+                        Text("仅分析原因")
                     }
                 }
                 .font(XcodeTheme.toolbarControl)
                 .controlSize(.small)
                 .buttonStyle(.bordered)
-                .help(appState.isAnalyzingError ? "点击取消分析" : "使用 AI 分析错误原因并提供解决建议")
+                .help(appState.isAnalyzingError ? "点击取消分析" : "仅生成文本原因分析，不执行任何命令")
             }
 
             ScrollView {

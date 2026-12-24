@@ -1068,6 +1068,168 @@ struct VibeGitTests {
         }
     }
 
+    @Test("GitRunner.status defaults tracked changes to checked and untracked files to unchecked")
+    func gitRunnerStatusDefaultsUntrackedUnchecked() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-untracked-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let trackedURL = tempDir.appendingPathComponent("tracked.txt")
+        try "v1\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "tracked.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        try "v2\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        let untrackedURL = tempDir.appendingPathComponent("new_untracked.txt")
+        try "hello\n".write(to: untrackedURL, atomically: true, encoding: .utf8)
+
+        let runner = GitRunner()
+        let changes = try await runner.status(at: repoPath)
+        let tracked = try #require(changes.first { $0.path == "tracked.txt" })
+        let untracked = try #require(changes.first { $0.path == "new_untracked.txt" })
+
+        #expect(tracked.status == .modified)
+        #expect(tracked.isChecked == true)
+        #expect(untracked.status == .untracked)
+        #expect(untracked.isChecked == false)
+    }
+
+    @Test("AIGitAgentService classifies destructive operations, validates args, and downgrades high-risk auto_execute to ask_once")
+    func aiGitAgentSafetyGuardrailsAndParsing() {
+        // Safe operations
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["pull", "--rebase"])) == false)
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "-u", "origin", "main"])) == false)
+        #expect(AIGitAgentService.isDestructiveOperation(.setRemoteAndPush(remoteName: "origin", remoteURL: "https://example.com/a.git")) == false)
+
+        // Destructive operations
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "--force"])) == true)
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "--force-with-lease", "origin", "main"])) == true)
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["reset", "--hard", "HEAD~1"])) == true)
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["clean", "-fd"])) == true)
+        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["branch", "-D", "old"])) == true)
+
+        // Unsafe injection flags rejected
+        #expect(AIGitAgentService.validateGitArguments(["git", "pull", "--rebase"]) == ["pull", "--rebase"])
+        #expect(AIGitAgentService.validateGitArguments(["fetch", "--upload-pack=/tmp/evil"]) == nil)
+        #expect(AIGitAgentService.validateGitArguments(["-c", "core.sshCommand=evil", "fetch"]) == nil)
+        #expect(AIGitAgentService.validateGitArguments(["rm_rf_unknown"]) == nil)
+
+        // Model trying to auto_execute a force-push is downgraded to askOnce confirmation card
+        let rawForceJSON = """
+        ```json
+        {
+          "mode": "auto_execute",
+          "explanation": "Force push local branch",
+          "operations": [
+            { "type": "git", "args": ["push", "--force", "origin", "main"] }
+          ]
+        }
+        ```
+        """
+        let parsed = AIGitAgentService.parseModelDecision(rawForceJSON, defaultRepoName: "demo")
+        let guarded = AIGitAgentService.enforceSafetyGuardrails(parsed)
+        if case let .askOnce(_, prompt) = guarded {
+            #expect(prompt.options.count == 1)
+            #expect(prompt.options[0].isDestructive == true)
+        } else {
+            Issue.record("Expected destructive auto_execute to be downgraded to .askOnce")
+        }
+    }
+
+    @Test("AISessionStore persists summaries & on-demand details, and Push missing-remote error flows end-to-end via option selection")
+    @MainActor
+    func aiPushMissingRemoteChoiceAndSessionHistoryEndToEnd() async throws {
+        let savedKey = "vibegit.savedRepoPaths"
+        let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: savedKey)
+        defer {
+            if let previousSaved {
+                UserDefaults.standard.set(previousSaved, forKey: savedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-ai-e2e-\(UUID().uuidString)")
+        let localRepoDir = tempRoot.appendingPathComponent("my-feature-app")
+        let bareRemoteDir = tempRoot.appendingPathComponent("remote-origin.git")
+        let storeDir = tempRoot.appendingPathComponent("ai_store")
+        for d in [localRepoDir, bareRemoteDir, storeDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // Initialize local repo with 1 commit and NO remote, plus a bare remote repo on disk
+        try runSyncGit(["init"], in: localRepoDir.path)
+        try runSyncGit(["config", "user.name", "Test User"], in: localRepoDir.path)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: localRepoDir.path)
+        try "hello ai\n".write(to: localRepoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "README.md"], in: localRepoDir.path)
+        try runSyncGit(["commit", "-m", "initial commit"], in: localRepoDir.path)
+
+        try runSyncGit(["init", "--bare"], in: bareRemoteDir.path)
+
+        let customStore = AISessionStore(baseDirectory: storeDir)
+        let state = AppState(aiSessionStore: customStore)
+        await state.addRepo(at: localRepoDir.path, selectAfterAdd: true, persist: false)
+
+        // 1. Trigger Push -> fails because no `origin` remote exists
+        await state.pushActiveRepo()
+        #expect(state.errorMessage != nil)
+        #expect(state.errorInfo != nil)
+
+        // 2. Click "AI 解决" -> should immediately produce the single-question 2-option card (Create Remote vs Push to Existing URL)
+        state.resolveCurrentErrorWithAI()
+        await state.waitForActiveAITask()
+
+        #expect(state.showAIDrawer == true)
+        let session = try #require(state.activeAISession)
+        #expect(session.status == .awaitingChoice)
+        let assistantMsg = try #require(session.messages.last { $0.choicePrompt != nil })
+        let prompt = try #require(assistantMsg.choicePrompt)
+        #expect(prompt.options.count == 2)
+        #expect(prompt.options.contains { $0.id == "create_remote_repo" })
+        let bindOption = try #require(prompt.options.first { $0.id == "bind_existing_remote" })
+
+        // 3. Select "推送到指定已有仓库" with bareRemoteDir URL -> binds origin, pushes branch, clears error, marks session resolved
+        state.submitAIChoiceSelection(
+            sessionID: session.id,
+            messageID: assistantMsg.id,
+            option: bindOption,
+            remoteURLInput: bareRemoteDir.path
+        )
+        await state.waitForActiveAITask()
+
+        #expect(state.errorMessage == nil)
+        #expect(state.activeAISession?.status == .resolved)
+
+        // Verify bare remote received the commit and history index is persisted on disk
+        let runner = GitRunner()
+        let remotes = await runner.listRemotes(at: localRepoDir.path)
+        #expect(remotes.contains { $0.name == "origin" && $0.pushURL == bareRemoteDir.path })
+        let bareCommits = try await runner.log(at: bareRemoteDir.path, limit: 10)
+        #expect(bareCommits.count == 1)
+        #expect(bareCommits[0].subject == "initial commit")
+
+        // 4. Collapsing drawer releases activeAISession from memory, and re-opening from history reloads full context
+        let sessionID = session.id
+        state.setAIDrawerVisible(false)
+        #expect(state.activeAISession == nil)
+        #expect(state.aiSessionSummaries.contains { $0.id == sessionID && $0.status == .resolved })
+
+        await state.openAISession(id: sessionID)
+        #expect(state.showAIDrawer == true)
+        #expect(state.activeAISession?.id == sessionID)
+        #expect((state.activeAISession?.messages.count ?? 0) >= 3)
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

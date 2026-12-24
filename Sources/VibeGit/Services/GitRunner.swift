@@ -549,7 +549,7 @@ struct GitRunner: Sendable {
             changes.append(FileChange(
                 path: filePath,
                 status: status,
-                isChecked: true,
+                isChecked: status != .untracked,
                 oldPath: oldPath
             ))
             idx += 1
@@ -1017,5 +1017,174 @@ struct GitRunner: Sendable {
         let previousMessage = await latestCommitMessage(at: path)
         _ = try await runString(in: path, arguments: ["reset", "--soft", "HEAD~1"])
         return previousMessage
+    }
+
+    // MARK: - Remotes & Controlled AI Command Execution
+
+    struct RemoteInfo: Equatable, Hashable, Sendable {
+        let name: String
+        let fetchURL: String
+        let pushURL: String
+    }
+
+    func listRemotes(at path: String) async -> [RemoteInfo] {
+        guard let output = try? await run(in: path, arguments: ["remote", "-v"]),
+              output.exitCode == 0 else {
+            return []
+        }
+        let raw = String(data: output.stdout, encoding: .utf8) ?? ""
+        var fetchMap: [String: String] = [:]
+        var pushMap: [String: String] = [:]
+        var orderedNames: [String] = []
+
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let name = parts[0]
+            let url = parts[1]
+            let kind = parts.count >= 3 ? parts[2] : ""
+            if !orderedNames.contains(name) {
+                orderedNames.append(name)
+            }
+            if kind.contains("push") {
+                pushMap[name] = url
+            } else {
+                fetchMap[name] = url
+            }
+        }
+
+        return orderedNames.map { name in
+            let fetch = fetchMap[name] ?? pushMap[name] ?? ""
+            let push = pushMap[name] ?? fetchMap[name] ?? ""
+            return RemoteInfo(name: name, fetchURL: fetch, pushURL: push)
+        }
+    }
+
+    func upsertRemote(at path: String, name: String, url: String) async throws {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedURL.isEmpty else {
+            throw GitError.invalidInput("远端名称与仓库地址不能为空")
+        }
+        let existing = await listRemotes(at: path)
+        if existing.contains(where: { $0.name == trimmedName }) {
+            _ = try await runString(in: path, arguments: ["remote", "set-url", trimmedName, trimmedURL])
+        } else {
+            _ = try await runString(in: path, arguments: ["remote", "add", trimmedName, trimmedURL])
+        }
+    }
+
+    /// Executes an explicit git argument list (always disabling interactive terminal prompts so AI tasks never hang)
+    /// and returns a structured execution record.
+    func executeRawCommand(at path: String, arguments: [String]) async throws -> AICommandExecutionRecord {
+        guard !arguments.isEmpty else {
+            throw GitError.invalidInput("空的 Git 命令参数")
+        }
+        // Prepend -c core.editor=true so commands like `pull` / `merge` / `rebase --continue` never spawn vim and hang.
+        let safeArgs = ["-c", "core.editor=true"] + arguments
+        let display = "git " + arguments.joined(separator: " ")
+
+        let executable = self.gitExecutable
+        let output: CommandOutput = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.currentDirectoryURL = URL(fileURLWithPath: path)
+                process.arguments = safeArgs
+                var env = ProcessInfo.processInfo.environment
+                env["GIT_TERMINAL_PROMPT"] = "0"
+                env["GIT_EDITOR"] = "true"
+                process.environment = env
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                let group = DispatchGroup()
+                final class DataBox: @unchecked Sendable { var data = Data() }
+                let outBox = DataBox()
+                let errBox = DataBox()
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                group.wait()
+                process.waitUntilExit()
+
+                continuation.resume(returning: CommandOutput(
+                    exitCode: process.terminationStatus,
+                    stdout: outBox.data,
+                    stderr: errBox.data
+                ))
+            }
+        }
+
+        let outStr = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let errStr = (String(data: output.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = [outStr, errStr].filter { !$0.isEmpty }.joined(separator: "\n")
+        return AICommandExecutionRecord(
+            commandDisplay: display,
+            exitCode: output.exitCode,
+            output: combined.isEmpty ? "(执行完成，无输出)" : String(combined.prefix(4000)),
+            succeeded: output.exitCode == 0
+        )
+    }
+
+    /// Collects a compact repository state snapshot for AI diagnosis and follow-up turns.
+    func collectAIDiagnosticSnapshot(at path: String) async -> String {
+        async let branchTask = currentBranch(at: path)
+        async let remotesTask = listRemotes(at: path)
+        async let abTask = aheadBehind(at: path)
+        async let headTask = headHash(at: path)
+        async let statusTask = try? statusWithGuard(at: path, maxUntrackedFiles: 60)
+
+        let branch = await branchTask
+        let remotes = await remotesTask
+        let ab = await abTask
+        let head = await headTask
+        let statusResult = await statusTask
+
+        var lines: [String] = [
+            "Repo directory: \((path as NSString).lastPathComponent)",
+            "Current branch: \(branch)",
+            "HEAD: \(head.map { String($0.prefix(8)) } ?? "unborn (no commits yet)")",
+            "Ahead/Behind upstream: ahead=\(ab.ahead), behind=\(ab.behind)"
+        ]
+
+        if remotes.isEmpty {
+            lines.append("Remotes: (none configured)")
+        } else {
+            let remoteLines = remotes.map { "  - \($0.name): \($0.pushURL)" }.joined(separator: "\n")
+            lines.append("Remotes:\n\(remoteLines)")
+        }
+
+        if let changes = statusResult?.changes {
+            if changes.isEmpty {
+                lines.append("Working tree: clean (0 uncommitted changes)")
+            } else {
+                let sample = changes.prefix(20).map { "  [\($0.status.label)] \($0.path)" }.joined(separator: "\n")
+                let suffix = changes.count > 20 ? "\n  ... (+\(changes.count - 20) more files)" : ""
+                lines.append("Working tree changes (\(changes.count)):\n\(sample)\(suffix)")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }

@@ -160,23 +160,14 @@ struct CommitPanelView: View {
                         .font(XcodeTheme.toolbarControl)
                         .help("修正最近一次提交 (git commit --amend)")
 
-                        Button {
+                        AIGitButton(
+                            title: "AI",
+                            isRunning: appState.isGeneratingCommitMessage,
+                            style: .standard,
+                            helpText: "根据已勾选的变更生成 Git 提交信息"
+                        ) {
                             appState.generateCommitMessage()
-                        } label: {
-                            if appState.isGeneratingCommitMessage {
-                                HStack(spacing: 4) {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                    Text("取消")
-                                }
-                            } else {
-                                Label("AI", systemImage: "sparkles")
-                            }
                         }
-                        .font(XcodeTheme.toolbarControl)
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
-                        .help(appState.isGeneratingCommitMessage ? "点击取消生成" : "根据已勾选的变更生成 Git 提交信息")
                         .disabled(
                             !appState.isGeneratingCommitMessage &&
                             (appState.activeRepo == nil || (!appState.isAmend && checkedCount == 0))

@@ -31,9 +31,13 @@ enum DiffTarget: Equatable {
 final class AppState {
     private let git = GitRunner()
     private let commitMessageGenerator = CommitMessageGenerator()
+    private let aiAgentService = AIGitAgentService()
+    private let remoteHostingService = RemoteHostingService()
+    private let aiSessionStore: AISessionStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
+    private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
     private let showPerfMetricsDefaultsKey = "vibegit.showPerfMetrics"
 
@@ -43,6 +47,7 @@ final class AppState {
     var showRepoSwitcherPopover: Bool = false
     var showBottomPanel: Bool = true
     var activeBottomPanel: BottomPanelMode = .gitLog
+    var showAIDrawer: Bool = false
     var showPerfMetrics: Bool = true
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
@@ -121,6 +126,14 @@ final class AppState {
     private var analyzeErrorTask: Task<Void, Never>?
     var statusBanner: String?
 
+    // AI Git Assistant & History Drawer State (only summaries + active session detail stay in memory)
+    var aiSessionSummaries: [AISessionSummary] = []
+    var activeAISession: AISessionDetail?
+    var showAllReposAIHistory: Bool = false
+    var isAISessionOperating: Bool = false
+    var hostingCapabilities: [RemoteHostingProvider: CLIHostingCapability] = [:]
+    private var aiSessionTask: Task<Void, Never>?
+
     private var memoryTimer: Timer?
     private var lastAutoRefreshTime: Date = .distantPast
     private var suppressFileWatcherUntil: Date = .distantPast
@@ -150,9 +163,13 @@ final class AppState {
         }
     }
 
-    init() {
+    init(aiSessionStore: AISessionStore = AISessionStore()) {
+        self.aiSessionStore = aiSessionStore
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showBottomPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
+        }
+        if UserDefaults.standard.object(forKey: showAIDrawerDefaultsKey) != nil {
+            showAIDrawer = UserDefaults.standard.bool(forKey: showAIDrawerDefaultsKey)
         }
         if UserDefaults.standard.object(forKey: showPerfMetricsDefaultsKey) != nil {
             showPerfMetrics = UserDefaults.standard.bool(forKey: showPerfMetricsDefaultsKey)
@@ -172,6 +189,7 @@ final class AppState {
             startMemoryMonitor()
         }
         Task {
+            await loadAISessionIndexAndCapabilities()
             await loadSavedRepos()
         }
     }
@@ -715,6 +733,10 @@ final class AppState {
         editedRightContent = ""
         hasUnsavedDiffEdits = false
         diffClearToken += 1
+        // Release open AI session detail when switching repositories unless viewing cross-repo history
+        if let openSession = activeAISession, !showAllReposAIHistory, openSession.repoPath != activeRepoID {
+            activeAISession = nil
+        }
     }
 
     func closeDiff() {
@@ -725,6 +747,10 @@ final class AppState {
         editedRightContent = ""
         hasUnsavedDiffEdits = false
         diffClearToken += 1
+        // Release open AI session detail when switching repositories unless viewing cross-repo history
+        if let openSession = activeAISession, !showAllReposAIHistory, openSession.repoPath != activeRepoID {
+            activeAISession = nil
+        }
     }
 
     // MARK: - Refresh Active Repository
@@ -1512,6 +1538,577 @@ final class AppState {
         } catch {
             reportError(error, title: "保存文件失败")
             return false
+        }
+    }
+
+    // MARK: - AI Assistant Drawer, Unified Trigger & Multi-Turn Context
+
+    var visibleAISessionSummaries: [AISessionSummary] {
+        if showAllReposAIHistory {
+            return aiSessionSummaries
+        }
+        guard let repoPath = activeRepo?.path else {
+            return aiSessionSummaries
+        }
+        return aiSessionSummaries.filter { $0.repoPath == repoPath }
+    }
+
+    var pendingChoiceSessionCount: Int {
+        visibleAISessionSummaries.filter { $0.status == .awaitingChoice }.count
+    }
+
+    func loadAISessionIndexAndCapabilities() async {
+        async let indexTask = aiSessionStore.loadIndex()
+        async let capsTask = remoteHostingService.detectAllCapabilities()
+        aiSessionSummaries = await indexTask
+        hostingCapabilities = await capsTask
+    }
+
+    func refreshHostingCapabilities() async {
+        hostingCapabilities = await remoteHostingService.detectAllCapabilities()
+    }
+
+    func toggleAIDrawer() {
+        setAIDrawerVisible(!showAIDrawer)
+    }
+
+    func setAIDrawerVisible(_ visible: Bool) {
+        showAIDrawer = visible
+        UserDefaults.standard.set(visible, forKey: showAIDrawerDefaultsKey)
+        if !visible && !isAISessionOperating {
+            // Release full session message history from RAM when drawer is collapsed
+            activeAISession = nil
+        }
+    }
+
+    func openAISession(id: UUID) async {
+        if let loaded = await aiSessionStore.loadDetail(id: id) {
+            activeAISession = loaded
+            if !showAIDrawer {
+                setAIDrawerVisible(true)
+            }
+        }
+    }
+
+    func closeActiveAISessionToHistory() {
+        activeAISession = nil
+    }
+
+    func deleteAISession(id: UUID) async {
+        if activeAISession?.id == id {
+            activeAISession = nil
+        }
+        if let updated = try? await aiSessionStore.deleteSession(id: id) {
+            aiSessionSummaries = updated
+        }
+    }
+
+    func clearDisplayedAIHistory() async {
+        let targetRepoPath = showAllReposAIHistory ? nil : activeRepo?.path
+        if let open = activeAISession, (targetRepoPath == nil || open.repoPath == targetRepoPath) {
+            activeAISession = nil
+        }
+        if let updated = try? await aiSessionStore.clearSessions(forRepoPath: targetRepoPath) {
+            aiSessionSummaries = updated
+        }
+    }
+
+    func startNewAIChatSession() async {
+        guard let repo = activeRepo else { return }
+        let snapshot = repo.isGitRepo
+            ? await git.collectAIDiagnosticSnapshot(at: repo.path)
+            : "Repo directory: \(repo.name) (Not initialized as a Git repository yet)"
+        let now = Date()
+        let session = AISessionDetail(
+            id: UUID(),
+            repoPath: repo.path,
+            repoName: repo.name,
+            source: .manualChat,
+            title: "Git 助手对话",
+            status: .chat,
+            createdAt: now,
+            updatedAt: now,
+            initialRepoSnapshot: snapshot,
+            messages: []
+        )
+        activeAISession = session
+        if !showAIDrawer {
+            setAIDrawerVisible(true)
+        }
+    }
+
+    func cancelActiveAITask() {
+        aiSessionTask?.cancel()
+        aiSessionTask = nil
+        isAISessionOperating = false
+    }
+
+    func waitForActiveAITask() async {
+        await aiSessionTask?.value
+    }
+
+    /// Convenience entrypoint for resolving the currently displayed top-bar / detail error via AI.
+    func resolveCurrentErrorWithAI() {
+        guard let info = errorInfo else { return }
+        showErrorDetailSheet = false
+        triggerAIAction(.commandError(title: info.title, detail: info.detail))
+    }
+
+    /// Unified entrypoint for all AI buttons across VibeGit (errors, branches, conflicts, commits, hunks).
+    func triggerAIAction(_ source: AIActionSource, customUserInstruction: String? = nil) {
+        if isAISessionOperating {
+            cancelActiveAITask()
+            return
+        }
+        guard let repo = activeRepo else { return }
+
+        isAISessionOperating = true
+        let repoPath = repo.path
+        let repoName = repo.name
+
+        aiSessionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAISessionOperating = false
+                self.aiSessionTask = nil
+            }
+
+            // Collect fresh diagnostics & CLI capabilities concurrently
+            let cachedCaps = self.hostingCapabilities
+            let remoteService = self.remoteHostingService
+            async let snapshotTask = repo.isGitRepo
+                ? self.git.collectAIDiagnosticSnapshot(at: repoPath)
+                : "Folder not initialized as Git repo: \(repoPath)"
+            async let branchTask = repo.isGitRepo ? self.git.currentBranch(at: repoPath) : "unborn"
+            async let remotesTask = repo.isGitRepo ? self.git.listRemotes(at: repoPath) : []
+            async let capsTask: [RemoteHostingProvider: CLIHostingCapability] = cachedCaps.isEmpty
+                ? await remoteService.detectAllCapabilities()
+                : cachedCaps
+
+            let snapshot = await snapshotTask
+            let branch = await branchTask
+            let remotes = await remotesTask
+            let caps = await capsTask
+            self.hostingCapabilities = caps
+
+            let userPromptText = Self.composeInitialUserMessage(for: source, customInstruction: customUserInstruction)
+            let now = Date()
+            var session = AISessionDetail(
+                id: UUID(),
+                repoPath: repoPath,
+                repoName: repoName,
+                source: source,
+                title: source.badgeTitle,
+                status: .running,
+                createdAt: now,
+                updatedAt: now,
+                initialRepoSnapshot: snapshot,
+                messages: [
+                    AISessionMessage(role: .user, content: userPromptText, createdAt: now)
+                ]
+            )
+            await self.persistAISession(session, makeActiveIfVisible: true)
+
+            // 1. Check zero-latency deterministic fast path first (works even before LLM roundtrip)
+            if let fastDecision = AIGitAgentService.deterministicFastDecision(
+                for: source,
+                repoName: repoName,
+                currentBranch: branch,
+                remotes: remotes,
+                capabilities: caps
+            ) {
+                let guarded = AIGitAgentService.enforceSafetyGuardrails(fastDecision)
+                await self.applyAIDecision(guarded, to: &session, isFromErrorTrigger: Self.isErrorSource(source))
+                return
+            }
+
+            // 2. Otherwise consult configured LLM
+            guard self.aiConfig.isReadyForRequest else {
+                self.showAISettingsSheet = true
+                self.statusBanner = "请先配置 AI 接口参数"
+                session.status = .failed
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "尚未配置 AI 接口参数（Base URL / Model / API Key），请在设置完成后重试，或在下方继续提问。"
+                ))
+                await self.persistAISession(session, makeActiveIfVisible: true)
+                return
+            }
+
+            self.statusBanner = "✨ AI 正在诊断并处理..."
+            do {
+                let decision = try await self.aiAgentService.evaluateSessionTurn(
+                    session: session,
+                    latestSnapshot: snapshot,
+                    capabilities: caps,
+                    config: self.aiConfig
+                )
+                try Task.checkCancellation()
+                await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: Self.isErrorSource(source))
+            } catch is CancellationError {
+                self.statusBanner = "已取消 AI 处理"
+            } catch {
+                self.statusBanner = nil
+                session.status = .failed
+                session.updatedAt = Date()
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "AI 请求失败：\(error.localizedDescription)"
+                ))
+                await self.persistAISession(session, makeActiveIfVisible: true)
+                self.activeAISession = session
+                self.setAIDrawerVisible(true)
+            }
+        }
+    }
+
+    /// Sends a follow-up message in the currently open AI session, carrying full prior conversation + latest Git state.
+    func sendFollowUpAIMessage(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isAISessionOperating else { return }
+
+        if !aiConfig.isReadyForRequest {
+            showAISettingsSheet = true
+            statusBanner = "请先配置 AI 接口参数"
+            return
+        }
+
+        isAISessionOperating = true
+        aiSessionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAISessionOperating = false
+                self.aiSessionTask = nil
+            }
+
+            if self.activeAISession == nil {
+                await self.startNewAIChatSession()
+            }
+            guard var session = self.activeAISession else { return }
+
+            if session.messages.isEmpty && session.source == .manualChat {
+                session.title = String(trimmed.prefix(28))
+            }
+            session.messages.append(AISessionMessage(role: .user, content: trimmed))
+            session.status = .running
+            session.updatedAt = Date()
+            await self.persistAISession(session, makeActiveIfVisible: true)
+
+            let latestSnapshot = await self.git.collectAIDiagnosticSnapshot(at: session.repoPath)
+            do {
+                let decision = try await self.aiAgentService.evaluateSessionTurn(
+                    session: session,
+                    latestSnapshot: latestSnapshot,
+                    capabilities: self.hostingCapabilities,
+                    config: self.aiConfig
+                )
+                try Task.checkCancellation()
+                await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: false)
+            } catch is CancellationError {
+                // Cancelled
+            } catch {
+                session.status = .failed
+                session.updatedAt = Date()
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "AI 回复失败：\(error.localizedDescription)"
+                ))
+                await self.persistAISession(session, makeActiveIfVisible: true)
+            }
+        }
+    }
+
+    /// Executes the single-question option chosen by the user (including inline form inputs like new repo name or remote URL).
+    func submitAIChoiceSelection(
+        sessionID: UUID,
+        messageID: UUID,
+        option: AIChoiceOption,
+        repoNameInput: String = "",
+        visibilityInput: RemoteRepoVisibility = .private,
+        providerInput: RemoteHostingProvider = .github,
+        remoteURLInput: String = "",
+        inlineTokenInput: String = ""
+    ) {
+        guard !isAISessionOperating else { return }
+        isAISessionOperating = true
+
+        aiSessionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAISessionOperating = false
+                self.aiSessionTask = nil
+            }
+
+            let loaded: AISessionDetail? = if self.activeAISession?.id == sessionID {
+                self.activeAISession
+            } else {
+                await self.aiSessionStore.loadDetail(id: sessionID)
+            }
+            guard var session = loaded,
+                  let msgIdx = session.messages.firstIndex(where: { $0.id == messageID }) else {
+                return
+            }
+
+            // Build concrete operations from option + user form inputs
+            var operationsToRun: [AIGitOperation] = []
+            switch option.inputKind {
+            case .none:
+                operationsToRun = option.operations
+            case .createRemoteRepo:
+                let finalName = repoNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                operationsToRun = [
+                    .createRemoteAndPush(
+                        provider: providerInput,
+                        repoName: finalName.isEmpty ? session.repoName : finalName,
+                        visibility: visibilityInput,
+                        remoteName: "origin"
+                    )
+                ] + option.operations
+            case let .existingRemoteURL(_, defaultRemoteName):
+                let finalURL = remoteURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !finalURL.isEmpty else {
+                    session.messages.append(AISessionMessage(
+                        role: .assistant,
+                        content: "请先输入有效的远端 Git 仓库地址。"
+                    ))
+                    await self.persistAISession(session, makeActiveIfVisible: true)
+                    return
+                }
+                operationsToRun = [
+                    .setRemoteAndPush(remoteName: defaultRemoteName, remoteURL: finalURL)
+                ] + option.operations
+            }
+
+            session.status = .running
+            session.updatedAt = Date()
+            self.statusBanner = "✨ 正在执行：\(option.title)..."
+            await self.persistAISession(session, makeActiveIfVisible: true)
+
+            let outcome = await self.executeAIOperations(
+                operationsToRun,
+                in: session.repoPath,
+                inlineToken: inlineTokenInput
+            )
+
+            if outcome.allSucceeded {
+                session.messages[msgIdx].choicePrompt?.selectedOptionID = option.id
+                session.messages[msgIdx].choicePrompt?.resolvedSummary = "已执行：\(option.title)"
+                session.messages[msgIdx].executions.append(contentsOf: outcome.records)
+                session.status = .resolved
+                session.updatedAt = Date()
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "已完成「\(option.title)」并刷新仓库状态。"
+                ))
+                // Clear top-bar error if it belonged to this repo, then refresh repo state without wiping the success banner
+                self.clearError()
+                if self.activeRepo?.path == session.repoPath {
+                    await self.refreshActiveRepo(forceReloadLog: true)
+                }
+                self.statusBanner = "✨ AI 已完成：\(option.title)"
+            } else {
+                // Keep option card selectable if user needs to fix token/URL and retry, while logging failure details
+                session.status = .awaitingChoice
+                session.updatedAt = Date()
+                let errDetail = outcome.failureMessage ?? "执行未成功"
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "执行「\(option.title)」时遇到问题：\(errDetail)\n你可以修正参数后重试，或直接在下方继续对话。",
+                    executions: outcome.records
+                ))
+                self.statusBanner = nil
+            }
+
+            await self.persistAISession(session, makeActiveIfVisible: true)
+        }
+    }
+
+    // MARK: - Internal AI Execution Helpers
+
+    private static func isErrorSource(_ source: AIActionSource) -> Bool {
+        if case .commandError = source { return true }
+        return false
+    }
+
+    private static func composeInitialUserMessage(for source: AIActionSource, customInstruction: String?) -> String {
+        let extra = customInstruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let suffix = extra.isEmpty ? "" : "\n\n补充说明：\(extra)"
+        switch source {
+        case let .commandError(title, detail):
+            return "Git 操作报错（\(title)），请直接帮我解决；若有多种处理路径请给我选项确认一次：\n\(detail)\(suffix)"
+        case .manualChat:
+            return extra.isEmpty ? "你好，请帮我看看当前 Git 仓库状态。" : extra
+        case let .conflictFile(path):
+            return "文件 `\(path)` 存在 Git 冲突，请帮我分析并处理。\(suffix)"
+        case let .branchAction(branch):
+            return "请帮我处理分支 `\(branch)` 的同步或变基操作。\(suffix)"
+        case let .commitEntry(hash, subject):
+            return "请针对提交 `\(String(hash.prefix(8)))`（\(subject)）协助处理。\(suffix)"
+        case let .diffHunk(path, summary):
+            return "请针对文件 `\(path)` 的变更块 `\(summary)` 协助处理。\(suffix)"
+        }
+    }
+
+    private func applyAIDecision(
+        _ decision: AIDecisionResult,
+        to session: inout AISessionDetail,
+        isFromErrorTrigger: Bool
+    ) async {
+        switch decision {
+        case let .autoExecute(explanation, operations):
+            self.statusBanner = "✨ AI 正在直接执行修复..."
+            let outcome = await executeAIOperations(operations, in: session.repoPath, inlineToken: nil)
+            session.updatedAt = Date()
+
+            if outcome.allSucceeded {
+                session.status = .resolved
+                let cmdSummary = operations.map(\.displayCommandPreview).joined(separator: " && ")
+                let content = explanation.isEmpty
+                    ? "已自动执行修复：`\(cmdSummary)`"
+                    : "\(explanation)\n\n已自动完成执行。"
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: content,
+                    executions: outcome.records
+                ))
+                await persistAISession(session, makeActiveIfVisible: showAIDrawer)
+
+                if isFromErrorTrigger {
+                    clearError()
+                }
+                if activeRepo?.path == session.repoPath {
+                    await refreshActiveRepo(forceReloadLog: true)
+                }
+                let conciseCmd = operations.first?.displayCommandPreview ?? "修复完成"
+                self.statusBanner = "✨ AI 已解决（\(conciseCmd)）"
+            } else {
+                session.status = .failed
+                let errText = outcome.failureMessage ?? "命令返回非零状态码"
+                session.messages.append(AISessionMessage(
+                    role: .assistant,
+                    content: "\(explanation)\n\n自动执行遇到错误：\(errText)\n你可以在下方继续追问或调整方案。",
+                    executions: outcome.records
+                ))
+                await persistAISession(session, makeActiveIfVisible: true)
+                self.activeAISession = session
+                self.setAIDrawerVisible(true)
+                self.statusBanner = nil
+            }
+
+        case let .askOnce(explanation, prompt):
+            session.status = .awaitingChoice
+            session.updatedAt = Date()
+            session.messages.append(AISessionMessage(
+                role: .assistant,
+                content: explanation,
+                choicePrompt: prompt
+            ))
+            await persistAISession(session, makeActiveIfVisible: true)
+            self.activeAISession = session
+            self.setAIDrawerVisible(true)
+            self.statusBanner = "✨ 请在右侧 AI 面板确认处理选项"
+
+        case let .messageOnly(reply):
+            session.status = .chat
+            session.updatedAt = Date()
+            session.messages.append(AISessionMessage(
+                role: .assistant,
+                content: reply
+            ))
+            await persistAISession(session, makeActiveIfVisible: true)
+            self.activeAISession = session
+            self.setAIDrawerVisible(true)
+            self.statusBanner = nil
+        }
+    }
+
+    private func executeAIOperations(
+        _ operations: [AIGitOperation],
+        in repoPath: String,
+        inlineToken: String?
+    ) async -> (allSucceeded: Bool, records: [AICommandExecutionRecord], failureMessage: String?) {
+        var allRecords: [AICommandExecutionRecord] = []
+
+        for op in operations {
+            do {
+                switch op {
+                case let .git(arguments):
+                    let rec = try await git.executeRawCommand(at: repoPath, arguments: arguments)
+                    allRecords.append(rec)
+                    if !rec.succeeded {
+                        return (false, allRecords, rec.output)
+                    }
+
+                case let .createRemoteAndPush(provider, repoName, visibility, remoteName):
+                    let recs = try await remoteHostingService.createRemoteRepositoryAndPush(
+                        in: repoPath,
+                        provider: provider,
+                        repoName: repoName,
+                        visibility: visibility,
+                        remoteName: remoteName,
+                        inlineToken: inlineToken,
+                        config: aiConfig,
+                        git: git
+                    )
+                    allRecords.append(contentsOf: recs)
+                    // If user typed an inline token that succeeded, optionally persist it into memory/defaults for convenience
+                    let trimmedInline = inlineToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !trimmedInline.isEmpty {
+                        var updatedConfig = aiConfig
+                        switch provider {
+                        case .github where updatedConfig.githubToken.isEmpty:
+                            updatedConfig.githubToken = trimmedInline
+                            saveAIConfig(updatedConfig)
+                        case .gitlab where updatedConfig.gitlabToken.isEmpty:
+                            updatedConfig.gitlabToken = trimmedInline
+                            saveAIConfig(updatedConfig)
+                        default:
+                            break
+                        }
+                    }
+
+                case let .setRemoteAndPush(remoteName, remoteURL):
+                    try await git.upsertRemote(at: repoPath, name: remoteName, url: remoteURL)
+                    allRecords.append(AICommandExecutionRecord(
+                        commandDisplay: "git remote add/set-url \(remoteName) \(remoteURL)",
+                        exitCode: 0,
+                        output: "已关联远端 \(remoteName) -> \(remoteURL)",
+                        succeeded: true
+                    ))
+                    let branch = await git.currentBranch(at: repoPath)
+                    let hasCommit = await git.headHash(at: repoPath) != nil
+                    if hasCommit && branch != "unborn" && !branch.hasPrefix("HEAD (") {
+                        let pushRec = try await git.executeRawCommand(
+                            at: repoPath,
+                            arguments: ["push", "-u", remoteName, branch]
+                        )
+                        allRecords.append(pushRec)
+                        if !pushRec.succeeded {
+                            return (false, allRecords, pushRec.output)
+                        }
+                    }
+                }
+            } catch {
+                let errDesc = error.localizedDescription
+                allRecords.append(AICommandExecutionRecord(
+                    commandDisplay: op.displayCommandPreview,
+                    exitCode: 1,
+                    output: errDesc,
+                    succeeded: false
+                ))
+                return (false, allRecords, errDesc)
+            }
+        }
+
+        return (true, allRecords, nil)
+    }
+
+    private func persistAISession(_ session: AISessionDetail, makeActiveIfVisible: Bool) async {
+        if let summaries = try? await aiSessionStore.saveSession(session) {
+            aiSessionSummaries = summaries
+        }
+        if makeActiveIfVisible || activeAISession?.id == session.id {
+            activeAISession = session
         }
     }
 }

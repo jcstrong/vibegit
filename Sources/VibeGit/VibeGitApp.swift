@@ -93,6 +93,11 @@ struct VibeGitApp: App {
                 }
                 .keyboardShortcut(KeyEquivalent("`"), modifiers: .control)
 
+                Button("切换右侧 AI 助手侧边栏") {
+                    appState.toggleAIDrawer()
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("放大代码字号") {

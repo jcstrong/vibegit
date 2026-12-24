@@ -12,7 +12,7 @@ struct MainView: View {
             TopBarView()
             Divider()
 
-            mainWorkspaceArea
+            outerWorkspaceWithAIDrawer
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlay(
@@ -108,6 +108,35 @@ struct MainView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             appState.handleAppDidResignActive()
+        }
+    }
+
+    @ViewBuilder
+    private var outerWorkspaceWithAIDrawer: some View {
+        if appState.showAIDrawer {
+            PersistentSplitView(
+                axis: .horizontal,
+                autosaveName: "main.aiDrawer",
+                resetToken: appState.layoutResetToken,
+                firstSpec: SplitPaneSpec(
+                    minSize: 620,
+                    defaultSizing: .flexible,
+                    holdingPriority: .defaultLow
+                ),
+                secondSpec: SplitPaneSpec(
+                    minSize: 280,
+                    maxSize: 520,
+                    defaultSizing: .fixed(335),
+                    holdingPriority: .defaultHigh
+                )
+            ) {
+                mainWorkspaceArea
+            } second: {
+                AIAssistantDrawerView()
+                    .environment(appState)
+            }
+        } else {
+            mainWorkspaceArea
         }
     }
 

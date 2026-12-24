@@ -28,10 +28,15 @@ struct TerminalPanelView: View {
                     HStack(spacing: 4) {
                         ForEach(tabs) { tab in
                             TerminalTabPill(
-                                title: tab.title,
+                                tab: tab,
                                 isSelected: tab.id == selectedTab?.id,
                                 onSelect: {
                                     appState.selectTerminalTab(id: tab.id)
+                                },
+                                onStop: {
+                                    if let configID = tab.runConfigID {
+                                        appState.stopRunConfiguration(id: configID)
+                                    }
                                 },
                                 onClose: {
                                     appState.closeTerminalTab(id: tab.id)
@@ -95,9 +100,10 @@ struct TerminalPanelView: View {
 }
 
 private struct TerminalTabPill: View {
-    let title: String
+    let tab: TerminalTab
     let isSelected: Bool
     let onSelect: () -> Void
+    let onStop: () -> Void
     let onClose: () -> Void
 
     @State private var isHovering = false
@@ -106,10 +112,8 @@ private struct TerminalTabPill: View {
         HStack(spacing: 5) {
             Button(action: onSelect) {
                 HStack(spacing: 4) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 10))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    Text(title)
+                    tabIcon
+                    Text(tab.title)
                         .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected ? .primary : .secondary)
                         .lineLimit(1)
@@ -119,6 +123,18 @@ private struct TerminalTabPill: View {
             }
             .buttonStyle(.plain)
 
+            if tab.isRunTab && tab.isRunning && (isHovering || isSelected) {
+                Button(action: onStop) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("停止运行")
+            }
+
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 8.5, weight: .semibold))
@@ -127,7 +143,7 @@ private struct TerminalTabPill: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("关闭终端标签页")
+            .help("关闭标签页")
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
@@ -148,6 +164,29 @@ private struct TerminalTabPill: View {
         )
         .onHover { hovering in
             isHovering = hovering
+        }
+    }
+
+    @ViewBuilder
+    private var tabIcon: some View {
+        if tab.isRunTab {
+            if tab.isRunning {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 7, height: 7)
+            } else if tab.exitCode == 0 {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.green)
+            } else {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(tab.exitCode == nil ? Color.orange : Color.red)
+            }
+        } else {
+            Image(systemName: "terminal")
+                .font(.system(size: 10))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
         }
     }
 }

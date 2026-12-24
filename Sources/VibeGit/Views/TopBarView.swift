@@ -227,6 +227,8 @@ struct TopBarView: View {
                 }
             }
 
+            RunConfigurationBarView()
+
             Button {
                 Task { await appState.refreshActiveRepo(forceReloadLog: true) }
             } label: {

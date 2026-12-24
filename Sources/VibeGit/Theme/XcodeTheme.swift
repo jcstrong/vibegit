@@ -237,4 +237,34 @@ enum XcodeTheme {
     static func diffModifiedInline(isDark: Bool) -> NSColor {
         isDark ? hex(0xD29922, alpha: 0.38) : hex(0xDBAB09, alpha: 0.34)
     }
+
+    // MARK: - Commit Log Pushed / Unpushed Row Backgrounds
+
+    static func logUnpushedRowBackground(isDark: Bool) -> NSColor {
+        isDark ? hex(0xD29922, alpha: 0.16) : hex(0xDBAB09, alpha: 0.14)
+    }
+
+    static func logPushedRowBackground(isDark: Bool) -> NSColor {
+        isDark ? hex(0x2EA043, alpha: 0.07) : hex(0x28A745, alpha: 0.06)
+    }
+
+    static var logUnpushedLegendColor: Color {
+        Color(nsColor: dynamic(
+            name: "xcode.logUnpushedLegend",
+            darkHex: 0xD29922,
+            darkAlpha: 0.55,
+            lightHex: 0xDBAB09,
+            lightAlpha: 0.55
+        ))
+    }
+
+    static var logPushedLegendColor: Color {
+        Color(nsColor: dynamic(
+            name: "xcode.logPushedLegend",
+            darkHex: 0x2EA043,
+            darkAlpha: 0.45,
+            lightHex: 0x28A745,
+            lightAlpha: 0.40
+        ))
+    }
 }

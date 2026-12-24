@@ -53,6 +53,28 @@ struct LogPanelView: View {
 
                 Spacer()
 
+                if !appState.commits.isEmpty {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(XcodeTheme.logUnpushedLegendColor)
+                                .frame(width: 10, height: 10)
+                            Text(appState.unpushedCommitHashes.isEmpty ? "未 Push" : "未 Push (\(appState.unpushedCommitHashes.count))")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(XcodeTheme.logPushedLegendColor)
+                                .frame(width: 10, height: 10)
+                            Text("已 Push")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                }
+
                 Text("\(appState.filteredCommits.count) 条提交")
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.secondary)
@@ -88,6 +110,7 @@ struct LogPanelView: View {
                 VStack(spacing: 0) {
                     CommitLogTableView(
                         commits: appState.filteredCommits,
+                        unpushedCommitHashes: appState.unpushedCommitHashes,
                         selectedCommitID: appState.selectedCommitID,
                         selectionSyncToken: appState.selectionSyncToken,
                         canUndoHeadCommit: isUnfilteredLog,

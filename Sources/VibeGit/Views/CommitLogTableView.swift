@@ -3,6 +3,7 @@ import AppKit
 
 struct CommitLogTableView: NSViewRepresentable {
     let commits: [CommitEntry]
+    let unpushedCommitHashes: Set<String>
     let selectedCommitID: String?
     let selectionSyncToken: Int
     var canUndoHeadCommit: Bool = false
@@ -71,8 +72,10 @@ struct CommitLogTableView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        let needsReload = context.coordinator.commits != commits
+        let needsReload = context.coordinator.commits != commits ||
+            context.coordinator.unpushedCommitHashes != unpushedCommitHashes
         context.coordinator.commits = commits
+        context.coordinator.unpushedCommitHashes = unpushedCommitHashes
 
         guard let tableView = context.coordinator.tableView else { return }
         if needsReload {
@@ -97,6 +100,7 @@ struct CommitLogTableView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSMenuDelegate {
         var parent: CommitLogTableView
         var commits: [CommitEntry] = []
+        var unpushedCommitHashes: Set<String> = []
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
         var isProgrammaticSelection = false
@@ -142,6 +146,7 @@ struct CommitLogTableView: NSViewRepresentable {
         init(_ parent: CommitLogTableView) {
             self.parent = parent
             self.commits = parent.commits
+            self.unpushedCommitHashes = parent.unpushedCommitHashes
         }
 
         deinit {
@@ -177,6 +182,16 @@ struct CommitLogTableView: NSViewRepresentable {
 
         func numberOfRows(in tableView: NSTableView) -> Int {
             commits.count
+        }
+
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            guard row >= 0 && row < commits.count else { return nil }
+            let identifier = NSUserInterfaceItemIdentifier("CommitLogRowView")
+            let rowView = (tableView.makeView(withIdentifier: identifier, owner: nil) as? CommitLogRowView)
+                ?? CommitLogRowView()
+            rowView.identifier = identifier
+            rowView.isUnpushed = unpushedCommitHashes.contains(commits[row].hash)
+            return rowView
         }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -245,5 +260,24 @@ struct CommitLogTableView: NSViewRepresentable {
                 self?.parent.onSelectCommit(hash)
             }
         }
+    }
+}
+
+private final class CommitLogRowView: NSTableRowView {
+    var isUnpushed: Bool = false {
+        didSet {
+            if oldValue != isUnpushed {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+        let color = isUnpushed
+            ? XcodeTheme.logUnpushedRowBackground(isDark: isDark)
+            : XcodeTheme.logPushedRowBackground(isDark: isDark)
+        color.setFill()
+        dirtyRect.fill()
     }
 }

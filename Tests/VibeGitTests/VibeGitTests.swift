@@ -1503,6 +1503,230 @@ struct VibeGitTests {
         #expect(state.isAmend == false)
     }
 
+    @Test("GitRunner.unpushedCommitHashes distinguishes pushed and unpushed commits with and without upstream")
+    func unpushedCommitHashesDistinguishesPushedAndUnpushedCommits() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-unpushed-test-\(UUID().uuidString)")
+        let bareRemote = tempRoot.appendingPathComponent("remote.git")
+        let localRepo = tempRoot.appendingPathComponent("local")
+        try FileManager.default.createDirectory(at: bareRemote, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try runSyncGit(["init", "--bare"], in: bareRemote.path)
+        try runSyncGit(["init"], in: localRepo.path)
+        try runSyncGit(["config", "user.name", "Test User"], in: localRepo.path)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: localRepo.path)
+        try runSyncGit(["remote", "add", "origin", bareRemote.path], in: localRepo.path)
+
+        let fileURL = localRepo.appendingPathComponent("notes.txt")
+        try "v1\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "notes.txt"], in: localRepo.path)
+        try runSyncGit(["commit", "-m", "initial"], in: localRepo.path)
+        try runSyncGit(["push", "-u", "origin", "HEAD"], in: localRepo.path)
+
+        let runner = GitRunner()
+        let afterInitialPush = await runner.unpushedCommitHashes(at: localRepo.path)
+        #expect(afterInitialPush.isEmpty)
+
+        try "v2\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "notes.txt"], in: localRepo.path)
+        try runSyncGit(["commit", "-m", "local 1"], in: localRepo.path)
+        let hash1 = try #require(await runner.headHash(at: localRepo.path))
+
+        try "v3\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "notes.txt"], in: localRepo.path)
+        try runSyncGit(["commit", "-m", "local 2"], in: localRepo.path)
+        let hash2 = try #require(await runner.headHash(at: localRepo.path))
+
+        let unpushedTwo = await runner.unpushedCommitHashes(at: localRepo.path)
+        #expect(unpushedTwo == Set([hash1, hash2]))
+
+        try runSyncGit(["push"], in: localRepo.path)
+        let afterPush = await runner.unpushedCommitHashes(at: localRepo.path)
+        #expect(afterPush.isEmpty)
+
+        // Branch without upstream: should still detect commits not on any remote
+        try runSyncGit(["checkout", "-b", "feat/local"], in: localRepo.path)
+        try "v4\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "notes.txt"], in: localRepo.path)
+        try runSyncGit(["commit", "-m", "feature commit"], in: localRepo.path)
+        let featureHash = try #require(await runner.headHash(at: localRepo.path))
+
+        let branchUnpushed = await runner.unpushedCommitHashes(at: localRepo.path)
+        #expect(branchUnpushed == Set([featureHash]))
+    }
+
+    @Test("ProjectCommandDetector detects Node, SwiftPM, Makefile scripts and preserves manual configs on merge")
+    func projectCommandDetectorAndMerge() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vibegit-detect-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Node + pnpm
+        let nodeDir = tempRoot.appendingPathComponent("node-app")
+        try fm.createDirectory(at: nodeDir, withIntermediateDirectories: true)
+        let pkgJSON = """
+        {
+          "name": "demo",
+          "scripts": {
+            "lint": "eslint .",
+            "build": "vite build",
+            "dev": "vite"
+          }
+        }
+        """
+        try pkgJSON.write(to: nodeDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try "lockfileVersion: '9.0'\n".write(to: nodeDir.appendingPathComponent("pnpm-lock.yaml"), atomically: true, encoding: .utf8)
+
+        let nodeDetected = ProjectCommandDetector.detect(in: nodeDir.path)
+        #expect(nodeDetected.map(\.command) == ["pnpm run dev", "pnpm run build", "pnpm run lint"])
+        #expect(nodeDetected.allSatisfy { $0.source == .detected })
+
+        // 2. SwiftPM executableTarget
+        let swiftDir = tempRoot.appendingPathComponent("swift-app")
+        try fm.createDirectory(at: swiftDir, withIntermediateDirectories: true)
+        let pkgSwift = """
+        // swift-tools-version: 6.0
+        import PackageDescription
+        let package = Package(
+            name: "DemoCLI",
+            targets: [
+                .executableTarget(name: "DemoCLI")
+            ]
+        )
+        """
+        try pkgSwift.write(to: swiftDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+
+        let swiftDetected = ProjectCommandDetector.detect(in: swiftDir.path)
+        #expect(swiftDetected.map(\.command) == ["swift run DemoCLI", "swift build", "swift test"])
+
+        // 3. Makefile & merge preserving manual
+        let makeDir = tempRoot.appendingPathComponent("make-app")
+        try fm.createDirectory(at: makeDir, withIntermediateDirectories: true)
+        let makefile = """
+        .PHONY: all clean
+        clean:
+        \trm -rf build
+        dev:
+        \techo dev
+        test:
+        \techo test
+        """
+        try makefile.write(to: makeDir.appendingPathComponent("Makefile"), atomically: true, encoding: .utf8)
+
+        let makeDetected = ProjectCommandDetector.detect(in: makeDir.path)
+        #expect(makeDetected.map(\.command).prefix(2).elementsEqual(["make dev", "make test"]))
+
+        let manual = RunConfiguration(name: "Custom", command: "make custom", source: .manual)
+        let oldDetected = RunConfiguration(name: "Old", command: "make old", source: .detected)
+        let merged = ProjectCommandDetector.mergeDetected(makeDetected, into: [manual, oldDetected])
+        #expect(merged.contains(where: { $0.id == manual.id }))
+        #expect(!merged.contains(where: { $0.id == oldDetected.id }))
+        #expect(merged.contains(where: { $0.command == "make dev" && $0.source == .detected }))
+    }
+
+    @Test("RunConfigurationStore persists, reloads, and removes per-repo state")
+    func runConfigurationStorePersistence() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-runstore-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let store = RunConfigurationStore(fileURL: tempDir.appendingPathComponent("run-configs.json"))
+        let repoPath = "/tmp/example-repo"
+        let cfg1 = RunConfiguration(
+            name: "Dev Server",
+            command: "npm run dev",
+            workingDirectory: "frontend",
+            environmentVariables: [RunEnvVar(key: "PORT", value: "3000", isEnabled: true)],
+            source: .manual
+        )
+        let cfg2 = RunConfiguration(name: "Test", command: "npm test", source: .detected)
+
+        let state = RepoRunConfigurationState(configurations: [cfg1, cfg2], selectedConfigurationID: cfg2.id)
+        store.saveState(state, for: repoPath)
+
+        let loaded = store.state(for: repoPath)
+        #expect(loaded == state)
+        #expect(loaded?.selectedConfigurationID == cfg2.id)
+        #expect(cfg1.resolvedWorkingDirectory(repoPath: repoPath) == "/tmp/example-repo/frontend")
+        #expect(cfg2.resolvedWorkingDirectory(repoPath: repoPath) == repoPath)
+
+        store.removeState(for: repoPath)
+        #expect(store.state(for: repoPath) == nil)
+    }
+
+    @MainActor
+    @Test("AppState runs and stops RunConfiguration in TerminalPanel without auto-closing run tab")
+    func appStateRunAndStopConfiguration() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-run-e2e-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let store = RunConfigurationStore(fileURL: tempDir.appendingPathComponent("run-configs.json"))
+        let appState = AppState(runConfigStore: store)
+        defer { appState.terminateAllTerminals() }
+
+        let repoPath = tempDir.path
+        let repo = RepoItem(
+            name: "RunTestRepo",
+            path: repoPath,
+            branch: "main",
+            dirtyCount: 0,
+            worktrees: [],
+            isWorktree: false,
+            isGitRepo: false
+        )
+        appState.repos = [repo]
+        appState.activeRepoID = repo.id
+
+        // 1. Short command: completes with exitCode 0 and keeps run tab open
+        let echoConfig = RunConfiguration(
+            name: "Echo Check",
+            command: "echo vibegit-run-ok",
+            source: .manual
+        )
+        appState.saveRunConfigurations([echoConfig], selectedID: echoConfig.id, for: repoPath)
+        appState.runSelectedConfiguration()
+
+        #expect(appState.showBottomPanel == true)
+        #expect(appState.isTerminalVisible == true)
+
+        let tabsAfterStart = appState.terminalManager.tabs(for: repo.id)
+        #expect(tabsAfterStart.count == 1)
+        let echoTab = try #require(tabsAfterStart.first)
+        #expect(echoTab.runConfigID == echoConfig.id)
+
+        // Wait up to 5s for echo process to finish
+        for _ in 0..<100 {
+            if !echoTab.isRunning { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(echoTab.isRunning == false)
+        #expect(echoTab.exitCode == 0)
+        // Run tab must remain open after process exits
+        #expect(appState.terminalManager.tabs(for: repo.id).count == 1)
+
+        // 2. Long-running command: can be stopped manually
+        let sleepConfig = RunConfiguration(
+            name: "Long Task",
+            command: "sleep 30",
+            source: .manual
+        )
+        appState.saveRunConfigurations([echoConfig, sleepConfig], selectedID: sleepConfig.id, for: repoPath)
+        appState.runSelectedConfiguration()
+
+        #expect(appState.isSelectedRunConfigurationRunning == true)
+        #expect(appState.hasAnyRunningRunConfigurationInActiveRepo == true)
+
+        appState.stopSelectedRunConfiguration()
+        #expect(appState.isSelectedRunConfigurationRunning == false)
+        #expect(appState.hasAnyRunningRunConfigurationInActiveRepo == false)
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

@@ -34,6 +34,7 @@ final class AppState {
     private let aiAgentService = AIGitAgentService()
     private let remoteHostingService = RemoteHostingService()
     private let aiSessionStore: AISessionStore
+    private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
@@ -57,6 +58,11 @@ final class AppState {
 
     let terminalManager = TerminalSessionManager()
 
+    // Run Configurations (per repository)
+    var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
+    var selectedRunConfigIDByRepo: [String: UUID] = [:]
+    var showRunConfigEditorSheet: Bool = false
+
     var activeTerminalRepoKey: String { activeRepo?.id ?? "__home__" }
     var activeTerminalWorkingDirectory: String { activeRepo?.path ?? NSHomeDirectory() }
 
@@ -66,6 +72,7 @@ final class AppState {
     // Active repo working state (cleared on repo switch to keep memory minimal)
     var workingChanges: [FileChange] = []
     var commits: [CommitEntry] = []
+    var unpushedCommitHashes: Set<String> = []
     var hasMoreCommits: Bool = false
     var isLoadingMoreCommits: Bool = false
     var logSearchText: String = ""
@@ -169,8 +176,12 @@ final class AppState {
         }
     }
 
-    init(aiSessionStore: AISessionStore = AISessionStore()) {
+    init(
+        aiSessionStore: AISessionStore = AISessionStore(),
+        runConfigStore: RunConfigurationStore = RunConfigurationStore()
+    ) {
         self.aiSessionStore = aiSessionStore
+        self.runConfigStore = runConfigStore
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showBottomPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
@@ -281,6 +292,149 @@ final class AppState {
 
     func terminateAllTerminals() {
         terminalManager.terminateAllSessions()
+    }
+
+    // MARK: - Run Configurations
+
+    var activeRunConfigurations: [RunConfiguration] {
+        guard let repoID = activeRepoID else { return [] }
+        return runConfigurationsByRepo[repoID] ?? []
+    }
+
+    var selectedRunConfiguration: RunConfiguration? {
+        let configs = activeRunConfigurations
+        guard !configs.isEmpty else { return nil }
+        if let repoID = activeRepoID,
+           let selectedID = selectedRunConfigIDByRepo[repoID],
+           let match = configs.first(where: { $0.id == selectedID }) {
+            return match
+        }
+        return configs.first
+    }
+
+    var isSelectedRunConfigurationRunning: Bool {
+        guard let repoID = activeRepoID,
+              let selected = selectedRunConfiguration else {
+            return false
+        }
+        return terminalManager.isRunConfigurationRunning(configID: selected.id, for: repoID)
+    }
+
+    var hasAnyRunningRunConfigurationInActiveRepo: Bool {
+        guard let repoID = activeRepoID else { return false }
+        return terminalManager.hasRunningRunConfiguration(for: repoID)
+    }
+
+    func isRunConfigurationRunning(_ configID: UUID, for repoID: String? = nil) -> Bool {
+        guard let targetID = repoID ?? activeRepoID else { return false }
+        return terminalManager.isRunConfigurationRunning(configID: configID, for: targetID)
+    }
+
+    func hasRunningRunConfiguration(for repoID: String) -> Bool {
+        terminalManager.hasRunningRunConfiguration(for: repoID)
+    }
+
+    func ensureRunConfigurationsLoaded(for repoPath: String) {
+        guard runConfigurationsByRepo[repoPath] == nil else { return }
+        if let saved = runConfigStore.state(for: repoPath) {
+            runConfigurationsByRepo[repoPath] = saved.configurations
+            if let selectedID = saved.selectedConfigurationID,
+               saved.configurations.contains(where: { $0.id == selectedID }) {
+                selectedRunConfigIDByRepo[repoPath] = selectedID
+            } else {
+                selectedRunConfigIDByRepo[repoPath] = saved.configurations.first?.id
+            }
+            return
+        }
+
+        let detected = ProjectCommandDetector.detect(in: repoPath)
+        runConfigurationsByRepo[repoPath] = detected
+        selectedRunConfigIDByRepo[repoPath] = detected.first?.id
+    }
+
+    func selectRunConfiguration(id: UUID) {
+        guard let repoID = activeRepoID else { return }
+        let configs = runConfigurationsByRepo[repoID] ?? []
+        guard configs.contains(where: { $0.id == id }) else { return }
+        selectedRunConfigIDByRepo[repoID] = id
+        runConfigStore.saveState(
+            RepoRunConfigurationState(configurations: configs, selectedConfigurationID: id),
+            for: repoID
+        )
+    }
+
+    func saveRunConfigurations(_ configs: [RunConfiguration], selectedID: UUID?, for repoPath: String) {
+        let resolvedSelectedID: UUID?
+        if let selectedID, configs.contains(where: { $0.id == selectedID }) {
+            resolvedSelectedID = selectedID
+        } else {
+            resolvedSelectedID = configs.first?.id
+        }
+        runConfigurationsByRepo[repoPath] = configs
+        selectedRunConfigIDByRepo[repoPath] = resolvedSelectedID
+        runConfigStore.saveState(
+            RepoRunConfigurationState(configurations: configs, selectedConfigurationID: resolvedSelectedID),
+            for: repoPath
+        )
+    }
+
+    func redetectRunConfigurationsForActiveRepo() {
+        guard let repo = activeRepo else { return }
+        let existing = runConfigurationsByRepo[repo.path] ?? []
+        let detected = ProjectCommandDetector.detect(in: repo.path)
+        let merged = ProjectCommandDetector.mergeDetected(detected, into: existing)
+        let currentSelectedID = selectedRunConfigIDByRepo[repo.path]
+        let nextSelectedID = merged.contains(where: { $0.id == currentSelectedID }) ? currentSelectedID : merged.first?.id
+        saveRunConfigurations(merged, selectedID: nextSelectedID, for: repo.path)
+        statusBanner = detected.isEmpty
+            ? "未检测到常见项目运行命令"
+            : "已检测到 \(detected.count) 个常用运行命令"
+    }
+
+    func runSelectedConfiguration() {
+        guard activeRepo != nil else { return }
+        guard let config = selectedRunConfiguration else {
+            showRunConfigEditorSheet = true
+            return
+        }
+        runConfiguration(config)
+    }
+
+    func runConfiguration(_ config: RunConfiguration) {
+        guard let repo = activeRepo else { return }
+        let trimmedCmd = config.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCmd.isEmpty else {
+            showRunConfigEditorSheet = true
+            return
+        }
+        if selectedRunConfigIDByRepo[repo.path] != config.id {
+            selectRunConfiguration(id: config.id)
+        }
+        activeBottomPanel = .terminal
+        showBottomPanel = true
+        UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        terminalManager.runConfiguration(
+            config,
+            repoPath: repo.path,
+            repoKey: repo.id,
+            fontSize: editorFontSize
+        )
+    }
+
+    func stopSelectedRunConfiguration() {
+        guard let repoID = activeRepoID else { return }
+        if let selected = selectedRunConfiguration,
+           terminalManager.isRunConfigurationRunning(configID: selected.id, for: repoID) {
+            terminalManager.stopRunConfiguration(configID: selected.id, for: repoID)
+            return
+        }
+        if let runningID = terminalManager.runningRunConfigIDs(for: repoID).first {
+            terminalManager.stopRunConfiguration(configID: runningID, for: repoID)
+        }
+    }
+
+    func stopRunConfiguration(id: UUID) {
+        terminalManager.stopRunConfiguration(configID: id, for: activeTerminalRepoKey)
     }
 
     func resetDefaultLayout() {
@@ -657,6 +811,8 @@ final class AppState {
         for removedID in removedIDs {
             terminalManager.closeAllTabs(for: removedID)
             commitDraftsByRepoID.removeValue(forKey: removedID)
+            runConfigurationsByRepo.removeValue(forKey: removedID)
+            selectedRunConfigIDByRepo.removeValue(forKey: removedID)
         }
         repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
@@ -685,6 +841,7 @@ final class AppState {
         clearActiveCaches()
         activeRepoID = id
         restoreCommitDraft(for: id)
+        ensureRunConfigurationsLoaded(for: id)
         if isTerminalVisible {
             terminalManager.ensureInitialTab(
                 for: activeTerminalRepoKey,
@@ -751,6 +908,7 @@ final class AppState {
         isGeneratingCommitMessage = false
         workingChanges = []
         commits = []
+        unpushedCommitHashes = []
         hasMoreCommits = false
         isLoadingMoreCommits = false
         isFullHistorySearchActive = false
@@ -817,6 +975,7 @@ final class AppState {
         do {
             async let branchTask = git.currentBranch(at: repoPath)
             async let abTask = git.aheadBehind(at: repoPath)
+            async let unpushedTask = git.unpushedCommitHashes(at: repoPath)
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
             let statusResult = try await git.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
@@ -830,11 +989,13 @@ final class AppState {
             }
             let branch = await branchTask
             let ab = await abTask
+            let unpushed = await unpushedTask
             let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
 
             guard activeRepoID == repoPath else { return }
 
             workingChanges = freshChanges
+            unpushedCommitHashes = unpushed
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
@@ -885,6 +1046,7 @@ final class AppState {
             async let worktreesTask = git.listWorktrees(at: repoPath)
             async let abTask = git.aheadBehind(at: repoPath)
             async let headTask = git.headHash(at: repoPath)
+            async let unpushedTask = git.unpushedCommitHashes(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
             let statusResult = try await git.statusWithGuard(at: repoPath)
@@ -902,6 +1064,7 @@ final class AppState {
             let worktrees = await worktreesTask
             let ab = await abTask
             let headHash = await headTask
+            let unpushed = await unpushedTask
             let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
 
             let shouldReloadLog = forceReloadLog || (headHash != lastKnownHeadHash) || commits.isEmpty
@@ -927,6 +1090,7 @@ final class AppState {
 
             lastKnownHeadHash = headHash
             workingChanges = freshChanges
+            unpushedCommitHashes = unpushed
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 

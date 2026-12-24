@@ -205,6 +205,13 @@ struct RepoSwitcherPopoverView: View {
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(Color.accentColor)
                     }
+
+                    if appState.hasRunningRunConfiguration(for: repo.id) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                            .help("正在运行项目")
+                    }
                 }
 
                 Text(repo.branch)

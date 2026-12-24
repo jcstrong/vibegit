@@ -77,6 +77,28 @@ struct VibeGitApp: App {
                 .keyboardShortcut(.upArrow, modifiers: .option)
             }
 
+            CommandMenu("运行") {
+                Button("运行 / 重新运行当前配置") {
+                    appState.runSelectedConfiguration()
+                }
+                .keyboardShortcut("r", modifiers: .control)
+                .disabled(appState.activeRepo == nil)
+
+                Button("停止运行") {
+                    appState.stopSelectedRunConfiguration()
+                }
+                .keyboardShortcut("r", modifiers: [.control, .shift])
+                .disabled(!appState.hasAnyRunningRunConfigurationInActiveRepo)
+
+                Divider()
+
+                Button("编辑运行配置...") {
+                    appState.showRunConfigEditorSheet = true
+                }
+                .keyboardShortcut("r", modifiers: [.control, .option])
+                .disabled(appState.activeRepo == nil)
+            }
+
             CommandMenu("视图") {
                 Button("快速切换仓库") {
                     appState.toggleRepoSwitcherPopover()

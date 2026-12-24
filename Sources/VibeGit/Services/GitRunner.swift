@@ -330,6 +330,36 @@ struct GitRunner: Sendable {
         return AheadBehind(ahead: ahead, behind: behind)
     }
 
+    func unpushedCommitHashes(at path: String, maxUntrackedCount: Int = 1000) async -> Set<String> {
+        if let output = try? await run(
+            in: path,
+            arguments: ["rev-list", "@{upstream}..HEAD"]
+        ), output.exitCode == 0 {
+            return parseCommitHashSet(from: output.stdout)
+        }
+
+        if let output = try? await run(
+            in: path,
+            arguments: ["rev-list", "--max-count=\(maxUntrackedCount)", "HEAD", "--not", "--remotes"]
+        ), output.exitCode == 0 {
+            return parseCommitHashSet(from: output.stdout)
+        }
+
+        return []
+    }
+
+    private func parseCommitHashSet(from data: Data) -> Set<String> {
+        let raw = String(data: data, encoding: .utf8) ?? ""
+        var hashes = Set<String>()
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                hashes.insert(trimmed)
+            }
+        }
+        return hashes
+    }
+
     func listBranches(at path: String) async -> [BranchInfo] {
         guard let output = try? await run(
             in: path,

@@ -4,31 +4,53 @@ import Observation
 import SwiftTerm
 import Darwin
 
+enum TerminalTabKind: Equatable {
+    case shell
+    case run(configID: UUID, configName: String)
+}
+
 @MainActor
 @Observable
 final class TerminalTab: Identifiable {
     let id: UUID
     let repoKey: String
     let workingDirectory: String
+    let kind: TerminalTabKind
     var title: String
     var isRunning: Bool
+    var exitCode: Int32?
     let terminalView: LocalProcessTerminalView
 
     fileprivate var isClosing = false
     fileprivate var delegateProxy: TerminalTabDelegateProxy?
 
+    var runConfigID: UUID? {
+        if case let .run(configID, _) = kind {
+            return configID
+        }
+        return nil
+    }
+
+    var isRunTab: Bool {
+        if case .run = kind { return true }
+        return false
+    }
+
     init(
         id: UUID = UUID(),
         repoKey: String,
         workingDirectory: String,
+        kind: TerminalTabKind = .shell,
         title: String,
         terminalView: LocalProcessTerminalView
     ) {
         self.id = id
         self.repoKey = repoKey
         self.workingDirectory = workingDirectory
+        self.kind = kind
         self.title = title
         self.isRunning = true
+        self.exitCode = nil
         self.terminalView = terminalView
     }
 }
@@ -46,7 +68,7 @@ fileprivate final class TerminalTabDelegateProxy: LocalProcessTerminalViewDelega
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        guard let tab else { return }
+        guard let tab, !tab.isRunTab else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         tab.title = trimmed
@@ -57,8 +79,9 @@ fileprivate final class TerminalTabDelegateProxy: LocalProcessTerminalViewDelega
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         guard let tab, let manager else { return }
         tab.isRunning = false
+        tab.exitCode = exitCode
         guard !tab.isClosing else { return }
-        manager.handleProcessTerminated(repoKey: tab.repoKey, tabID: tab.id)
+        manager.handleProcessTerminated(repoKey: tab.repoKey, tabID: tab.id, exitCode: exitCode)
     }
 }
 
@@ -134,6 +157,102 @@ final class TerminalSessionManager {
         return tab
     }
 
+    @discardableResult
+    func runConfiguration(
+        _ config: RunConfiguration,
+        repoPath: String,
+        repoKey: String,
+        fontSize: CGFloat
+    ) -> TerminalTab {
+        let shellPath = resolveLoginShell()
+        let shellName = URL(fileURLWithPath: shellPath).lastPathComponent
+        let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+
+        let terminalView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 240))
+        terminalView.changeScrollback(Self.maxScrollbackLines)
+        applyAppearance(to: terminalView, isDark: isDark, fontSize: fontSize)
+
+        let tab = TerminalTab(
+            repoKey: repoKey,
+            workingDirectory: config.resolvedWorkingDirectory(repoPath: repoPath),
+            kind: .run(configID: config.id, configName: config.displayName),
+            title: config.displayName,
+            terminalView: terminalView
+        )
+        let proxy = TerminalTabDelegateProxy(tab: tab, manager: self)
+        tab.delegateProxy = proxy
+        terminalView.processDelegate = proxy
+
+        var repoTabs = tabsByRepo[repoKey] ?? []
+        if let existingIndex = repoTabs.firstIndex(where: { $0.runConfigID == config.id }) {
+            let oldTab = repoTabs[existingIndex]
+            terminateTabProcess(oldTab)
+            repoTabs[existingIndex] = tab
+        } else {
+            repoTabs.append(tab)
+        }
+        tabsByRepo[repoKey] = repoTabs
+        selectedTabIDByRepo[repoKey] = tab.id
+        focusRequestToken += 1
+
+        let env = buildEnvironment(extraVars: config.environmentVariables)
+        let validDirectory = resolveWorkingDirectory(tab.workingDirectory)
+        let command = config.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        terminalView.feed(text: "\u{1B}[90m$ \(command)\u{1B}[0m\r\n")
+
+        let args = shellName == "fish"
+            ? ["-l", "-c", command]
+            : ["-l", "-i", "-c", command]
+
+        terminalView.startProcess(
+            executable: shellPath,
+            args: args,
+            environment: env,
+            execName: nil,
+            currentDirectory: validDirectory
+        )
+
+        return tab
+    }
+
+    func stopRunConfiguration(configID: UUID, for repoKey: String) {
+        guard let tab = tabs(for: repoKey).first(where: { $0.runConfigID == configID }),
+              tab.isRunning else {
+            return
+        }
+        tab.isClosing = true
+        let pid = tab.terminalView.process.shellPid
+        if pid > 0 {
+            kill(-pid, SIGTERM)
+        }
+        tab.terminalView.terminate()
+        tab.isRunning = false
+        tab.terminalView.feed(text: "\r\n\u{1B}[33m[已手动停止进程]\u{1B}[0m\r\n")
+    }
+
+    func stopAllRunConfigurations(for repoKey: String) {
+        for tab in tabs(for: repoKey) where tab.isRunTab && tab.isRunning {
+            if let configID = tab.runConfigID {
+                stopRunConfiguration(configID: configID, for: repoKey)
+            }
+        }
+    }
+
+    func isRunConfigurationRunning(configID: UUID, for repoKey: String) -> Bool {
+        tabs(for: repoKey).contains { $0.runConfigID == configID && $0.isRunning }
+    }
+
+    func hasRunningRunConfiguration(for repoKey: String) -> Bool {
+        tabs(for: repoKey).contains { $0.isRunTab && $0.isRunning }
+    }
+
+    func runningRunConfigIDs(for repoKey: String) -> Set<UUID> {
+        Set(tabs(for: repoKey).compactMap { tab in
+            tab.isRunning ? tab.runConfigID : nil
+        })
+    }
+
     func selectTab(id: UUID, for repoKey: String) {
         guard tabs(for: repoKey).contains(where: { $0.id == id }) else { return }
         selectedTabIDByRepo[repoKey] = id
@@ -198,7 +317,19 @@ final class TerminalSessionManager {
         terminalView.font = XcodeTheme.codeFont(size: fontSize, isDark: isDark)
     }
 
-    fileprivate func handleProcessTerminated(repoKey: String, tabID: UUID) {
+    fileprivate func handleProcessTerminated(repoKey: String, tabID: UUID, exitCode: Int32?) {
+        if let tab = tabs(for: repoKey).first(where: { $0.id == tabID }), tab.isRunTab {
+            if let code = exitCode {
+                if code == 0 {
+                    tab.terminalView.feed(text: "\r\n\u{1B}[32m[进程已完成，退出码: 0]\u{1B}[0m\r\n")
+                } else {
+                    tab.terminalView.feed(text: "\r\n\u{1B}[31m[进程已退出，退出码: \(code)]\u{1B}[0m\r\n")
+                }
+            } else {
+                tab.terminalView.feed(text: "\r\n\u{1B}[33m[进程已结束]\u{1B}[0m\r\n")
+            }
+            return
+        }
         onTabProcessExited?(repoKey, tabID)
     }
 
@@ -233,13 +364,18 @@ final class TerminalSessionManager {
         return NSHomeDirectory()
     }
 
-    private func buildEnvironment() -> [String] {
+    private func buildEnvironment(extraVars: [RunEnvVar] = []) -> [String] {
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "VibeGit"
         if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
             env["LANG"] = "en_US.UTF-8"
+        }
+        for item in extraVars where item.isEnabled {
+            let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            env[key] = item.value
         }
         return env.map { "\($0.key)=\($0.value)" }
     }

@@ -37,6 +37,10 @@ struct MainView: View {
         .sheet(isPresented: $state.showAISettingsSheet) {
             AISettingsView()
         }
+        .sheet(isPresented: $state.showRunConfigEditorSheet) {
+            RunConfigurationEditorSheet()
+                .environment(appState)
+        }
         .alert("当前文件有未保存的修改", isPresented: $state.showUnsavedChangesAlert) {
             Button("保存并继续") {
                 Task { await appState.confirmSaveAndProceed() }

@@ -1445,6 +1445,64 @@ struct VibeGitTests {
         #expect(abs(rightScroll.contentView.bounds.origin.y - maxRightY) <= 1.0)
     }
 
+    @MainActor
+    @Test("Commit message and Amend state follow active repository across switches and removal")
+    func commitMessageFollowsActiveRepoAcrossSwitchesAndRemoval() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-commit-draft-test-\(UUID().uuidString)")
+        let repoADir = tempRoot.appendingPathComponent("repo-a")
+        let repoBDir = tempRoot.appendingPathComponent("repo-b")
+        try FileManager.default.createDirectory(at: repoADir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoBDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        for dir in [repoADir, repoBDir] {
+            try runSyncGit(["init"], in: dir.path)
+            try runSyncGit(["config", "user.name", "Test User"], in: dir.path)
+            try runSyncGit(["config", "user.email", "test@example.com"], in: dir.path)
+            let fileURL = dir.appendingPathComponent("README.md")
+            try "init\n".write(to: fileURL, atomically: true, encoding: .utf8)
+            try runSyncGit(["add", "README.md"], in: dir.path)
+            try runSyncGit(["commit", "-m", "init"], in: dir.path)
+        }
+
+        let state = AppState()
+        let repoAPath = try #require(await state.addRepo(at: repoADir.path, selectAfterAdd: true, persist: false))
+        let repoBPath = try #require(await state.addRepo(at: repoBDir.path, selectAfterAdd: false, persist: false))
+
+        await state.selectRepo(id: repoAPath)
+        #expect(state.activeRepoID == repoAPath)
+        state.commitMessage = "feat: repo A change"
+        state.isAmend = true
+
+        await state.selectRepo(id: repoBPath)
+        #expect(state.activeRepoID == repoBPath)
+        #expect(state.commitMessage == "")
+        #expect(state.isAmend == false)
+
+        state.commitMessage = "fix: repo B change"
+
+        await state.selectRepo(id: repoAPath)
+        #expect(state.activeRepoID == repoAPath)
+        #expect(state.commitMessage == "feat: repo A change")
+        #expect(state.isAmend == true)
+
+        await state.selectRepo(id: repoBPath)
+        #expect(state.activeRepoID == repoBPath)
+        #expect(state.commitMessage == "fix: repo B change")
+        #expect(state.isAmend == false)
+
+        await state.removeRepo(id: repoBPath)
+        #expect(state.activeRepoID == repoAPath)
+        #expect(state.commitMessage == "feat: repo A change")
+        #expect(state.isAmend == true)
+
+        await state.removeRepo(id: repoAPath)
+        #expect(state.activeRepoID == nil)
+        #expect(state.commitMessage == "")
+        #expect(state.isAmend == false)
+    }
+
     private func runSyncGit(_ args: [String], in directory: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

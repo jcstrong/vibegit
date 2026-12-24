@@ -81,8 +81,14 @@ final class AppState {
     var isRemoteOperating: Bool = false
 
     // Commit form
+    private struct RepoCommitDraft {
+        var message: String
+        var isAmend: Bool
+    }
+
     var commitMessage: String = ""
     var isAmend: Bool = false
+    private var commitDraftsByRepoID: [String: RepoCommitDraft] = [:]
     var aiConfig: AIConfig = AIConfig.load()
     var isGeneratingCommitMessage: Bool = false
     var showAISettingsSheet: Bool = false
@@ -650,14 +656,17 @@ final class AppState {
         let removedIDs = repos.filter { $0.id == id || $0.parentRepoPath == id }.map(\.id)
         for removedID in removedIDs {
             terminalManager.closeAllTabs(for: removedID)
+            commitDraftsByRepoID.removeValue(forKey: removedID)
         }
         repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
-        if activeRepoID == id {
+        if let currentActiveID = activeRepoID, removedIDs.contains(currentActiveID) {
             fileWatcher.stop()
             clearActiveCaches()
-            activeRepoID = repos.first?.id
-            if let nextID = activeRepoID {
+            commitMessage = ""
+            isAmend = false
+            activeRepoID = nil
+            if let nextID = repos.first?.id {
                 await selectRepo(id: nextID)
             }
         }
@@ -670,10 +679,12 @@ final class AppState {
 
     func selectRepo(id: String) async {
         guard activeRepoID != id else { return }
+        saveCommitDraft(for: activeRepoID)
         // Release heavy caches from previous repo to keep memory flat across many repos
         fileWatcher.stop()
         clearActiveCaches()
         activeRepoID = id
+        restoreCommitDraft(for: id)
         if isTerminalVisible {
             terminalManager.ensureInitialTab(
                 for: activeTerminalRepoKey,
@@ -708,6 +719,25 @@ final class AppState {
         }
     }
 
+    private func saveCommitDraft(for repoID: String?) {
+        guard let repoID else { return }
+        if commitMessage.isEmpty && !isAmend {
+            commitDraftsByRepoID.removeValue(forKey: repoID)
+        } else {
+            commitDraftsByRepoID[repoID] = RepoCommitDraft(message: commitMessage, isAmend: isAmend)
+        }
+    }
+
+    private func restoreCommitDraft(for repoID: String?) {
+        if let repoID, let draft = commitDraftsByRepoID[repoID] {
+            commitMessage = draft.message
+            isAmend = draft.isAmend
+        } else {
+            commitMessage = ""
+            isAmend = false
+        }
+    }
+
     private func clearActiveCaches() {
         generateMessageTask?.cancel()
         generateMessageTask = nil
@@ -715,6 +745,9 @@ final class AppState {
         diffLoadTask = nil
         commitDetailTask?.cancel()
         commitDetailTask = nil
+        if isGeneratingCommitMessage && statusBanner == "正在生成提交信息..." {
+            statusBanner = nil
+        }
         isGeneratingCommitMessage = false
         workingChanges = []
         commits = []
@@ -1284,6 +1317,7 @@ final class AppState {
             )
             commitMessage = ""
             isAmend = false
+            commitDraftsByRepoID.removeValue(forKey: repo.id)
             statusBanner = "提交成功"
             await refreshActiveRepo(forceReloadLog: true)
             return true

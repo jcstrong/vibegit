@@ -392,15 +392,23 @@ struct VibeGitTests {
     @MainActor
     func appStateBatchImportMultipleFolders() async throws {
         let savedKey = "vibegit.savedRepoPaths"
+        let workspaceMapKey = "vibegit.savedRepoWorkspaceRoots"
         let drawerKey = "vibegit.showAIDrawer"
         let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousWorkspaceMap = UserDefaults.standard.dictionary(forKey: workspaceMapKey)
         let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
         UserDefaults.standard.removeObject(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: workspaceMapKey)
         defer {
             if let previousSaved {
                 UserDefaults.standard.set(previousSaved, forKey: savedKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousWorkspaceMap {
+                UserDefaults.standard.set(previousWorkspaceMap, forKey: workspaceMapKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: workspaceMapKey)
             }
             if let previousDrawer {
                 UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
@@ -2478,6 +2486,201 @@ struct VibeGitTests {
             let midYInWindow = button.convert(NSPoint(x: 0, y: button.bounds.midY), to: nil).y
             #expect(abs(midYInWindow - resizedExpectedCenterY) <= 1.0, "Resized button \(type) midY \(midYInWindow) != expected \(resizedExpectedCenterY)")
         }
+    }
+
+    @Test("RepoHierarchyBuilder groups multi-repo workspace folders with nested subdirectories, worktrees, collapse, and search")
+    func repoHierarchyBuilderTreeAndFlatten() {
+        let hearthRoot = "/Users/dev/CODE/Hearth"
+        let repos: [RepoItem] = [
+            RepoItem(
+                name: "standalone",
+                path: "/Users/dev/CODE/standalone",
+                branch: "main",
+                dirtyCount: 1,
+                worktrees: [],
+                isWorktree: false
+            ),
+            RepoItem(
+                name: "web",
+                path: "\(hearthRoot)/web",
+                branch: "main",
+                dirtyCount: 2,
+                worktrees: [],
+                isWorktree: false,
+                workspaceRootPath: hearthRoot
+            ),
+            RepoItem(
+                name: "web [feat-ui]",
+                path: "/Users/dev/CODE/web-wt",
+                branch: "feat-ui",
+                dirtyCount: 1,
+                worktrees: [],
+                isWorktree: true,
+                parentRepoPath: "\(hearthRoot)/web",
+                workspaceRootPath: hearthRoot
+            ),
+            RepoItem(
+                name: "auth",
+                path: "\(hearthRoot)/services/auth",
+                branch: "develop",
+                dirtyCount: 0,
+                worktrees: [],
+                isWorktree: false,
+                workspaceRootPath: hearthRoot
+            ),
+            RepoItem(
+                name: "api",
+                path: "\(hearthRoot)/services/api",
+                branch: "main",
+                dirtyCount: 3,
+                worktrees: [],
+                isWorktree: false,
+                workspaceRootPath: hearthRoot
+            )
+        ]
+
+        let tree = RepoHierarchyBuilder.buildTree(from: repos)
+        #expect(tree.count == 2)
+
+        guard case .repo(let standaloneLeaf) = tree[0] else {
+            Issue.record("Expected standalone repo first")
+            return
+        }
+        #expect(standaloneLeaf.indexedRepo.repo.name == "standalone")
+
+        guard case .folder(let hearthFolder) = tree[1] else {
+            Issue.record("Expected Hearth folder second")
+            return
+        }
+        #expect(hearthFolder.name == "Hearth")
+        #expect(hearthFolder.isWorkspaceRoot == true)
+        #expect(hearthFolder.repoCount == 3)
+        #expect(hearthFolder.totalDirtyCount == 6)
+        #expect(hearthFolder.children.count == 2) // "services" subfolder + "web" repo
+
+        // Flatten expanded
+        let expandedRows = RepoHierarchyBuilder.flatten(nodes: tree, collapsedFolderIDs: [], isSearching: false)
+        // standalone(0), Hearth(0), services(1), api(2), auth(2), web(1), web [feat-ui](2)
+        #expect(expandedRows.count == 7)
+        if case .folder(let f, let depth, let isExpanded) = expandedRows[1] {
+            #expect(f.name == "Hearth")
+            #expect(depth == 0)
+            #expect(isExpanded == true)
+        } else {
+            Issue.record("Expected Hearth folder row at index 1")
+        }
+        if case .folder(let sub, let depth, _) = expandedRows[2] {
+            #expect(sub.name == "services")
+            #expect(depth == 1)
+        } else {
+            Issue.record("Expected services subfolder row at index 2")
+        }
+        if case .repo(let apiItem, let depth, _) = expandedRows[3] {
+            #expect(apiItem.repo.name == "api")
+            #expect(depth == 2)
+        } else {
+            Issue.record("Expected api repo row at index 3")
+        }
+        if case .repo(let wtItem, let depth, _) = expandedRows[6] {
+            #expect(wtItem.repo.name == "web [feat-ui]")
+            #expect(depth == 2)
+        } else {
+            Issue.record("Expected worktree row at index 6")
+        }
+
+        // Flatten with Hearth collapsed
+        let collapsedRows = RepoHierarchyBuilder.flatten(
+            nodes: tree,
+            collapsedFolderIDs: [hearthFolder.id],
+            isSearching: false
+        )
+        #expect(collapsedRows.count == 2) // standalone + collapsed Hearth
+
+        // Searching "auth" auto-expands Hearth -> services -> auth even when collapsed
+        let searchTree = RepoHierarchyBuilder.buildTree(from: repos, searchQuery: "auth")
+        let searchRows = RepoHierarchyBuilder.flatten(
+            nodes: searchTree,
+            collapsedFolderIDs: [hearthFolder.id],
+            isSearching: true
+        )
+        #expect(searchRows.count == 3) // Hearth -> services -> auth
+    }
+
+    @Test("AppState imports multi-repo folder with hierarchy metadata, persists it, rescans, and removes group")
+    @MainActor
+    func appStateMultiRepoFolderHierarchyPersistenceAndGroupActions() async throws {
+        let suiteName = "vibegit.test.hierarchy.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-hearth-\(UUID().uuidString)")
+        let standaloneRepo = tempRoot.appendingPathComponent("solo")
+        let hearthDir = tempRoot.appendingPathComponent("Hearth")
+        let frontendRepo = hearthDir.appendingPathComponent("frontend")
+        let backendRepo = hearthDir.appendingPathComponent("backend")
+        let corePkgRepo = hearthDir.appendingPathComponent("packages/core")
+
+        for dir in [standaloneRepo, frontendRepo, backendRepo, corePkgRepo] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try runSyncGit(["init"], in: dir.path)
+        }
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let resolvedHearth = hearthDir.resolvingSymlinksInPath().standardizedFileURL.path
+
+        let state = AppState(repoDefaults: isolatedDefaults)
+        await state.addRepos(urls: [standaloneRepo, hearthDir])
+
+        #expect(state.repos.count == 4)
+        let soloItem = state.repos.first { $0.name == "solo" }
+        #expect(soloItem?.workspaceRootPath == nil)
+
+        for childName in ["frontend", "backend", "core"] {
+            let item = state.repos.first { $0.name == childName }
+            #expect(item != nil)
+            #expect(item?.workspaceRootPath == resolvedHearth)
+            #expect(item?.workspaceGroupName == "Hearth")
+        }
+
+        // Verify tree builder builds Hearth -> packages -> core with real filesystem paths
+        let builtTree = RepoHierarchyBuilder.buildTree(from: state.repos)
+        #expect(builtTree.count == 2)
+        if case .folder(let hearthNode) = builtTree[1] {
+            #expect(hearthNode.name == "Hearth")
+            #expect(hearthNode.repoCount == 3)
+            #expect(hearthNode.children.count == 3) // packages subfolder + backend + frontend
+            if case .folder(let packagesNode) = hearthNode.children[0] {
+                #expect(packagesNode.name == "packages")
+                #expect(packagesNode.repoCount == 1)
+            } else {
+                Issue.record("Expected packages subfolder inside Hearth")
+            }
+        } else {
+            Issue.record("Expected Hearth folder node at top level")
+        }
+
+        // Reload in a fresh AppState to verify workspace hierarchy persists
+        let reloaded = AppState(repoDefaults: isolatedDefaults)
+        await reloaded.loadSavedRepos()
+        #expect(reloaded.repos.count == 4)
+        #expect(reloaded.repos.first(where: { $0.name == "core" })?.workspaceRootPath == resolvedHearth)
+        #expect(reloaded.repos.first(where: { $0.name == "solo" })?.workspaceRootPath == nil)
+
+        // Add a new child repo inside Hearth and rescan the workspace group
+        let mobileRepo = hearthDir.appendingPathComponent("mobile")
+        try FileManager.default.createDirectory(at: mobileRepo, withIntermediateDirectories: true)
+        try runSyncGit(["init"], in: mobileRepo.path)
+        await reloaded.rescanWorkspaceGroup(rootPath: resolvedHearth)
+        #expect(reloaded.repos.count == 5)
+        #expect(reloaded.repos.first(where: { $0.name == "mobile" })?.workspaceRootPath == resolvedHearth)
+
+        // Remove the entire Hearth group; standalone repo remains
+        await reloaded.removeWorkspaceGroup(rootPath: resolvedHearth)
+        #expect(reloaded.repos.count == 1)
+        #expect(reloaded.repos.first?.name == "solo")
     }
 
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {

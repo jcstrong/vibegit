@@ -50,6 +50,7 @@ final class AppState {
     private let aiSessionStore: AISessionStore
     private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
+    private let repoDefaults: UserDefaults
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
@@ -242,8 +243,10 @@ final class AppState {
         aiSessionStore: AISessionStore = AISessionStore(),
         runConfigStore: RunConfigurationStore = RunConfigurationStore(),
         shortcutManager: ShortcutManager = ShortcutManager(),
+        repoDefaults: UserDefaults = .standard,
         commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil
     ) {
+        self.repoDefaults = repoDefaults
         let generator = CommitMessageGenerator()
         self.commitMessageGenerator = generator
         self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, config, amendMessage in
@@ -1081,8 +1084,8 @@ final class AppState {
     // MARK: - Repo Management
 
     func loadSavedRepos() async {
-        let saved = UserDefaults.standard.stringArray(forKey: repoDefaultsKey) ?? []
-        let workspaceMap = UserDefaults.standard.dictionary(forKey: repoWorkspaceMapDefaultsKey) as? [String: String] ?? [:]
+        let saved = repoDefaults.stringArray(forKey: repoDefaultsKey) ?? []
+        let workspaceMap = repoDefaults.dictionary(forKey: repoWorkspaceMapDefaultsKey) as? [String: String] ?? [:]
         var pathsToLoad = saved
         if pathsToLoad.isEmpty {
             let cwd = FileManager.default.currentDirectoryPath
@@ -1109,7 +1112,7 @@ final class AppState {
     private func persistRepoPaths() {
         let primaryRepos = repos.filter { !$0.isWorktree }
         let primaryPaths = primaryRepos.map(\.path)
-        UserDefaults.standard.set(primaryPaths, forKey: repoDefaultsKey)
+        repoDefaults.set(primaryPaths, forKey: repoDefaultsKey)
 
         var workspaceMap: [String: String] = [:]
         for repo in primaryRepos {
@@ -1118,9 +1121,9 @@ final class AppState {
             }
         }
         if workspaceMap.isEmpty {
-            UserDefaults.standard.removeObject(forKey: repoWorkspaceMapDefaultsKey)
+            repoDefaults.removeObject(forKey: repoWorkspaceMapDefaultsKey)
         } else {
-            UserDefaults.standard.set(workspaceMap, forKey: repoWorkspaceMapDefaultsKey)
+            repoDefaults.set(workspaceMap, forKey: repoWorkspaceMapDefaultsKey)
         }
     }
 

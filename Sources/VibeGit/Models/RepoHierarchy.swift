@@ -262,7 +262,7 @@ enum RepoHierarchyBuilder {
     }
 
     private static func normalizePath(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.path
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     /// Returns intermediate folder components between `workspaceRoot` and `repoPath`.

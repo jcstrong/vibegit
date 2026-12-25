@@ -129,7 +129,7 @@ struct RepoSwitcherPopoverView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                     }
-                    .frame(maxHeight: 380)
+                    .frame(height: listHeight(for: rows))
                     .onChange(of: highlightedIndex) { _, newIdx in
                         let list = visibleRepos
                         if newIdx >= 0 && newIdx < list.count {
@@ -477,6 +477,20 @@ struct RepoSwitcherPopoverView: View {
             }
         }
         .help(repo.path)
+    }
+
+    private func listHeight(for rows: [RepoHierarchyRow]) -> CGFloat {
+        let contentHeight = rows.reduce(CGFloat(0)) { partial, row in
+            switch row {
+            case .folder:
+                return partial + 30
+            case .repo:
+                return partial + 42
+            }
+        }
+        let spacing = CGFloat(max(0, rows.count - 1)) * 2
+        let verticalPadding: CGFloat = 8
+        return min(380, max(52, contentHeight + spacing + verticalPadding))
     }
 
     private func syncInitialHighlight() {

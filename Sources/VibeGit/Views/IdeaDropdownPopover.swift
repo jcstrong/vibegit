@@ -47,12 +47,14 @@ private struct DropdownCardContainer<Content: View>: View {
             .onPreferenceChange(DropdownCardSizeKey.self) { newSize in
                 onSizeChange(newSize)
             }
+            .fixedSize()
             .shadow(color: Color.black.opacity(0.20), radius: 14, x: 0, y: 8)
             .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
             .padding(.leading, IdeaDropdownController.shadowInsets.leading)
             .padding(.trailing, IdeaDropdownController.shadowInsets.trailing)
             .padding(.top, IdeaDropdownController.shadowInsets.top)
             .padding(.bottom, IdeaDropdownController.shadowInsets.bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -65,6 +67,7 @@ private final class IdeaDropdownController {
     private weak var parentWindow: NSWindow?
     private var anchorScreenRectProvider: (() -> NSRect?)?
     private var currentCardSize: CGSize = .zero
+    private var pendingResizeTask: DispatchWorkItem?
     private var isDismissingInternally = false
 
     nonisolated(unsafe) private var mouseDownMonitor: Any?
@@ -109,7 +112,8 @@ private final class IdeaDropdownController {
             hostingView.rootView = wrapped
         } else {
             let hv = NSHostingView(rootView: wrapped)
-            hv.translatesAutoresizingMaskIntoConstraints = true
+            hv.sizingOptions = []
+            hv.autoresizingMask = [.width, .height]
             panel.contentView = hv
             self.hostingView = hv
         }
@@ -147,6 +151,8 @@ private final class IdeaDropdownController {
     }
 
     func dismiss() {
+        pendingResizeTask?.cancel()
+        pendingResizeTask = nil
         tearDownMonitors()
 
         if let panel {
@@ -172,10 +178,19 @@ private final class IdeaDropdownController {
 
     private func handleCardSizeChange(_ newSize: CGSize) {
         guard newSize.width > 0, newSize.height > 0 else { return }
-        guard abs(newSize.width - currentCardSize.width) > 0.5 ||
-              abs(newSize.height - currentCardSize.height) > 0.5 else { return }
+        guard abs(newSize.width - currentCardSize.width) > 1.0 ||
+              abs(newSize.height - currentCardSize.height) > 1.0 else { return }
         currentCardSize = newSize
-        updatePanelFrame(cardSize: newSize)
+
+        pendingResizeTask?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.panel?.isVisible == true else { return }
+                self.updatePanelFrame(cardSize: self.currentCardSize)
+            }
+        }
+        pendingResizeTask = work
+        DispatchQueue.main.async(execute: work)
     }
 
     private func updatePanelFrame(cardSize: CGSize) {
@@ -208,7 +223,14 @@ private final class IdeaDropdownController {
             height: cardHeight + Self.shadowInsets.top + Self.shadowInsets.bottom
         )
 
-        panel.setFrame(panelFrame, display: true)
+        let current = panel.frame
+        let needsUpdate = abs(current.origin.x - panelFrame.origin.x) > 0.5 ||
+                          abs(current.origin.y - panelFrame.origin.y) > 0.5 ||
+                          abs(current.width - panelFrame.width) > 0.5 ||
+                          abs(current.height - panelFrame.height) > 0.5
+        if needsUpdate {
+            panel.setFrame(panelFrame, display: false)
+        }
     }
 
     private func visibleCardScreenRect() -> NSRect? {
@@ -230,6 +252,8 @@ private final class IdeaDropdownController {
             backing: .buffered,
             defer: false
         )
+        p.identifier = NSUserInterfaceItemIdentifier("IdeaDropdownPanel")
+        p.isReleasedWhenClosed = false
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
@@ -329,6 +353,7 @@ private struct IdeaDropdownPopoverModifier<PopoverContent: View>: ViewModifier {
 
     @State private var anchorBox = IdeaDropdownAnchorBox()
     @State private var controller = IdeaDropdownController()
+    @State private var pendingShowTask: DispatchWorkItem?
 
     func body(content: Content) -> some View {
         content
@@ -337,22 +362,39 @@ private struct IdeaDropdownPopoverModifier<PopoverContent: View>: ViewModifier {
                     .allowsHitTesting(false)
             )
             .onChange(of: isPresented) { _, newValue in
+                pendingShowTask?.cancel()
+                pendingShowTask = nil
                 if newValue {
-                    showDropdown()
+                    let work = DispatchWorkItem {
+                        MainActor.assumeIsolated {
+                            if isPresented {
+                                showDropdown()
+                            }
+                        }
+                    }
+                    pendingShowTask = work
+                    DispatchQueue.main.async(execute: work)
                 } else {
                     controller.dismiss()
                 }
             }
             .onAppear {
                 if isPresented {
-                    DispatchQueue.main.async {
-                        if isPresented {
-                            showDropdown()
+                    pendingShowTask?.cancel()
+                    let work = DispatchWorkItem {
+                        MainActor.assumeIsolated {
+                            if isPresented {
+                                showDropdown()
+                            }
                         }
                     }
+                    pendingShowTask = work
+                    DispatchQueue.main.async(execute: work)
                 }
             }
             .onDisappear {
+                pendingShowTask?.cancel()
+                pendingShowTask = nil
                 controller.dismiss()
             }
     }

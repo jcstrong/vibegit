@@ -69,6 +69,8 @@ struct SideBySideDiffView: NSViewRepresentable {
     let clearToken: Int
     var rightContentOverride: String? = nil
     var scrollTarget: SideBySideDiffScrollTarget?
+    var findHighlights: InFileFindHighlightPayload = InFileFindHighlightPayload()
+    var onCaretChanged: ((Int) -> Void)? = nil
     var onRevertHunk: ((DiffHunk) -> Void)?
     var onRightTextChanged: (String) -> Void
 
@@ -151,6 +153,9 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         rightPane.textView.onSelectionChanged = { [weak coordinator] in
             coordinator?.rightRuler?.needsDisplay = true
+            if let tv = coordinator?.rightTextView {
+                coordinator?.parent.onCaretChanged?(tv.selectedRange().location)
+            }
         }
         rightPane.ruler.onRevertHunk = { [weak coordinator] hunk in
             coordinator?.parent.onRevertHunk?(hunk)
@@ -162,6 +167,7 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         applyDisplayMode(to: coordinator)
         applyDiff(to: coordinator, forceUpdateRightText: true)
+        coordinator.applyFindHighlights(findHighlights)
         if let target = scrollTarget {
             coordinator.lastScrollToken = target.token
             coordinator.scrollBothPanes(
@@ -258,6 +264,8 @@ struct SideBySideDiffView: NSViewRepresentable {
                 }
             }
         }
+
+        coordinator.applyFindHighlights(findHighlights)
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -302,8 +310,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
-        textView.usesFindBar = true
-        textView.isIncrementalSearchingEnabled = true
+        textView.usesFindBar = false
+        textView.isIncrementalSearchingEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -582,6 +590,8 @@ struct SideBySideDiffView: NSViewRepresentable {
                 }
             }
         }
+
+        coordinator.applyFindHighlights(findHighlights)
     }
 
     fileprivate func applyLineHighlights(
@@ -713,6 +723,9 @@ struct SideBySideDiffView: NSViewRepresentable {
         var lastIsDark: Bool = true
         var lastClearToken: Int = -1
         var lastScrollToken: Int = -1
+        var lastFindHighlights: InFileFindHighlightPayload?
+        var lastFindScrollToken: Int = 0
+        var lastFindFocusEditorToken: Int = 0
         var isUnifiedRendered: Bool = false
 
         fileprivate weak var rootView: DiffRootView?
@@ -1351,6 +1364,119 @@ struct SideBySideDiffView: NSViewRepresentable {
             rightRuler?.needsDisplay = true
         }
 
+        func applyFindHighlights(_ payload: InFileFindHighlightPayload) {
+            let highlightsChanged = (lastFindHighlights?.isActive != payload.isActive)
+                || (lastFindHighlights?.rightMatches != payload.rightMatches)
+                || (lastFindHighlights?.leftMatches != payload.leftMatches)
+                || (lastFindHighlights?.unifiedMatches != payload.unifiedMatches)
+                || (lastFindHighlights?.activePane != payload.activePane)
+                || (lastFindHighlights?.activeRange != payload.activeRange)
+
+            if highlightsChanged {
+                rightTextView?.searchMatchRanges = payload.isActive ? payload.rightMatches : []
+                rightTextView?.activeSearchMatchRange = (payload.isActive && payload.activePane == .right) ? payload.activeRange : nil
+                rightTextView?.needsDisplay = true
+
+                leftTextView?.searchMatchRanges = payload.isActive ? payload.leftMatches : []
+                leftTextView?.activeSearchMatchRange = (payload.isActive && payload.activePane == .left) ? payload.activeRange : nil
+                leftTextView?.needsDisplay = true
+
+                unifiedTextView?.searchMatchRanges = payload.isActive ? payload.unifiedMatches : []
+                unifiedTextView?.activeSearchMatchRange = (payload.isActive && payload.activePane == .unified) ? payload.activeRange : nil
+                unifiedTextView?.needsDisplay = true
+            }
+
+            if payload.scrollToken != lastFindScrollToken {
+                lastFindScrollToken = payload.scrollToken
+                if payload.isActive, let range = payload.activeRange {
+                    scrollToSearchMatch(range, pane: payload.activePane)
+                }
+            }
+
+            if payload.focusEditorToken != lastFindFocusEditorToken {
+                lastFindFocusEditorToken = payload.focusEditorToken
+                focusTargetPane(payload.activePane, selecting: lastFindHighlights?.activeRange)
+            }
+
+            lastFindHighlights = payload
+        }
+
+        private func scrollToSearchMatch(_ range: NSRange, pane: InFileFindTargetPane) {
+            let targetTV: XcodeCodeTextView?
+            let targetScroll: NSScrollView?
+            switch pane {
+            case .right:
+                targetTV = rightTextView
+                targetScroll = rightScroll
+            case .left:
+                targetTV = leftTextView
+                targetScroll = leftScroll
+            case .unified:
+                targetTV = unifiedTextView
+                targetScroll = unifiedScroll
+            }
+            guard let textView = targetTV,
+                  let scrollView = targetScroll,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else {
+                return
+            }
+
+            let nsString = textView.string as NSString
+            guard range.location != NSNotFound,
+                  range.location >= 0,
+                  NSMaxRange(range) <= nsString.length else {
+                return
+            }
+
+            layoutManager.ensureLayout(forCharacterRange: range)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            var matchRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            matchRect.origin.x += textView.textContainerInset.width
+            matchRect.origin.y += textView.textContainerInset.height
+
+            let clip = scrollView.contentView
+            let visible = clip.bounds
+            let verticalMargin = min(max(matchRect.height * 3, 36), visible.height * 0.25)
+
+            var targetOrigin = visible.origin
+            // Vertically center match if it is outside the comfortable visible band
+            if matchRect.minY < visible.minY + verticalMargin || matchRect.maxY > visible.maxY - verticalMargin {
+                let centeredY = matchRect.midY - visible.height * 0.42
+                let maxY = max(0, textView.bounds.height - visible.height)
+                targetOrigin.y = min(max(0, centeredY), maxY)
+            }
+            // Horizontally scroll if match is outside visible width
+            let horizontalMargin: CGFloat = 32
+            if matchRect.minX < visible.minX + horizontalMargin {
+                targetOrigin.x = max(0, matchRect.minX - horizontalMargin)
+            } else if matchRect.maxX > visible.maxX - horizontalMargin {
+                let maxX = max(0, textView.bounds.width - visible.width)
+                targetOrigin.x = min(maxX, max(0, matchRect.maxX - visible.width + horizontalMargin))
+            }
+
+            clip.scroll(to: targetOrigin)
+            scrollView.reflectScrolledClipView(clip)
+            textView.needsDisplay = true
+        }
+
+        private func focusTargetPane(_ pane: InFileFindTargetPane, selecting range: NSRange?) {
+            let targetTV: XcodeCodeTextView?
+            switch pane {
+            case .right:
+                targetTV = rightTextView
+            case .left:
+                targetTV = leftTextView
+            case .unified:
+                targetTV = unifiedTextView
+            }
+            guard let textView = targetTV else { return }
+            if let range, range.location != NSNotFound, NSMaxRange(range) <= (textView.string as NSString).length {
+                textView.setSelectedRange(range)
+            }
+            textView.window?.makeFirstResponder(textView)
+        }
+
         private func scrollTextView(
             _ textView: NSTextView,
             in scrollView: NSScrollView?,
@@ -1482,6 +1608,8 @@ struct SideBySideDiffView: NSViewRepresentable {
 fileprivate final class XcodeCodeTextView: NSTextView {
     var showsCurrentLineHighlight: Bool = false
     var onSelectionChanged: (() -> Void)?
+    var searchMatchRanges: [NSRange] = []
+    var activeSearchMatchRange: NSRange? = nil
 
     override func setSelectedRanges(
         _ ranges: [NSValue],
@@ -1497,33 +1625,98 @@ fileprivate final class XcodeCodeTextView: NSTextView {
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
-        guard showsCurrentLineHighlight,
-              isEditable,
-              let layoutManager,
-              let textContainer else { return }
+        guard let layoutManager, let textContainer else { return }
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
 
-        let sel = selectedRange()
-        guard sel.length == 0 else { return }
+        if showsCurrentLineHighlight, isEditable {
+            let sel = selectedRange()
+            if sel.length == 0 {
+                let content = string as NSString
+                var lineRect: NSRect
+                if content.length == 0 {
+                    let lineHeight = layoutManager.defaultLineHeight(for: font ?? NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular))
+                    lineRect = NSRect(x: 0, y: textContainerInset.height, width: bounds.width, height: max(lineHeight, 18))
+                } else {
+                    let clampedLoc = min(sel.location, max(0, content.length - 1))
+                    let lineRange = content.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                    let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                    lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                    lineRect.origin.y += textContainerInset.height
+                    lineRect.origin.x = 0
+                    lineRect.size.width = max(bounds.width, visibleRect.width)
+                }
 
-        let content = string as NSString
-        var lineRect: NSRect
-        if content.length == 0 {
-            let lineHeight = layoutManager.defaultLineHeight(for: font ?? NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular))
-            lineRect = NSRect(x: 0, y: textContainerInset.height, width: bounds.width, height: max(lineHeight, 18))
-        } else {
-            let clampedLoc = min(sel.location, max(0, content.length - 1))
-            let lineRange = content.lineRange(for: NSRange(location: clampedLoc, length: 0))
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
-            lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-            lineRect.origin.y += textContainerInset.height
-            lineRect.origin.x = 0
-            lineRect.size.width = max(bounds.width, visibleRect.width)
+                if lineRect.intersects(rect) {
+                    XcodeTheme.editorCurrentLineColor(isDark: isDark).setFill()
+                    lineRect.fill()
+                }
+            }
         }
 
-        if lineRect.intersects(rect) {
-            let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
-            XcodeTheme.editorCurrentLineColor(isDark: isDark).setFill()
-            lineRect.fill()
+        if !searchMatchRanges.isEmpty {
+            drawSearchMatchHighlights(in: rect, layoutManager: layoutManager, textContainer: textContainer, isDark: isDark)
+        }
+    }
+
+    private func drawSearchMatchHighlights(
+        in rect: NSRect,
+        layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer,
+        isDark: Bool
+    ) {
+        let totalLength = (string as NSString).length
+        guard totalLength > 0 else { return }
+
+        var containerRect = rect
+        containerRect.origin.x -= textContainerInset.width
+        containerRect.origin.y -= textContainerInset.height
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: containerRect, in: textContainer)
+        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+        let visibleStart = visibleCharRange.location
+        let visibleEnd = NSMaxRange(visibleCharRange)
+
+        // Binary search first match that could overlap visibleStart
+        var low = 0
+        var high = searchMatchRanges.count
+        while low < high {
+            let mid = (low + high) >> 1
+            if NSMaxRange(searchMatchRanges[mid]) <= visibleStart {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let matchFill = NSColor.systemYellow.withAlphaComponent(isDark ? 0.26 : 0.34)
+        let activeFill = NSColor.systemOrange.withAlphaComponent(isDark ? 0.54 : 0.46)
+        let activeBorder = NSColor.systemOrange.withAlphaComponent(isDark ? 0.92 : 0.85)
+
+        for idx in low..<searchMatchRanges.count {
+            let matchRange = searchMatchRanges[idx]
+            if matchRange.location > visibleEnd {
+                break
+            }
+            guard NSMaxRange(matchRange) <= totalLength else { continue }
+            let isActive = (activeSearchMatchRange == matchRange)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: matchRange, actualCharacterRange: nil)
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { enclosingRect, _ in
+                var drawRect = enclosingRect
+                drawRect.origin.x += self.textContainerInset.width
+                drawRect.origin.y += self.textContainerInset.height
+                guard drawRect.intersects(rect) else { return }
+                let path = NSBezierPath(roundedRect: drawRect.insetBy(dx: -1, dy: 0), xRadius: 2.5, yRadius: 2.5)
+                (isActive ? activeFill : matchFill).setFill()
+                path.fill()
+                if isActive {
+                    activeBorder.setStroke()
+                    path.lineWidth = 1.0
+                    path.stroke()
+                }
+            }
         }
     }
 }

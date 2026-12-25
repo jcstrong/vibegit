@@ -115,7 +115,14 @@ struct DiffWorkspaceView: View {
                     .fixedSize()
                     .help(appState.shortcutManager.tooltip("切换 双排并排 / 单栏统一 / 仅源码编辑 模式", for: .cycleDiffMode))
 
-                    // External Editor & Finder buttons
+                    // In-file Find, External Editor & Finder buttons
+                    IslandIconButton(
+                        systemImage: "magnifyingglass",
+                        helpText: appState.shortcutManager.tooltip("文件内搜索", for: .findInFile)
+                    ) {
+                        appState.openInFileFind()
+                    }
+
                     IslandIconButton(
                         systemImage: "arrow.up.forward.app",
                         helpText: appState.shortcutManager.tooltip("在外部编辑器打开 (\(appState.defaultExternalEditor.name))", for: .openExternalEditor)
@@ -251,20 +258,39 @@ struct DiffWorkspaceView: View {
                             Divider()
                         }
 
-                        SideBySideDiffView(
-                            diffResult: result,
-                            filePath: target.filePath,
-                            isEditable: target.isEditable,
-                            displayMode: appState.diffDisplayMode,
-                            fontSize: appState.editorFontSize,
-                            clearToken: appState.diffClearToken,
-                            rightContentOverride: appState.hasUnsavedDiffEdits ? appState.editedRightContent : nil,
-                            scrollTarget: scrollTarget,
-                            onRevertHunk: target.isEditable ? { hunk in
-                                Task { await appState.revertHunk(hunk) }
-                            } : nil
-                        ) { updatedText in
-                            appState.updateEditedRightContent(updatedText)
+                        ZStack(alignment: .topTrailing) {
+                            SideBySideDiffView(
+                                diffResult: result,
+                                filePath: target.filePath,
+                                isEditable: target.isEditable,
+                                displayMode: appState.diffDisplayMode,
+                                fontSize: appState.editorFontSize,
+                                clearToken: appState.diffClearToken,
+                                rightContentOverride: appState.hasUnsavedDiffEdits ? appState.editedRightContent : nil,
+                                scrollTarget: scrollTarget,
+                                findHighlights: appState.inFileFindState.highlightPayload(),
+                                onCaretChanged: { offset in
+                                    appState.inFileFindState.lastEditorCaretOffset = offset
+                                },
+                                onRevertHunk: target.isEditable ? { hunk in
+                                    Task { await appState.revertHunk(hunk) }
+                                } : nil
+                            ) { updatedText in
+                                appState.updateEditedRightContent(updatedText)
+                                if appState.inFileFindState.isPresented {
+                                    appState.refreshInFileFind(preserveCurrentLocation: true, scrollToActive: false)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            if appState.inFileFindState.isPresented {
+                                InFileFindBarView()
+                                    .environment(appState)
+                                    .padding(.top, 8)
+                                    .padding(.trailing, 14)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                                    .zIndex(20)
+                            }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -302,6 +328,19 @@ struct DiffWorkspaceView: View {
         }
         .onChange(of: appState.diffTarget) { _, _ in
             currentHunkIndex = 0
+            if appState.inFileFindState.isPresented {
+                appState.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: true)
+            }
+        }
+        .onChange(of: appState.diffResult) { _, _ in
+            if appState.inFileFindState.isPresented {
+                appState.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: true)
+            }
+        }
+        .onChange(of: appState.diffDisplayMode) { _, _ in
+            if appState.inFileFindState.isPresented {
+                appState.refreshInFileFind(preserveCurrentLocation: true, scrollToActive: true)
+            }
         }
         .onChange(of: appState.diffAutoJumpToken) { _, _ in
             currentHunkIndex = 0
@@ -382,14 +421,27 @@ struct DiffWorkspaceView: View {
                 }
             }
 
-            if isActiveSourceTab && appState.hasUnsavedDiffEdits {
-                Button("保存") {
-                    Task { await appState.saveEditedRightContent() }
+            if isActiveSourceTab {
+                HStack(spacing: 6) {
+                    if appState.canOpenInFileFind {
+                        IslandIconButton(
+                            systemImage: "magnifyingglass",
+                            helpText: appState.shortcutManager.tooltip("文件内搜索", for: .findInFile)
+                        ) {
+                            appState.openInFileFind()
+                        }
+                    }
+
+                    if appState.hasUnsavedDiffEdits {
+                        Button("保存") {
+                            Task { await appState.saveEditedRightContent() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .help(appState.shortcutManager.tooltip("保存修改", for: .saveDiff))
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
                 .padding(.trailing, 8)
-                .help(appState.shortcutManager.tooltip("保存修改", for: .saveDiff))
             }
         }
         .background(XcodeTheme.islandHeaderSurface)

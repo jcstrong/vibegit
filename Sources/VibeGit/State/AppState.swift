@@ -141,6 +141,7 @@ final class AppState {
     let terminalManager = TerminalSessionManager()
     let shortcutManager: ShortcutManager
     let searchState = WorkspaceSearchState()
+    let inFileFindState = InFileFindState()
 
     // Run Configurations (per repository)
     var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
@@ -429,6 +430,137 @@ final class AppState {
             UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
         }
         logSearchFocusToken += 1
+    }
+
+    func selectedSingleLineTextFromActiveEditor() -> String? {
+        guard let app = NSApp as NSApplication?,
+              let textView = app.keyWindow?.firstResponder as? NSTextView,
+              !textView.isFieldEditor else {
+            return nil
+        }
+        let range = textView.selectedRange()
+        guard range.length > 0, range.length <= 200 else { return nil }
+        let nsText = textView.string as NSString
+        guard NSMaxRange(range) <= nsText.length else { return nil }
+        let selected = nsText.substring(with: range)
+        if selected.contains("\n") || selected.contains("\r") {
+            return nil
+        }
+        return selected
+    }
+
+    func openGlobalSearch() {
+        activeSidebarTab = .search
+        lastSidebarTab = .search
+        if showAIDrawer {
+            showAIDrawer = false
+            UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
+            if !isAISessionOperating {
+                activeAISession = nil
+            }
+        }
+        if let selected = selectedSingleLineTextFromActiveEditor(), !selected.isEmpty {
+            searchState.options.query = selected
+        }
+        searchFocusToken += 1
+    }
+
+    var canOpenInFileFind: Bool {
+        !showTerminalOverlay
+            && diffTarget != nil
+            && diffResult != nil
+            && diffResult?.guardReason == nil
+    }
+
+    var isCurrentFileEditableInWorkspace: Bool {
+        guard let target = diffTarget, let result = diffResult else { return false }
+        return target.isEditable
+            && result.guardReason == nil
+            && !result.isTruncatedPreview
+            && !result.isNonUTF8
+    }
+
+    func openInFileFind(showReplace: Bool = false) {
+        guard canOpenInFileFind else { return }
+        let selected = selectedSingleLineTextFromActiveEditor()
+        inFileFindState.open(
+            initialQuery: selected,
+            showReplace: showReplace && isCurrentFileEditableInWorkspace
+        )
+        refreshInFileFind(preserveCurrentLocation: false, scrollToActive: true)
+    }
+
+    func closeInFileFind(restoreEditorFocus: Bool = true) {
+        inFileFindState.close(restoreEditorFocus: restoreEditorFocus)
+    }
+
+    func refreshInFileFind(preserveCurrentLocation: Bool = false, scrollToActive: Bool = true) {
+        guard let result = diffResult, result.guardReason == nil else {
+            inFileFindState.matches = []
+            inFileFindState.leftMatches = []
+            inFileFindState.currentMatchIndex = nil
+            inFileFindState.errorMessage = nil
+            return
+        }
+        let rightText = hasUnsavedDiffEdits ? editedRightContent : result.rightContent
+        inFileFindState.recompute(
+            rightText: rightText,
+            leftText: result.leftContent,
+            unifiedText: result.unifiedDiff,
+            displayMode: diffDisplayMode,
+            isRightEditable: isCurrentFileEditableInWorkspace,
+            preserveCurrentLocation: preserveCurrentLocation,
+            scrollToActive: scrollToActive
+        )
+    }
+
+    func replaceCurrentInFileMatch() {
+        guard isCurrentFileEditableInWorkspace,
+              inFileFindState.activePane == .right,
+              let result = diffResult,
+              result.guardReason == nil,
+              let activeRange = inFileFindState.activeMatchRange else {
+            return
+        }
+        let currentText = hasUnsavedDiffEdits ? editedRightContent : result.rightContent
+        guard let outcome = InFileFindEngine.replaceMatch(
+            in: currentText,
+            range: activeRange,
+            replacementTemplate: inFileFindState.replaceText,
+            query: inFileFindState.query,
+            isCaseSensitive: inFileFindState.isCaseSensitive,
+            isWholeWord: inFileFindState.isWholeWord,
+            isRegex: inFileFindState.isRegex,
+            preserveCase: inFileFindState.preserveCase
+        ) else {
+            return
+        }
+        inFileFindState.lastEditorCaretOffset = NSMaxRange(outcome.replacedRange)
+        updateEditedRightContent(outcome.updatedText)
+        refreshInFileFind(preserveCurrentLocation: false, scrollToActive: true)
+    }
+
+    func replaceAllInFileMatches() {
+        guard isCurrentFileEditableInWorkspace,
+              inFileFindState.activePane == .right,
+              let result = diffResult,
+              result.guardReason == nil else {
+            return
+        }
+        let currentText = hasUnsavedDiffEdits ? editedRightContent : result.rightContent
+        guard let outcome = InFileFindEngine.replaceAllMatches(
+            in: currentText,
+            query: inFileFindState.query,
+            replacementTemplate: inFileFindState.replaceText,
+            isCaseSensitive: inFileFindState.isCaseSensitive,
+            isWholeWord: inFileFindState.isWholeWord,
+            isRegex: inFileFindState.isRegex,
+            preserveCase: inFileFindState.preserveCase
+        ), outcome.count > 0 else {
+            return
+        }
+        updateEditedRightContent(outcome.updatedText)
+        refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
     }
 
     func persistLayoutMetrics() {
@@ -747,7 +879,7 @@ final class AppState {
 
     func canExecute(_ action: ShortcutAction) -> Bool {
         switch action {
-        case .findAction, .switchRepo, .searchLog, .openRepo, .openSettings, .openKeymap,
+        case .findAction, .switchRepo, .searchFiles, .searchLog, .openRepo, .openSettings, .openKeymap,
              .toggleGitLog, .toggleTerminal, .toggleAIDrawer,
              .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout,
              .newTerminalTab:
@@ -770,6 +902,8 @@ final class AppState {
         case .generateCommitMessage:
             let checkedCount = workingChanges.filter(\.isChecked).count
             return isGeneratingCommitMessage || (activeRepo?.isGitRepo == true && (isAmend || checkedCount > 0))
+        case .findInFile:
+            return canOpenInFileFind
         case .saveDiff:
             return hasUnsavedDiffEdits
         case .nextHunk, .prevHunk:
@@ -797,6 +931,8 @@ final class AppState {
             toggleCommandPalette()
         case .switchRepo:
             toggleRepoSwitcherPopover()
+        case .searchFiles:
+            openGlobalSearch()
         case .searchLog:
             focusLogSearch()
         case .openRepo:
@@ -827,6 +963,8 @@ final class AppState {
             setAmend(!isAmend)
         case .generateCommitMessage:
             generateCommitMessage()
+        case .findInFile:
+            openInFileFind()
         case .saveDiff:
             Task { await saveEditedRightContent() }
         case .nextHunk:
@@ -1764,6 +1902,7 @@ final class AppState {
     func closeDiff() {
         diffLoadTask?.cancel()
         diffLoadTask = nil
+        inFileFindState.close(restoreEditorFocus: false)
         workspaceTabs = []
         activeWorkspaceTabID = nil
         diffTarget = nil
@@ -2774,6 +2913,7 @@ final class AppState {
             diffLoadTask?.cancel()
             diffLoadTask = nil
             if workspaceTabs.isEmpty {
+                inFileFindState.close(restoreEditorFocus: false)
                 activeWorkspaceTabID = nil
                 diffTarget = nil
                 diffResult = nil

@@ -3398,6 +3398,155 @@ struct VibeGitTests {
         #expect(state.canExecute(.closeActivePanel) == false)
     }
 
+    @Test("Cmd+Shift+F opens global search sidebar and Cmd+F opens VS Code-style in-file find & replace")
+    @MainActor
+    func globalSearchAndInFileFindShortcuts() {
+        #expect(ShortcutAction.searchFiles.defaultShortcut == KeyShortcut(key: .f, modifiers: [.command, .shift]))
+        #expect(ShortcutAction.findInFile.defaultShortcut == KeyShortcut(key: .f, modifiers: [.command]))
+
+        let suiteName = "vibegit.test.searchShortcuts.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(repoDefaults: isolatedDefaults)
+        defer { state.terminateAllTerminals() }
+        state.workspaceTabs = []
+        state.activeWorkspaceTabID = nil
+        state.diffTarget = nil
+        state.diffResult = nil
+        state.showTerminalOverlay = false
+
+        // 1. Cmd+Shift+F opens global Search sidebar and focuses it (pressing again keeps it open & re-focuses)
+        let tokenBefore = state.searchFocusToken
+        state.executeShortcutAction(.searchFiles)
+        #expect(state.activeSidebarTab == .search)
+        #expect(state.searchFocusToken == tokenBefore + 1)
+
+        state.executeShortcutAction(.searchFiles)
+        #expect(state.activeSidebarTab == .search)
+        #expect(state.searchFocusToken == tokenBefore + 2)
+
+        // 2. Cmd+F is disabled when no file is open
+        #expect(state.canExecute(.findInFile) == false)
+
+        // 3. Load an editable working file into workspace
+        let sampleLeft = "let alpha = 1\nlet Alpha = 2\n"
+        let sampleRight = "let alpha = 1\nlet Alpha = 2\nlet alphabet = 3\nlet alpha2 = alpha + 1\n"
+        let file = FileChange(path: "Sources/Sample.swift", status: .modified, isChecked: true)
+        let diffRes = DiffParser.buildSideBySide(
+            leftContent: sampleLeft,
+            rightContent: sampleRight,
+            unifiedDiff: ""
+        )
+        let tab = WorkspaceTab(
+            kind: .sourceFile,
+            target: .workingFile(file),
+            displayMode: .sourceOnly,
+            diffResult: diffRes,
+            editedRightContent: sampleRight
+        )
+        state.workspaceTabs = [tab]
+        state.activeWorkspaceTabID = tab.id
+        state.diffTarget = tab.target
+        state.diffResult = diffRes
+        state.diffDisplayMode = .sourceOnly
+        state.editedRightContent = sampleRight
+        state.hasUnsavedDiffEdits = false
+
+        // Disabled when terminal overlay covers the editor
+        state.showTerminalOverlay = true
+        #expect(state.canExecute(.findInFile) == false)
+        state.showTerminalOverlay = false
+        #expect(state.canExecute(.findInFile) == true)
+
+        // 4. Open in-file find via Cmd+F with caret near second line -> VS Code selects first match at/after caret
+        state.inFileFindState.lastEditorCaretOffset = 14 // start of "let Alpha = 2"
+        state.executeShortcutAction(.findInFile)
+        #expect(state.inFileFindState.isPresented == true)
+
+        // Case-insensitive search for "alpha" matches: alpha, Alpha, alphabet, alpha2, alpha (5 matches)
+        state.inFileFindState.query = "alpha"
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: true)
+        #expect(state.inFileFindState.matches.count == 5)
+        #expect(state.inFileFindState.currentMatchIndex == 1) // "Alpha" at offset 18 >= 14
+        #expect(state.inFileFindState.statusText == "2 / 5")
+
+        // Next / Previous wrap around like VS Code
+        state.inFileFindState.nextMatch()
+        #expect(state.inFileFindState.currentMatchIndex == 2)
+        state.inFileFindState.previousMatch()
+        #expect(state.inFileFindState.currentMatchIndex == 1)
+        state.inFileFindState.previousMatch()
+        #expect(state.inFileFindState.currentMatchIndex == 0)
+        state.inFileFindState.previousMatch()
+        #expect(state.inFileFindState.currentMatchIndex == 4) // wrapped to last
+
+        // Case-sensitive (Aa)
+        state.inFileFindState.isCaseSensitive = true
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        #expect(state.inFileFindState.matches.count == 4) // excludes "Alpha"
+
+        // Whole word (ab)
+        state.inFileFindState.isWholeWord = true
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        #expect(state.inFileFindState.matches.count == 2) // only standalone "alpha"
+
+        // Regex (.*) + invalid regex guard
+        state.inFileFindState.isCaseSensitive = false
+        state.inFileFindState.isWholeWord = false
+        state.inFileFindState.isRegex = true
+        state.inFileFindState.query = "alpha\\d+"
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        #expect(state.inFileFindState.matches.count == 1)
+
+        state.inFileFindState.query = "[invalid"
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        #expect(state.inFileFindState.errorMessage != nil)
+        #expect(state.inFileFindState.matches.isEmpty)
+
+        // 5. Replace single & Replace All with preserve case
+        state.inFileFindState.isRegex = false
+        state.inFileFindState.isWholeWord = true
+        state.inFileFindState.isCaseSensitive = false
+        state.inFileFindState.preserveCase = true
+        state.inFileFindState.query = "alpha"
+        state.inFileFindState.replaceText = "beta"
+        state.inFileFindState.lastEditorCaretOffset = 0
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        #expect(state.inFileFindState.matches.count == 3) // alpha, Alpha, alpha
+
+        state.replaceCurrentInFileMatch()
+        #expect(state.hasUnsavedDiffEdits == true)
+        #expect(state.editedRightContent.hasPrefix("let beta = 1"))
+        #expect(state.inFileFindState.matches.count == 2)
+
+        state.replaceAllInFileMatches()
+        #expect(state.editedRightContent.contains("let Beta = 2"))
+        #expect(state.editedRightContent.contains("let alpha2 = beta + 1"))
+        #expect(state.inFileFindState.matches.isEmpty)
+
+        // 6. Side-by-side mode highlights both right & left panes
+        state.diffDisplayMode = .sideBySide
+        state.inFileFindState.isWholeWord = false
+        state.inFileFindState.query = "let"
+        state.refreshInFileFind(preserveCurrentLocation: false, scrollToActive: false)
+        let payload = state.inFileFindState.highlightPayload()
+        #expect(payload.isActive == true)
+        #expect(payload.rightMatches.count == 4)
+        #expect(payload.leftMatches.count == 2)
+
+        // 7. Closing find bar restores editor focus token; closing diff closes find bar
+        let focusBefore = state.inFileFindState.focusEditorToken
+        state.closeInFileFind(restoreEditorFocus: true)
+        #expect(state.inFileFindState.isPresented == false)
+        #expect(state.inFileFindState.focusEditorToken == focusBefore + 1)
+
+        state.openInFileFind()
+        #expect(state.inFileFindState.isPresented == true)
+        state.closeDiff()
+        #expect(state.inFileFindState.isPresented == false)
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

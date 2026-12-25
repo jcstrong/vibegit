@@ -394,6 +394,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     // Navigation & Search
     case findAction = "nav.findAction"
     case switchRepo = "nav.switchRepo"
+    case searchFiles = "nav.searchFiles"
     case searchLog = "nav.searchLog"
     case openRepo = "nav.openRepo"
     case openSettings = "nav.openSettings"
@@ -413,6 +414,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case generateCommitMessage = "git.generateCommitMessage"
 
     // Diff & Editor
+    case findInFile = "diff.findInFile"
     case saveDiff = "diff.save"
     case nextHunk = "diff.nextHunk"
     case prevHunk = "diff.prevHunk"
@@ -444,6 +446,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .findAction: return "查找操作 / 命令面板"
         case .switchRepo: return "快速切换仓库"
+        case .searchFiles: return "全局搜索 (搜索文件)"
         case .searchLog: return "搜索 Git 提交日志"
         case .openRepo: return "添加 Git 仓库..."
         case .openSettings: return "打开设置..."
@@ -459,6 +462,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .refresh: return "刷新当前仓库"
         case .toggleAmend: return "切换 Amend 模式"
         case .generateCommitMessage: return "AI 生成提交信息"
+        case .findInFile: return "文件内搜索 (Find)"
         case .saveDiff: return "保存当前编辑器修改"
         case .nextHunk: return "下一个差异块"
         case .prevHunk: return "上一个差异块"
@@ -484,11 +488,11 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var category: ShortcutCategory {
         switch self {
-        case .findAction, .switchRepo, .searchLog, .openRepo, .openSettings, .openKeymap:
+        case .findAction, .switchRepo, .searchFiles, .searchLog, .openRepo, .openSettings, .openKeymap:
             return .navigation
         case .focusCommit, .commit, .commitAndPush, .push, .pull, .fetch, .branches, .rollbackFile, .refresh, .toggleAmend, .generateCommitMessage:
             return .git
-        case .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder:
+        case .findInFile, .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder:
             return .diff
         case .closeActivePanel, .toggleGitLog, .toggleTerminal, .toggleAIDrawer, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
             return .view
@@ -501,6 +505,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .findAction: return "command"
         case .switchRepo: return "folder.badge.gearshape"
+        case .searchFiles: return "magnifyingglass"
         case .searchLog: return "magnifyingglass"
         case .openRepo: return "folder.badge.plus"
         case .openSettings: return "gearshape"
@@ -516,6 +521,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .refresh: return "arrow.clockwise"
         case .toggleAmend: return "pencil.and.outline"
         case .generateCommitMessage: return "sparkles"
+        case .findInFile: return "doc.text.magnifyingglass"
         case .saveDiff: return "square.and.arrow.down"
         case .nextHunk: return "chevron.down"
         case .prevHunk: return "chevron.up"
@@ -545,8 +551,10 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(key: .a, modifiers: [.command, .shift])
         case .switchRepo:
             return KeyShortcut(key: .backslash, modifiers: [.command])
-        case .searchLog:
+        case .searchFiles:
             return KeyShortcut(key: .f, modifiers: [.command, .shift])
+        case .searchLog:
+            return KeyShortcut(key: .f, modifiers: [.option, .command])
         case .openRepo:
             return KeyShortcut(key: .o, modifiers: [.command])
         case .openSettings:
@@ -575,6 +583,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(key: .a, modifiers: [.control, .option])
         case .generateCommitMessage:
             return KeyShortcut(key: .g, modifiers: [.option, .command])
+        case .findInFile:
+            return KeyShortcut(key: .f, modifiers: [.command])
         case .saveDiff:
             return KeyShortcut(key: .s, modifiers: [.command])
         case .nextHunk:
@@ -622,7 +632,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .findAction: return "IDEA: Find Action (⌘⇧A / ⇧⇧)"
         case .switchRepo: return "快速切换仓库 / Worktree"
-        case .searchLog: return "IDEA: Find in Files / Log"
+        case .searchFiles: return "VS Code: 全局搜索 (⇧⌘F)"
+        case .searchLog: return "搜索 Git 提交历史日志"
         case .openRepo: return "IDEA: Open..."
         case .openSettings: return "IDEA: Settings..."
         case .openKeymap: return "IDEA: Keymap"
@@ -637,6 +648,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .refresh: return "IDEA: Reload / Refresh"
         case .toggleAmend: return "切换修正最近一次提交"
         case .generateCommitMessage: return "AI 自动生成提交信息"
+        case .findInFile: return "VS Code: 文件内搜索 (⌘F)"
         case .saveDiff: return "IDEA: Save All (⌘S)"
         case .nextHunk: return "IDEA: Next Change"
         case .prevHunk: return "IDEA: Previous Change"
@@ -664,6 +676,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .findAction: return ["find", "action", "command", "palette", "search", "命令", "查找", "操作", "面板"]
         case .switchRepo: return ["repo", "repository", "worktree", "switch", "仓库", "切换"]
+        case .searchFiles: return ["search", "find", "files", "global", "project", "grep", "全局搜索", "搜索", "文件"]
         case .searchLog: return ["log", "search", "grep", "history", "commit", "日志", "搜索", "历史"]
         case .openRepo: return ["open", "add", "repo", "folder", "添加", "打开", "仓库"]
         case .openSettings: return ["settings", "preferences", "config", "设置", "偏好"]
@@ -679,6 +692,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .refresh: return ["refresh", "reload", "status", "刷新"]
         case .toggleAmend: return ["amend", "修正", "修改提交"]
         case .generateCommitMessage: return ["ai", "generate", "commit", "message", "生成", "提交信息"]
+        case .findInFile: return ["find", "search", "file", "in-file", "replace", "文件内搜索", "查找", "替换"]
         case .saveDiff: return ["save", "editor", "保存", "修改"]
         case .nextHunk: return ["next", "hunk", "diff", "change", "下一个", "差异块"]
         case .prevHunk: return ["prev", "previous", "hunk", "diff", "change", "上一个", "差异块"]

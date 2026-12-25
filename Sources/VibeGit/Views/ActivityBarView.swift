@@ -18,7 +18,7 @@ struct ActivityBarView: View {
             ActivityIconButton(
                 systemImage: "magnifyingglass",
                 isActive: appState.activeSidebarTab == .search,
-                tooltip: "搜索"
+                tooltip: appState.shortcutManager.tooltip("搜索", for: .searchFiles)
             ) {
                 appState.selectSidebarTab(.search)
             }

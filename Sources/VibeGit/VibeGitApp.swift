@@ -54,6 +54,8 @@ struct VibeGitApp: App {
             CommandMenu("导航") {
                 shortcutMenuButton(.findAction, shortcuts: shortcuts)
                 shortcutMenuButton(.switchRepo, shortcuts: shortcuts)
+                shortcutMenuButton(.searchFiles, shortcuts: shortcuts)
+                shortcutMenuButton(.findInFile, shortcuts: shortcuts)
                 shortcutMenuButton(.searchLog, shortcuts: shortcuts)
             }
 

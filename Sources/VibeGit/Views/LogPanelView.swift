@@ -403,7 +403,7 @@ struct CommitDetailSplitPaneView: View {
                             defaultEditorName: appState.defaultExternalEditor.name,
                             onSelectFile: { file in
                                 if let hash = appState.selectedCommitID {
-                                    appState.requestNavigationWithUnsavedGuard {
+                                    appState.requestDiffPreviewNavigationWithUnsavedGuard(targetPath: file.path) {
                                         await appState.openCommitDiff(commitHash: hash, file: file)
                                     }
                                 }

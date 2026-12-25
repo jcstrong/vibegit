@@ -256,6 +256,11 @@ struct DiffScrollAnchor: Equatable, Hashable, Sendable {
     let rightLine: Int
 }
 
+struct DiffJumpLocation: Equatable, Hashable, Sendable {
+    let leftLine: Int
+    let rightLine: Int
+}
+
 struct DiffSideResult: Sendable, Equatable {
     let leftContent: String
     let rightContent: String
@@ -276,6 +281,27 @@ struct DiffSideResult: Sendable, Equatable {
 
     var isNonUTF8: Bool {
         detectedEncodingName != nil
+    }
+
+    /// Returns the 1-based (leftLine, rightLine) of the first diff change, or nil when there are no diffs.
+    var firstDiffLocation: DiffJumpLocation? {
+        guard guardReason == nil else { return nil }
+        if let firstHunk = hunks.first {
+            let firstChangedLeft = firstHunk.lines.first(where: { $0.kind == .deleted })?.oldLineNumber
+            let firstChangedRight = firstHunk.lines.first(where: { $0.kind == .added })?.newLineNumber
+            let leftLine = max(1, firstChangedLeft ?? firstHunk.oldStart)
+            let rightLine = max(1, firstChangedRight ?? firstHunk.newStart)
+            return DiffJumpLocation(leftLine: leftLine, rightLine: rightLine)
+        }
+        let minLeft = leftHighlights.keys.min()
+        let minRight = rightHighlights.keys.min()
+        if minLeft != nil || minRight != nil {
+            return DiffJumpLocation(
+                leftLine: max(1, minLeft ?? minRight ?? 1),
+                rightLine: max(1, minRight ?? minLeft ?? 1)
+            )
+        }
+        return nil
     }
 
     init(

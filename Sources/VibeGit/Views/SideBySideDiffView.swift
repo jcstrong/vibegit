@@ -3,6 +3,7 @@ import AppKit
 
 struct SideBySideDiffScrollTarget: Equatable {
     let line: Int
+    var leftLine: Int? = nil
     var column: Int? = nil
     var matchLength: Int? = nil
     let token: Int
@@ -66,6 +67,7 @@ struct SideBySideDiffView: NSViewRepresentable {
     let displayMode: DiffDisplayMode
     let fontSize: CGFloat
     let clearToken: Int
+    var rightContentOverride: String? = nil
     var scrollTarget: SideBySideDiffScrollTarget?
     var onRevertHunk: ((DiffHunk) -> Void)?
     var onRightTextChanged: (String) -> Void
@@ -160,6 +162,24 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         applyDisplayMode(to: coordinator)
         applyDiff(to: coordinator, forceUpdateRightText: true)
+        if let target = scrollTarget {
+            coordinator.lastScrollToken = target.token
+            coordinator.scrollBothPanes(
+                toLine: target.line,
+                leftLine: target.leftLine,
+                column: target.column,
+                matchLength: target.matchLength
+            )
+            DispatchQueue.main.async { [weak coordinator] in
+                guard let coordinator, coordinator.lastScrollToken == target.token else { return }
+                coordinator.scrollBothPanes(
+                    toLine: target.line,
+                    leftLine: target.leftLine,
+                    column: target.column,
+                    matchLength: target.matchLength
+                )
+            }
+        }
         return container
     }
 
@@ -191,7 +211,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         let currentIsDark = XcodeTheme.isDarkAppearance(nsView.effectiveAppearance)
         let styleChanged = (coordinator.lastFontSize != fontSize) || (coordinator.lastIsDark != currentIsDark)
         let isNewResult = coordinator.lastAppliedResult != diffResult ||
-            coordinator.lastAppliedFilePath != filePath
+            coordinator.lastAppliedFilePath != filePath ||
+            (rightContentOverride != nil && rightTV.string != rightContentOverride)
 
         if isNewResult {
             coordinator.lastFontSize = fontSize
@@ -221,9 +242,21 @@ struct SideBySideDiffView: NSViewRepresentable {
             coordinator.lastScrollToken = target.token
             coordinator.scrollBothPanes(
                 toLine: target.line,
+                leftLine: target.leftLine,
                 column: target.column,
                 matchLength: target.matchLength
             )
+            if isNewResult {
+                DispatchQueue.main.async { [weak coordinator] in
+                    guard let coordinator, coordinator.lastScrollToken == target.token else { return }
+                    coordinator.scrollBothPanes(
+                        toLine: target.line,
+                        leftLine: target.leftLine,
+                        column: target.column,
+                        matchLength: target.matchLength
+                    )
+                }
+            }
         }
     }
 
@@ -464,12 +497,14 @@ struct SideBySideDiffView: NSViewRepresentable {
         let deletionMarkers = (displayMode == .sourceOnly) ? Set<Int>() : deletionMarkerLines(from: diffResult.hunks)
         let hunkMap = (effectiveEditable && displayMode != .sourceOnly) ? hunksByStartLine(from: diffResult.hunks) : [:]
 
+        let desiredRightContent = rightContentOverride ?? diffResult.rightContent
+
         if forceUpdateRightText {
-            if isSameFile && rightTV.string == diffResult.rightContent, let textStorage = rightTV.textStorage {
+            if isSameFile && rightTV.string == desiredRightContent, let textStorage = rightTV.textStorage {
                 // Same file & identical text (e.g. post-save incremental refresh):
                 // keep textStorage & undoManager intact; only refresh line background highlights & ruler.
                 applyLineHighlights(effectiveRightHighlights, inlineRanges: effectiveRightInline, isLeftPane: false, to: textStorage, isDark: isDark)
-                let rightIndex = LineIndex(text: diffResult.rightContent)
+                let rightIndex = LineIndex(text: desiredRightContent)
                 coordinator.rightLineIndex = rightIndex
                 coordinator.rightRuler?.codeFontSize = fontSize
                 coordinator.rightRuler?.lineIndex = rightIndex
@@ -480,7 +515,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             } else {
                 coordinator.isUpdatingProgrammatically = true
                 let rightAttr = buildAttributedText(
-                    diffResult.rightContent,
+                    desiredRightContent,
                     highlights: effectiveRightHighlights,
                     inlineRanges: effectiveRightInline,
                     isLeftPane: false,
@@ -491,7 +526,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                 rightTV.textStorage?.setAttributedString(rightAttr)
                 coordinator.isUpdatingProgrammatically = false
 
-                let rightIndex = LineIndex(text: diffResult.rightContent)
+                let rightIndex = LineIndex(text: desiredRightContent)
                 coordinator.rightLineIndex = rightIndex
                 coordinator.rightRuler?.codeFontSize = fontSize
                 coordinator.rightRuler?.lineIndex = rightIndex
@@ -1252,14 +1287,34 @@ struct SideBySideDiffView: NSViewRepresentable {
             return min(targetY, targetMaxY)
         }
 
-        func scrollBothPanes(toLine line: Int, column: Int? = nil, matchLength: Int? = nil) {
-            let targetLine = max(1, line)
+        func scrollBothPanes(
+            toLine line: Int,
+            leftLine: Int? = nil,
+            column: Int? = nil,
+            matchLength: Int? = nil
+        ) {
+            let targetRightLine = max(1, line)
+            let targetLeftLine = max(1, leftLine ?? line)
             performWithoutScrollSync {
                 if let leftTV = leftTextView {
-                    scrollTextView(leftTV, lineIndex: leftLineIndex, toLine: targetLine, column: nil, matchLength: nil)
+                    scrollTextView(
+                        leftTV,
+                        in: leftScroll,
+                        lineIndex: leftLineIndex,
+                        toLine: targetLeftLine,
+                        column: nil,
+                        matchLength: nil
+                    )
                 }
                 if let rightTV = rightTextView {
-                    scrollTextView(rightTV, lineIndex: rightLineIndex, toLine: targetLine, column: column, matchLength: matchLength)
+                    scrollTextView(
+                        rightTV,
+                        in: rightScroll,
+                        lineIndex: rightLineIndex,
+                        toLine: targetRightLine,
+                        column: column,
+                        matchLength: matchLength
+                    )
                 }
             }
             leftRuler?.needsDisplay = true
@@ -1268,6 +1323,7 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         private func scrollTextView(
             _ textView: NSTextView,
+            in scrollView: NSScrollView?,
             lineIndex: LineIndex,
             toLine targetLine: Int,
             column: Int?,
@@ -1278,6 +1334,35 @@ struct SideBySideDiffView: NSViewRepresentable {
             let offset = lineIndex.utf16Offset(forLine: targetLine)
             let clampedLoc = min(offset, max(0, nsString.length - 1))
             let lineRange = nsString.lineRange(for: NSRange(location: clampedLoc, length: 0))
+
+            if let layoutManager = textView.layoutManager,
+               let textContainer = textView.textContainer {
+                layoutManager.ensureLayout(forCharacterRange: lineRange)
+                if let scrollView {
+                    let visibleHeight = scrollView.contentView.bounds.height
+                    if visibleHeight > 0 {
+                        let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                        let lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                        let usedHeight = max(textView.bounds.height, layoutManager.usedRect(for: textContainer).height + textView.textContainerInset.height * 2)
+                        let maxY = max(0, usedHeight - visibleHeight)
+                        let topContextPadding = min(max(lineRect.height * 4, 48), visibleHeight * 0.25)
+                        let desiredY = min(
+                            max(0, lineRect.origin.y + textView.textContainerInset.height - topContextPadding),
+                            maxY
+                        )
+                        let currentX = scrollView.contentView.bounds.origin.x
+                        scrollView.contentView.scroll(to: NSPoint(x: currentX, y: desiredY))
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                    } else {
+                        textView.scrollRangeToVisible(lineRange)
+                    }
+                } else {
+                    textView.scrollRangeToVisible(lineRange)
+                }
+            } else {
+                textView.scrollRangeToVisible(lineRange)
+            }
+
             if let column, let matchLength, matchLength > 0 {
                 let start = min(lineRange.location + max(0, column), nsString.length)
                 let len = min(matchLength, max(0, nsString.length - start))
@@ -1285,8 +1370,6 @@ struct SideBySideDiffView: NSViewRepresentable {
                 textView.setSelectedRange(matchRange)
                 textView.scrollRangeToVisible(matchRange)
                 textView.showFindIndicator(for: matchRange)
-            } else {
-                textView.scrollRangeToVisible(lineRange)
             }
         }
 

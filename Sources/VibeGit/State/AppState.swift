@@ -33,6 +33,45 @@ enum DiffTarget: Equatable {
     }
 }
 
+enum WorkspaceTabKind: Equatable, Sendable {
+    /// Reusable preview tab for single-click Diff viewing (working tree or commit diff)
+    case diffPreview
+    /// Pinned source editor tab opened via double-click / file explorer / search / built-in editor
+    case sourceFile
+}
+
+struct WorkspaceTab: Identifiable, Equatable {
+    let id: UUID
+    var kind: WorkspaceTabKind
+    var target: DiffTarget
+    var displayMode: DiffDisplayMode
+    var diffResult: DiffSideResult?
+    var editedRightContent: String
+    var hasUnsavedEdits: Bool
+
+    init(
+        id: UUID = UUID(),
+        kind: WorkspaceTabKind,
+        target: DiffTarget,
+        displayMode: DiffDisplayMode,
+        diffResult: DiffSideResult? = nil,
+        editedRightContent: String = "",
+        hasUnsavedEdits: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.target = target
+        self.displayMode = displayMode
+        self.diffResult = diffResult
+        self.editedRightContent = editedRightContent
+        self.hasUnsavedEdits = hasUnsavedEdits
+    }
+
+    var fileName: String {
+        (target.filePath as NSString).lastPathComponent
+    }
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -153,7 +192,9 @@ final class AppState {
     var defaultExternalEditorID: String = ExternalEditorService.defaultEditorID
     var doubleClickOpensExternal: Bool = ExternalEditorService.doubleClickOpensExternal
 
-    // Diff state
+    // Diff & Workspace Tab state
+    var workspaceTabs: [WorkspaceTab] = []
+    var activeWorkspaceTabID: UUID? = nil
     var diffTarget: DiffTarget?
     var diffResult: DiffSideResult?
     var diffDisplayMode: DiffDisplayMode = .sideBySide
@@ -167,6 +208,14 @@ final class AppState {
     var lineJumpLine: Int = 1
     var lineJumpColumn: Int? = nil
     var lineJumpLength: Int? = nil
+    var diffAutoJumpToken: Int = 0
+    var diffAutoJumpLeftLine: Int = 1
+    var diffAutoJumpRightLine: Int = 1
+
+    var activeWorkspaceTab: WorkspaceTab? {
+        guard let activeWorkspaceTabID else { return nil }
+        return workspaceTabs.first(where: { $0.id == activeWorkspaceTabID })
+    }
 
     struct PendingCherryPick: Equatable {
         let commitHash: String
@@ -331,6 +380,10 @@ final class AppState {
     func setUserDiffDisplayMode(_ mode: DiffDisplayMode) {
         preferredDiffDisplayMode = mode
         diffDisplayMode = mode
+        if let activeID = activeWorkspaceTabID,
+           let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+            workspaceTabs[idx].displayMode = mode
+        }
     }
 
     func triggerHunkJump(offset: Int) {
@@ -483,20 +536,23 @@ final class AppState {
         column: Int? = nil,
         matchLength: Int? = nil
     ) {
-        if let line,
-           case let .workingFile(existing) = diffTarget,
-           existing.path == relativePath,
-           diffResult != nil {
+        if let existingTab = workspaceTabs.first(where: { $0.kind == .sourceFile && $0.target.filePath == relativePath }),
+           existingTab.diffResult != nil {
+            if activeWorkspaceTabID != existingTab.id {
+                selectWorkspaceTab(id: existingTab.id)
+            }
             showTerminalOverlay = false
-            requestLineJump(line: line, column: column, matchLength: matchLength)
+            if let line {
+                requestLineJump(line: line, column: column, matchLength: matchLength)
+            }
             return
         }
 
         let file = workingChanges.first(where: { $0.path == relativePath })
             ?? FileChange(path: relativePath, status: .modified, isChecked: false)
-        requestNavigationWithUnsavedGuard { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
-            await self.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+            await self.openWorkingDiff(for: file, preferredMode: .sourceOnly, autoScrollToDiff: false)
             if let line {
                 self.requestLineJump(line: line, column: column, matchLength: matchLength)
             }
@@ -508,6 +564,12 @@ final class AppState {
         lineJumpColumn = column
         lineJumpLength = matchLength
         lineJumpToken += 1
+    }
+
+    func requestDiffAutoJump(leftLine: Int, rightLine: Int) {
+        diffAutoJumpLeftLine = max(1, leftLine)
+        diffAutoJumpRightLine = max(1, rightLine)
+        diffAutoJumpToken += 1
     }
 
     func selectAdjacentChangedFile(offset: Int) {
@@ -1008,6 +1070,25 @@ final class AppState {
         }
     }
 
+    /// Guards single-click diff preview navigation only when the reusable diff preview tab itself has unsaved edits for a different file.
+    func requestDiffPreviewNavigationWithUnsavedGuard(
+        targetPath: String,
+        _ action: @escaping () async -> Void
+    ) {
+        syncActiveTabFromCurrentDiffState()
+        if let previewTab = workspaceTabs.first(where: { $0.kind == .diffPreview }),
+           previewTab.hasUnsavedEdits,
+           previewTab.target.filePath != targetPath {
+            if activeWorkspaceTabID != previewTab.id {
+                selectWorkspaceTab(id: previewTab.id)
+            }
+            pendingUnsavedAction = action
+            showUnsavedChangesAlert = true
+        } else {
+            Task { await action() }
+        }
+    }
+
     func confirmSaveAndProceed() async {
         showUnsavedChangesAlert = false
         let action = pendingUnsavedAction
@@ -1076,8 +1157,8 @@ final class AppState {
         }
         let workingFile = workingChanges.first(where: { $0.path == file.path })
             ?? FileChange(path: file.path, status: .modified, isChecked: false)
-        requestNavigationWithUnsavedGuard { [weak self] in
-            await self?.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly)
+        Task { [weak self] in
+            await self?.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly, autoScrollToDiff: false)
         }
     }
 
@@ -1544,6 +1625,8 @@ final class AppState {
         lastKnownHeadHash = nil
         isCherryPickInProgress = false
         pendingCherryPick = nil
+        workspaceTabs = []
+        activeWorkspaceTabID = nil
         diffTarget = nil
         diffResult = nil
         editedRightContent = ""
@@ -1558,6 +1641,8 @@ final class AppState {
     func closeDiff() {
         diffLoadTask?.cancel()
         diffLoadTask = nil
+        workspaceTabs = []
+        activeWorkspaceTabID = nil
         diffTarget = nil
         diffResult = nil
         editedRightContent = ""
@@ -1631,8 +1716,28 @@ final class AppState {
             }
 
             if case let .workingFile(file) = diffTarget, !hasUnsavedDiffEdits {
+                let currentTab = activeWorkspaceTab
                 if let updated = freshChanges.first(where: { $0.path == file.path }) {
-                    await openWorkingDiff(for: updated, forcePreview: diffResult?.isTruncatedPreview == true)
+                    await openWorkingDiff(
+                        for: updated,
+                        preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
+                        forcePreview: diffResult?.isTruncatedPreview == true,
+                        autoScrollToDiff: false
+                    )
+                } else if currentTab?.kind == .sourceFile {
+                    let fileURL = URL(fileURLWithPath: repoPath).appendingPathComponent(file.path)
+                    if FileManager.default.fileExists(atPath: fileURL.path) {
+                        await openWorkingDiff(
+                            for: FileChange(path: file.path, status: .modified, isChecked: false),
+                            preferredMode: .sourceOnly,
+                            forcePreview: diffResult?.isTruncatedPreview == true,
+                            autoScrollToDiff: false
+                        )
+                    } else if let tabID = currentTab?.id {
+                        forceCloseWorkspaceTab(id: tabID)
+                    }
+                } else if let tabID = currentTab?.id {
+                    forceCloseWorkspaceTab(id: tabID)
                 } else {
                     closeDiff()
                 }
@@ -1733,8 +1838,28 @@ final class AppState {
             // Refresh currently open diff if still relevant
             if case let .workingFile(file) = diffTarget {
                 if !hasUnsavedDiffEdits {
+                    let currentTab = activeWorkspaceTab
                     if let updated = freshChanges.first(where: { $0.path == file.path }) {
-                        await openWorkingDiff(for: updated, forcePreview: diffResult?.isTruncatedPreview == true)
+                        await openWorkingDiff(
+                            for: updated,
+                            preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
+                            forcePreview: diffResult?.isTruncatedPreview == true,
+                            autoScrollToDiff: false
+                        )
+                    } else if currentTab?.kind == .sourceFile {
+                        let fileURL = URL(fileURLWithPath: repoPath).appendingPathComponent(file.path)
+                        if FileManager.default.fileExists(atPath: fileURL.path) {
+                            await openWorkingDiff(
+                                for: FileChange(path: file.path, status: .modified, isChecked: false),
+                                preferredMode: .sourceOnly,
+                                forcePreview: diffResult?.isTruncatedPreview == true,
+                                autoScrollToDiff: false
+                            )
+                        } else if let tabID = currentTab?.id {
+                            forceCloseWorkspaceTab(id: tabID)
+                        }
+                    } else if let tabID = currentTab?.id {
+                        forceCloseWorkspaceTab(id: tabID)
                     } else {
                         closeDiff()
                     }
@@ -2391,8 +2516,14 @@ final class AppState {
         guard let repo = activeRepo else { return }
         do {
             try await git.revertFile(at: repo.path, file: file)
-            if case let .workingFile(openFile) = diffTarget, openFile.path == file.path {
-                closeDiff()
+            if let previewTab = workspaceTabs.first(where: {
+                $0.kind == .diffPreview && $0.target.filePath == file.path
+            }) {
+                forceCloseWorkspaceTab(id: previewTab.id)
+            } else if case let .workingFile(openFile) = diffTarget, openFile.path == file.path {
+                if let activeID = activeWorkspaceTabID, activeWorkspaceTab?.kind != .sourceFile {
+                    forceCloseWorkspaceTab(id: activeID)
+                }
             }
             statusBanner = "已回滚 \(file.path)"
             await refreshActiveRepo(forceReloadLog: false)
@@ -2410,6 +2541,143 @@ final class AppState {
         } catch {
             reportError(error, title: "回滚代码块失败")
         }
+    }
+
+    // MARK: - Workspace Tabs
+
+    private func syncActiveTabFromCurrentDiffState() {
+        guard let activeID = activeWorkspaceTabID,
+              let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) else { return }
+        if let target = diffTarget {
+            workspaceTabs[idx].target = target
+        }
+        workspaceTabs[idx].displayMode = diffDisplayMode
+        workspaceTabs[idx].diffResult = diffResult
+        workspaceTabs[idx].editedRightContent = editedRightContent
+        workspaceTabs[idx].hasUnsavedEdits = hasUnsavedDiffEdits
+    }
+
+    private func applyActiveTabState(_ tab: WorkspaceTab) {
+        activeWorkspaceTabID = tab.id
+        diffTarget = tab.target
+        diffDisplayMode = tab.displayMode
+        diffResult = tab.diffResult
+        editedRightContent = tab.editedRightContent
+        hasUnsavedDiffEdits = tab.hasUnsavedEdits
+        showTerminalOverlay = false
+    }
+
+    func selectWorkspaceTab(id: UUID) {
+        guard let targetIdx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        if activeWorkspaceTabID == id {
+            showTerminalOverlay = false
+            return
+        }
+        syncActiveTabFromCurrentDiffState()
+        diffLoadTask?.cancel()
+        let tab = workspaceTabs[targetIdx]
+        applyActiveTabState(tab)
+        if tab.diffResult == nil {
+            switch tab.target {
+            case let .workingFile(file):
+                Task { [weak self] in
+                    await self?.openWorkingDiff(
+                        for: file,
+                        preferredMode: tab.kind == .sourceFile ? .sourceOnly : tab.displayMode,
+                        autoScrollToDiff: tab.kind == .diffPreview
+                    )
+                }
+            case let .commitFile(commitHash, file):
+                Task { [weak self] in
+                    await self?.openCommitDiff(commitHash: commitHash, file: file, autoScrollToDiff: true)
+                }
+            }
+        }
+    }
+
+    func promotePreviewTabToSource(id: UUID) {
+        syncActiveTabFromCurrentDiffState()
+        guard let idx = workspaceTabs.firstIndex(where: { $0.id == id }),
+              workspaceTabs[idx].kind == .diffPreview else { return }
+        let tab = workspaceTabs[idx]
+        guard case let .workingFile(file) = tab.target, file.status != .deleted else { return }
+
+        if let existingIdx = workspaceTabs.firstIndex(where: {
+            $0.kind == .sourceFile && $0.target.filePath == file.path
+        }) {
+            let existingID = workspaceTabs[existingIdx].id
+            workspaceTabs.remove(at: idx)
+            if let refreshedIdx = workspaceTabs.firstIndex(where: { $0.id == existingID }) {
+                applyActiveTabState(workspaceTabs[refreshedIdx])
+            }
+            return
+        }
+
+        workspaceTabs[idx].kind = .sourceFile
+        workspaceTabs[idx].displayMode = .sourceOnly
+        if activeWorkspaceTabID == id {
+            diffDisplayMode = .sourceOnly
+        }
+    }
+
+    func closeWorkspaceTab(id: UUID) {
+        syncActiveTabFromCurrentDiffState()
+        guard let idx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let tab = workspaceTabs[idx]
+        if tab.hasUnsavedEdits {
+            if activeWorkspaceTabID != id {
+                selectWorkspaceTab(id: id)
+            }
+            requestNavigationWithUnsavedGuard { [weak self] in
+                self?.forceCloseWorkspaceTab(id: id)
+            }
+            return
+        }
+        forceCloseWorkspaceTab(id: id)
+    }
+
+    func forceCloseWorkspaceTab(id: UUID) {
+        guard let idx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let wasActive = (activeWorkspaceTabID == id)
+        workspaceTabs.remove(at: idx)
+        if wasActive {
+            diffLoadTask?.cancel()
+            diffLoadTask = nil
+            if workspaceTabs.isEmpty {
+                activeWorkspaceTabID = nil
+                diffTarget = nil
+                diffResult = nil
+                editedRightContent = ""
+                hasUnsavedDiffEdits = false
+                diffClearToken += 1
+            } else {
+                let nextIdx = min(idx, workspaceTabs.count - 1)
+                applyActiveTabState(workspaceTabs[nextIdx])
+            }
+        }
+    }
+
+    func closeOtherWorkspaceTabs(keeping id: UUID) {
+        syncActiveTabFromCurrentDiffState()
+        guard workspaceTabs.contains(where: { $0.id == id }) else { return }
+        workspaceTabs.removeAll { $0.id != id && !$0.hasUnsavedEdits }
+        if activeWorkspaceTabID != id {
+            selectWorkspaceTab(id: id)
+        }
+    }
+
+    func closeAllWorkspaceTabs() {
+        syncActiveTabFromCurrentDiffState()
+        if let dirtyTab = workspaceTabs.first(where: { $0.hasUnsavedEdits }) {
+            if activeWorkspaceTabID != dirtyTab.id {
+                selectWorkspaceTab(id: dirtyTab.id)
+            }
+            requestNavigationWithUnsavedGuard { [weak self] in
+                self?.closeAllWorkspaceTabs()
+            }
+            return
+        }
+        closeDiff()
     }
 
     // MARK: - Diff & Log Selection
@@ -2445,14 +2713,84 @@ final class AppState {
     func openWorkingDiff(
         for file: FileChange,
         preferredMode: DiffDisplayMode? = nil,
-        forcePreview: Bool = false
+        forcePreview: Bool = false,
+        autoScrollToDiff: Bool = true
     ) async {
         guard let repo = activeRepo else { return }
         let repoPath = repo.path
+        syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
-        diffTarget = .workingFile(file)
-        diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
+
+        let isSourceTabRequest = (preferredMode == .sourceOnly && file.status != .deleted)
+        let initialMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
+        let target: DiffTarget = .workingFile(file)
+        let tabID: UUID
+
+        if isSourceTabRequest {
+            if let existingIdx = workspaceTabs.firstIndex(where: {
+                $0.kind == .sourceFile && $0.target.filePath == file.path
+            }) {
+                let existingID = workspaceTabs[existingIdx].id
+                // Clean up any transient diff preview tab for the same file (e.g., click 1 of a double-click)
+                workspaceTabs.removeAll { $0.kind == .diffPreview && $0.target.filePath == file.path }
+                if let refreshedIdx = workspaceTabs.firstIndex(where: { $0.id == existingID }) {
+                    workspaceTabs[refreshedIdx].target = target
+                    workspaceTabs[refreshedIdx].displayMode = .sourceOnly
+                    applyActiveTabState(workspaceTabs[refreshedIdx])
+                    if workspaceTabs[refreshedIdx].hasUnsavedEdits && workspaceTabs[refreshedIdx].diffResult != nil {
+                        return
+                    }
+                    tabID = existingID
+                } else {
+                    let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
+                    workspaceTabs.append(newTab)
+                    applyActiveTabState(newTab)
+                    tabID = newTab.id
+                }
+            } else if let previewIdx = workspaceTabs.firstIndex(where: {
+                $0.kind == .diffPreview && $0.target.filePath == file.path
+            }) {
+                // Promote the same-file diff preview tab directly into a pinned source tab
+                let wasWorkingFile: Bool
+                if case .workingFile = workspaceTabs[previewIdx].target {
+                    wasWorkingFile = true
+                } else {
+                    wasWorkingFile = false
+                }
+                workspaceTabs[previewIdx].kind = .sourceFile
+                workspaceTabs[previewIdx].target = target
+                workspaceTabs[previewIdx].displayMode = .sourceOnly
+                applyActiveTabState(workspaceTabs[previewIdx])
+                if wasWorkingFile && workspaceTabs[previewIdx].hasUnsavedEdits && workspaceTabs[previewIdx].diffResult != nil {
+                    return
+                }
+                tabID = workspaceTabs[previewIdx].id
+            } else {
+                let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
+                workspaceTabs.append(newTab)
+                applyActiveTabState(newTab)
+                tabID = newTab.id
+            }
+        } else {
+            if let previewIdx = workspaceTabs.firstIndex(where: { $0.kind == .diffPreview }) {
+                let isSameTarget = (workspaceTabs[previewIdx].target == target)
+                workspaceTabs[previewIdx].target = target
+                workspaceTabs[previewIdx].displayMode = initialMode
+                if !isSameTarget {
+                    workspaceTabs[previewIdx].diffResult = nil
+                    workspaceTabs[previewIdx].editedRightContent = ""
+                    workspaceTabs[previewIdx].hasUnsavedEdits = false
+                }
+                tabID = workspaceTabs[previewIdx].id
+                applyActiveTabState(workspaceTabs[previewIdx])
+            } else {
+                let newTab = WorkspaceTab(kind: .diffPreview, target: target, displayMode: initialMode)
+                workspaceTabs.append(newTab)
+                tabID = newTab.id
+                applyActiveTabState(newTab)
+            }
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -2464,11 +2802,25 @@ final class AppState {
                     forcePreview: forcePreview
                 )
                 guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
-                self.diffResult = parsed
-                self.editedRightContent = parsed.rightContent
-                self.hasUnsavedDiffEdits = false
-                if preferredMode == nil && self.diffDisplayMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
-                    self.diffDisplayMode = .unified
+                var finalMode = initialMode
+                if preferredMode == nil && finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
+                    finalMode = .unified
+                }
+                if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
+                    self.workspaceTabs[idx].diffResult = parsed
+                    self.workspaceTabs[idx].editedRightContent = parsed.rightContent
+                    self.workspaceTabs[idx].hasUnsavedEdits = false
+                    self.workspaceTabs[idx].displayMode = finalMode
+                }
+                if self.activeWorkspaceTabID == tabID {
+                    self.diffResult = parsed
+                    self.editedRightContent = parsed.rightContent
+                    self.hasUnsavedDiffEdits = false
+                    self.diffDisplayMode = finalMode
+                    if autoScrollToDiff && finalMode != .sourceOnly,
+                       let location = parsed.firstDiffLocation {
+                        self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -2538,13 +2890,39 @@ final class AppState {
         await task.value
     }
 
-    func openCommitDiff(commitHash: String, file: FileChange, forcePreview: Bool = false) async {
+    func openCommitDiff(
+        commitHash: String,
+        file: FileChange,
+        forcePreview: Bool = false,
+        autoScrollToDiff: Bool = true
+    ) async {
         guard let repo = activeRepo else { return }
         let repoPath = repo.path
+        syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
-        diffTarget = .commitFile(commitHash: commitHash, file: file)
-        diffDisplayMode = resolvedDisplayMode(for: file, isCommitFile: true)
+
+        let target: DiffTarget = .commitFile(commitHash: commitHash, file: file)
+        let initialMode = resolvedDisplayMode(for: file, isCommitFile: true)
+        let tabID: UUID
+
+        if let previewIdx = workspaceTabs.firstIndex(where: { $0.kind == .diffPreview }) {
+            let isSameTarget = (workspaceTabs[previewIdx].target == target)
+            workspaceTabs[previewIdx].target = target
+            workspaceTabs[previewIdx].displayMode = initialMode
+            if !isSameTarget {
+                workspaceTabs[previewIdx].diffResult = nil
+                workspaceTabs[previewIdx].editedRightContent = ""
+                workspaceTabs[previewIdx].hasUnsavedEdits = false
+            }
+            tabID = workspaceTabs[previewIdx].id
+            applyActiveTabState(workspaceTabs[previewIdx])
+        } else {
+            let newTab = WorkspaceTab(kind: .diffPreview, target: target, displayMode: initialMode)
+            workspaceTabs.append(newTab)
+            tabID = newTab.id
+            applyActiveTabState(newTab)
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -2557,11 +2935,24 @@ final class AppState {
                     forcePreview: forcePreview
                 )
                 guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
-                self.diffResult = parsed
-                self.editedRightContent = parsed.rightContent
-                self.hasUnsavedDiffEdits = false
-                if self.diffDisplayMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
-                    self.diffDisplayMode = .unified
+                var finalMode = initialMode
+                if finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
+                    finalMode = .unified
+                }
+                if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
+                    self.workspaceTabs[idx].diffResult = parsed
+                    self.workspaceTabs[idx].editedRightContent = parsed.rightContent
+                    self.workspaceTabs[idx].hasUnsavedEdits = false
+                    self.workspaceTabs[idx].displayMode = finalMode
+                }
+                if self.activeWorkspaceTabID == tabID {
+                    self.diffResult = parsed
+                    self.editedRightContent = parsed.rightContent
+                    self.hasUnsavedDiffEdits = false
+                    self.diffDisplayMode = finalMode
+                    if autoScrollToDiff, let location = parsed.firstDiffLocation {
+                        self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -2576,7 +2967,11 @@ final class AppState {
         guard let target = diffTarget else { return }
         switch target {
         case let .workingFile(file):
-            await openWorkingDiff(for: file, forcePreview: true)
+            await openWorkingDiff(
+                for: file,
+                preferredMode: activeWorkspaceTab?.kind == .sourceFile ? .sourceOnly : nil,
+                forcePreview: true
+            )
         case let .commitFile(commitHash, file):
             await openCommitDiff(commitHash: commitHash, file: file, forcePreview: true)
         }
@@ -2589,6 +2984,11 @@ final class AppState {
               !result.isNonUTF8 else { return }
         editedRightContent = newText
         hasUnsavedDiffEdits = (newText != result.rightContent)
+        if let activeID = activeWorkspaceTabID,
+           let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+            workspaceTabs[idx].editedRightContent = editedRightContent
+            workspaceTabs[idx].hasUnsavedEdits = hasUnsavedDiffEdits
+        }
     }
 
     @discardableResult
@@ -2605,6 +3005,10 @@ final class AppState {
             suppressFileWatcherUntil = Date().addingTimeInterval(0.8)
             try editedRightContent.write(to: fileURL, atomically: true, encoding: .utf8)
             hasUnsavedDiffEdits = false
+            if let activeID = activeWorkspaceTabID,
+               let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                workspaceTabs[idx].hasUnsavedEdits = false
+            }
             statusBanner = "已保存 \(file.path)"
             await refreshWorkingStatusOnly()
             return true

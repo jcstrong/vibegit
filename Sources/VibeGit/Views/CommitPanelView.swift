@@ -191,7 +191,7 @@ struct CommitPanelView: View {
                             installedEditors: appState.installedEditors,
                             defaultEditorName: appState.defaultExternalEditor.name,
                             onSelectFile: { file in
-                                appState.requestNavigationWithUnsavedGuard {
+                                appState.requestDiffPreviewNavigationWithUnsavedGuard(targetPath: file.path) {
                                     await appState.openWorkingDiff(for: file)
                                 }
                             },
@@ -200,15 +200,23 @@ struct CommitPanelView: View {
                                 if appState.doubleClickOpensExternal {
                                     appState.openInExternalEditor(relativePath: file.path)
                                 } else {
-                                    appState.requestNavigationWithUnsavedGuard {
-                                        await appState.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+                                    Task {
+                                        await appState.openWorkingDiff(
+                                            for: file,
+                                            preferredMode: .sourceOnly,
+                                            autoScrollToDiff: false
+                                        )
                                     }
                                 }
                             },
                             onOpenInBuiltInEditor: { file in
                                 guard file.status != .deleted else { return }
-                                appState.requestNavigationWithUnsavedGuard {
-                                    await appState.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+                                Task {
+                                    await appState.openWorkingDiff(
+                                        for: file,
+                                        preferredMode: .sourceOnly,
+                                        autoScrollToDiff: false
+                                    )
                                 }
                             },
                             onOpenInExternalEditor: { file, editor in

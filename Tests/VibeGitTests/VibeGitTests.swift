@@ -3051,6 +3051,202 @@ struct VibeGitTests {
         }
     }
 
+    @Test("DiffSideResult.firstDiffLocation skips leading context and locates exact first changed line")
+    func firstDiffLocationFindsExactChangedLine() {
+        let baseLines = (1...150).map { "line \($0)" }
+        var modifiedLines = baseLines
+        modifiedLines[119] = "line 120 MODIFIED" // 1-based line 120
+        let unified = """
+        diff --git a/sample.swift b/sample.swift
+        index 1111111..2222222 100644
+        --- a/sample.swift
+        +++ b/sample.swift
+        @@ -117,7 +117,7 @@
+         line 117
+         line 118
+         line 119
+        -line 120
+        +line 120 MODIFIED
+         line 121
+         line 122
+         line 123
+        """
+        let result = DiffParser.buildSideBySide(
+            leftContent: baseLines.joined(separator: "\n") + "\n",
+            rightContent: modifiedLines.joined(separator: "\n") + "\n",
+            unifiedDiff: unified
+        )
+        let loc = result.firstDiffLocation
+        #expect(loc == DiffJumpLocation(leftLine: 120, rightLine: 120))
+    }
+
+    @Test("Workspace tabs: double-click opens pinned source tab, single-click diff reuses preview tab and auto-jumps to diff location")
+    @MainActor
+    func workspaceTabsAndSingleClickDiffAutoJump() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-tabs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let baseLinesA = (1...140).map { "let a\($0) = \($0)" }
+        let baseLinesB = (1...140).map { "let b\($0) = \($0)" }
+        let fileA = tempDir.appendingPathComponent("FileA.swift")
+        let fileB = tempDir.appendingPathComponent("FileB.swift")
+        try (baseLinesA.joined(separator: "\n") + "\n").write(to: fileA, atomically: true, encoding: .utf8)
+        try (baseLinesB.joined(separator: "\n") + "\n").write(to: fileB, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial"], in: repoPath)
+
+        // Modify line 95 in FileA and line 120 in FileB
+        var modA = baseLinesA
+        modA[94] = "let a95 = 9999"
+        try (modA.joined(separator: "\n") + "\n").write(to: fileA, atomically: true, encoding: .utf8)
+
+        var modB = baseLinesB
+        modB[119] = "let b120 = 8888"
+        try (modB.joined(separator: "\n") + "\n").write(to: fileB, atomically: true, encoding: .utf8)
+
+        let state = AppState(repoDefaults: UserDefaults(suiteName: "vibegit-tabs-\(UUID().uuidString)")!)
+        await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
+
+        let changeA = FileChange(path: "FileA.swift", status: .modified)
+        let changeB = FileChange(path: "FileB.swift", status: .modified)
+
+        // 1. Single-click FileA -> opens diff preview tab & auto-jumps to line 95
+        let jumpTokenBeforeA = state.diffAutoJumpToken
+        await state.openWorkingDiff(for: changeA)
+        #expect(state.workspaceTabs.count == 1)
+        #expect(state.workspaceTabs[0].kind == .diffPreview)
+        #expect(state.workspaceTabs[0].target.filePath == "FileA.swift")
+        #expect(state.diffAutoJumpToken == jumpTokenBeforeA + 1)
+        #expect(state.diffAutoJumpRightLine == 95)
+        #expect(state.diffAutoJumpLeftLine == 95)
+
+        // 2. Single-click FileB -> reuses diff preview tab & auto-jumps to line 120
+        let jumpTokenBeforeB = state.diffAutoJumpToken
+        await state.openWorkingDiff(for: changeB)
+        #expect(state.workspaceTabs.count == 1)
+        #expect(state.workspaceTabs[0].kind == .diffPreview)
+        #expect(state.workspaceTabs[0].target.filePath == "FileB.swift")
+        #expect(state.diffAutoJumpToken == jumpTokenBeforeB + 1)
+        #expect(state.diffAutoJumpRightLine == 120)
+        #expect(state.diffAutoJumpLeftLine == 120)
+
+        // 3. Double-click FileB -> promotes same-file preview tab directly into a pinned source tab (no duplicate, no diff jump)
+        let jumpTokenBeforeDoubleClickB = state.diffAutoJumpToken
+        await state.openWorkingDiff(for: changeB, preferredMode: .sourceOnly, autoScrollToDiff: false)
+        #expect(state.workspaceTabs.count == 1)
+        #expect(state.workspaceTabs[0].kind == .sourceFile)
+        #expect(state.workspaceTabs[0].displayMode == .sourceOnly)
+        #expect(state.workspaceTabs[0].target.filePath == "FileB.swift")
+        #expect(state.diffAutoJumpToken == jumpTokenBeforeDoubleClickB)
+
+        // Make an unsaved edit in FileB source tab
+        let tabBID = state.workspaceTabs[0].id
+        state.updateEditedRightContent("// unsaved edit in B\n")
+        #expect(state.hasUnsavedDiffEdits == true)
+
+        // 4. Double-click FileA -> opens a second pinned source tab while preserving FileB's unsaved edit
+        await state.openWorkingDiff(for: changeA, preferredMode: .sourceOnly, autoScrollToDiff: false)
+        #expect(state.workspaceTabs.count == 2)
+        #expect(state.workspaceTabs.map(\.kind) == [.sourceFile, .sourceFile])
+        #expect(state.activeWorkspaceTab?.target.filePath == "FileA.swift")
+        #expect(state.hasUnsavedDiffEdits == false)
+
+        // 5. Single-click FileA -> opens diff preview tab alongside the 2 source tabs and auto-jumps to line 95
+        let jumpTokenBeforeDiffA = state.diffAutoJumpToken
+        await state.openWorkingDiff(for: changeA)
+        #expect(state.workspaceTabs.count == 3)
+        #expect(state.activeWorkspaceTab?.kind == .diffPreview)
+        #expect(state.diffAutoJumpToken == jumpTokenBeforeDiffA + 1)
+        #expect(state.diffAutoJumpRightLine == 95)
+
+        // 6. Switch back to FileB source tab -> unsaved edit is intact
+        state.selectWorkspaceTab(id: tabBID)
+        #expect(state.activeWorkspaceTabID == tabBID)
+        #expect(state.diffDisplayMode == .sourceOnly)
+        #expect(state.hasUnsavedDiffEdits == true)
+        #expect(state.editedRightContent == "// unsaved edit in B\n")
+
+        // 7. Double-clicking FileA while FileA already has both a source tab and a diff preview tab
+        //    removes the transient diff preview tab and activates the existing source tab
+        await state.openWorkingDiff(for: changeA, preferredMode: .sourceOnly, autoScrollToDiff: false)
+        #expect(state.workspaceTabs.count == 2)
+        #expect(state.workspaceTabs.allSatisfy { $0.kind == .sourceFile })
+        #expect(state.activeWorkspaceTab?.target.filePath == "FileA.swift")
+    }
+
+    @Test("SideBySideDiffView scrolls both panes down to target diff line on initial mount")
+    @MainActor
+    func sideBySideDiffViewScrollsToTargetDiffLine() async throws {
+        let baseLines = (1...200).map { "let line\($0) = \($0)" }
+        var modLines = baseLines
+        modLines[149] = "let line150 = 999999"
+        let unified = """
+        diff --git a/Big.swift b/Big.swift
+        index 1111111..2222222 100644
+        --- a/Big.swift
+        +++ b/Big.swift
+        @@ -147,7 +147,7 @@
+         let line147 = 147
+         let line148 = 148
+         let line149 = 149
+        -let line150 = 150
+        +let line150 = 999999
+         let line151 = 151
+         let line152 = 152
+         let line153 = 153
+        """
+        let diffResult = DiffParser.buildSideBySide(
+            leftContent: baseLines.joined(separator: "\n") + "\n",
+            rightContent: modLines.joined(separator: "\n") + "\n",
+            unifiedDiff: unified
+        )
+        let loc = try #require(diffResult.firstDiffLocation)
+        #expect(loc == DiffJumpLocation(leftLine: 150, rightLine: 150))
+
+        let target = SideBySideDiffScrollTarget(line: loc.rightLine, leftLine: loc.leftLine, token: 1)
+        let view = SideBySideDiffView(
+            diffResult: diffResult,
+            filePath: "Big.swift",
+            isEditable: true,
+            displayMode: .sideBySide,
+            fontSize: 12.5,
+            clearToken: 0,
+            scrollTarget: target,
+            onRightTextChanged: { _ in }
+        )
+
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+
+        func findScrollViews(in root: NSView) -> [NSScrollView] {
+            var found: [NSScrollView] = []
+            if let sv = root as? NSScrollView { found.append(sv) }
+            for sub in root.subviews { found.append(contentsOf: findScrollViews(in: sub)) }
+            return found
+        }
+
+        let scrollViews = findScrollViews(in: hosting).filter { !$0.isHidden && !($0.superview?.isHidden ?? false) }
+        #expect(scrollViews.count >= 2)
+        for sv in scrollViews.prefix(2) {
+            #expect(sv.contentView.bounds.origin.y > 500)
+        }
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

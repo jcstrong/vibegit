@@ -10,6 +10,11 @@ struct DiffWorkspaceView: View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
+            if !appState.workspaceTabs.isEmpty {
+                workspaceTabBar
+                IslandDivider()
+            }
+
             // Toolbar
             HStack(spacing: 8) {
                 if let target = appState.diffTarget {
@@ -247,6 +252,7 @@ struct DiffWorkspaceView: View {
                             displayMode: appState.diffDisplayMode,
                             fontSize: appState.editorFontSize,
                             clearToken: appState.diffClearToken,
+                            rightContentOverride: appState.hasUnsavedDiffEdits ? appState.editedRightContent : nil,
                             scrollTarget: scrollTarget,
                             onRevertHunk: target.isEditable ? { hunk in
                                 Task { await appState.revertHunk(hunk) }
@@ -257,24 +263,6 @@ struct DiffWorkspaceView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onChange(of: appState.diffTarget) { _, _ in
-                        currentHunkIndex = 0
-                        scrollTarget = nil
-                    }
-                    .onChange(of: appState.hunkJumpToken) { _, _ in
-                        if let hunks = appState.diffResult?.hunks, !hunks.isEmpty {
-                            jumpToHunk(offset: appState.hunkJumpOffset, in: hunks)
-                        }
-                    }
-                    .onChange(of: appState.lineJumpToken) { _, _ in
-                        scrollToken += 1
-                        scrollTarget = SideBySideDiffScrollTarget(
-                            line: appState.lineJumpLine,
-                            column: appState.lineJumpColumn,
-                            matchLength: appState.lineJumpLength,
-                            token: scrollToken
-                        )
-                    }
                 }
             } else {
                 VStack(spacing: 8) {
@@ -285,7 +273,7 @@ struct DiffWorkspaceView: View {
                     Text("点击左侧变更文件或底部提交文件查看并排 Diff")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("双击工作区文件可快速进入源码编辑模式或使用外部编辑器打开")
+                    Text("双击工作区文件可直接以标签页打开源码编辑，单击 Diff 自动跳转到差异位置")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                     Spacer()
@@ -294,6 +282,99 @@ struct DiffWorkspaceView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if scrollTarget == nil,
+               appState.diffAutoJumpToken > 0,
+               appState.diffDisplayMode != .sourceOnly {
+                scrollToken += 1
+                scrollTarget = SideBySideDiffScrollTarget(
+                    line: appState.diffAutoJumpRightLine,
+                    leftLine: appState.diffAutoJumpLeftLine,
+                    token: scrollToken
+                )
+            }
+        }
+        .onChange(of: appState.diffTarget) { _, _ in
+            currentHunkIndex = 0
+        }
+        .onChange(of: appState.diffAutoJumpToken) { _, _ in
+            currentHunkIndex = 0
+            scrollToken += 1
+            scrollTarget = SideBySideDiffScrollTarget(
+                line: appState.diffAutoJumpRightLine,
+                leftLine: appState.diffAutoJumpLeftLine,
+                token: scrollToken
+            )
+        }
+        .onChange(of: appState.hunkJumpToken) { _, _ in
+            if let hunks = appState.diffResult?.hunks, !hunks.isEmpty {
+                jumpToHunk(offset: appState.hunkJumpOffset, in: hunks)
+            }
+        }
+        .onChange(of: appState.lineJumpToken) { _, _ in
+            scrollToken += 1
+            scrollTarget = SideBySideDiffScrollTarget(
+                line: appState.lineJumpLine,
+                column: appState.lineJumpColumn,
+                matchLength: appState.lineJumpLength,
+                token: scrollToken
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceTabBar: some View {
+        let fileNameCounts = Dictionary(grouping: appState.workspaceTabs, by: \.fileName)
+            .mapValues(\.count)
+
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(appState.workspaceTabs) { tab in
+                        let showDisambiguator = (fileNameCounts[tab.fileName] ?? 0) > 1
+                        WorkspaceTabPill(
+                            tab: tab,
+                            isSelected: tab.id == appState.activeWorkspaceTabID,
+                            showParentFolder: showDisambiguator,
+                            onSelect: {
+                                appState.selectWorkspaceTab(id: tab.id)
+                            },
+                            onDoubleClick: {
+                                if tab.kind == .diffPreview {
+                                    appState.promotePreviewTabToSource(id: tab.id)
+                                }
+                            },
+                            onClose: {
+                                appState.closeWorkspaceTab(id: tab.id)
+                            },
+                            onCloseOthers: {
+                                appState.closeOtherWorkspaceTabs(keeping: tab.id)
+                            },
+                            onCloseAll: {
+                                appState.closeAllWorkspaceTabs()
+                            },
+                            onOpenExternal: {
+                                appState.openInExternalEditor(relativePath: tab.target.filePath)
+                            },
+                            onRevealInFinder: {
+                                appState.revealInFinder(relativePath: tab.target.filePath)
+                            }
+                        )
+                        .id(tab.id)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
+            .background(XcodeTheme.islandHeaderSurface)
+            .onChange(of: appState.activeWorkspaceTabID) { _, newID in
+                if let newID {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -377,7 +458,145 @@ struct DiffWorkspaceView: View {
         let nextIndex = (currentHunkIndex + offset + hunks.count) % hunks.count
         currentHunkIndex = nextIndex
         scrollToken += 1
-        let targetLine = max(1, hunks[nextIndex].newStart)
-        scrollTarget = SideBySideDiffScrollTarget(line: targetLine, token: scrollToken)
+        let hunk = hunks[nextIndex]
+        let rightLine = max(1, hunk.lines.first(where: { $0.kind == .added })?.newLineNumber ?? hunk.newStart)
+        let leftLine = max(1, hunk.lines.first(where: { $0.kind == .deleted })?.oldLineNumber ?? hunk.oldStart)
+        scrollTarget = SideBySideDiffScrollTarget(line: rightLine, leftLine: leftLine, token: scrollToken)
+    }
+}
+
+private struct WorkspaceTabPill: View {
+    let tab: WorkspaceTab
+    let isSelected: Bool
+    let showParentFolder: Bool
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
+    let onClose: () -> Void
+    let onCloseOthers: () -> Void
+    let onCloseAll: () -> Void
+    let onOpenExternal: () -> Void
+    let onRevealInFinder: () -> Void
+
+    @State private var isHovering = false
+    @State private var lastTapTimestamp: TimeInterval = 0
+
+    private var parentFolderName: String? {
+        let dir = (tab.target.filePath as NSString).deletingLastPathComponent
+        guard !dir.isEmpty, dir != "." else { return nil }
+        return (dir as NSString).lastPathComponent
+    }
+
+    private var diffBadgeLabel: String? {
+        guard tab.kind == .diffPreview else { return nil }
+        switch tab.target {
+        case .workingFile:
+            return "Diff"
+        case let .commitFile(commitHash, _):
+            return "Diff · \(String(commitHash.prefix(7)))"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 4) {
+                FileIconView(path: tab.target.filePath)
+
+                if let badge = diffBadgeLabel {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(isSelected ? XcodeTheme.brandAccent : .secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(isSelected ? XcodeTheme.brandAccent.opacity(0.14) : Color.secondary.opacity(0.12))
+                        )
+                        .fixedSize()
+                }
+
+                Group {
+                    if tab.kind == .diffPreview {
+                        Text(tab.fileName)
+                            .italic()
+                    } else {
+                        Text(tab.fileName)
+                    }
+                }
+                .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .lineLimit(1)
+
+                if showParentFolder, let parentFolderName {
+                    Text(parentFolderName)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                if tab.hasUnsavedEdits {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                let now = ProcessInfo.processInfo.systemUptime
+                let threshold = min(max(NSEvent.doubleClickInterval, 0.2), 0.45)
+                if (now - lastTapTimestamp) <= threshold {
+                    lastTapTimestamp = 0
+                    onDoubleClick()
+                } else {
+                    lastTapTimestamp = now
+                    onSelect()
+                }
+            }
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isHovering || isSelected ? .secondary : .tertiary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovering || isSelected ? 1 : 0.45)
+            .help("关闭标签页")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                .fill(
+                    isSelected
+                        ? XcodeTheme.selectionFill
+                        : (isHovering ? XcodeTheme.rowHoverFill : XcodeTheme.islandSurface.opacity(0.7))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                .strokeBorder(
+                    isSelected ? XcodeTheme.selectionBorder : XcodeTheme.controlBorder.opacity(0.6),
+                    lineWidth: 1
+                )
+        )
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help(tab.target.filePath)
+        .contextMenu {
+            if tab.kind == .diffPreview, case let .workingFile(file) = tab.target, file.status != .deleted {
+                Button("固定为源码标签页") {
+                    onDoubleClick()
+                }
+                Divider()
+            }
+            Button("关闭标签页", action: onClose)
+            Button("关闭其他标签页", action: onCloseOthers)
+            Button("关闭全部标签页", action: onCloseAll)
+            Divider()
+            Button("在外部编辑器打开", action: onOpenExternal)
+            Button("在 Finder 中显示", action: onRevealInFinder)
+        }
     }
 }

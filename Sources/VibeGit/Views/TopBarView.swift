@@ -179,13 +179,19 @@ struct TopBarView: View {
                     .help("点击查看完整错误输出 (stderr)")
 
                     AIGitButton(
-                        title: "AI 解决",
+                        title: appState.hasMergeConflicts ? "交给 Agent 解决" : "AI 解决",
                         systemImage: AIPromptOperation.gitAgent.systemImage,
                         isRunning: appState.isAISessionOperating,
                         style: .errorAction,
-                        helpText: "点击由 AI 直接修复该报错（若有多种处理路径会弹出单次选项卡片）"
+                        helpText: appState.hasMergeConflicts
+                            ? "点击由 AI Agent 解决当前冲突（仅应用更改，不自动提交）"
+                            : "点击由 AI 直接修复该报错（若有多种处理路径会弹出单次选项卡片）"
                     ) {
-                        appState.resolveCurrentErrorWithAI()
+                        if appState.hasMergeConflicts {
+                            appState.resolveConflictsWithAI()
+                        } else {
+                            appState.resolveCurrentErrorWithAI()
+                        }
                     }
                 }
             }

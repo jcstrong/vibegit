@@ -107,22 +107,13 @@ struct CommitLogTableView: NSViewRepresentable {
             if parent.onCherryPickCommit != nil {
                 menu.addItem(.separator())
                 let cherryPickItem = NSMenuItem(
-                    title: "Cherry-Pick 到当前分支",
-                    action: #selector(cherryPickCommitAction(_:)),
+                    title: "Cherry-Pick",
+                    action: #selector(cherryPickNoCommitAction(_:)),
                     keyEquivalent: ""
                 )
                 cherryPickItem.target = self
                 cherryPickItem.representedObject = commit
                 menu.addItem(cherryPickItem)
-
-                let cherryPickNoCommitItem = NSMenuItem(
-                    title: "Cherry-Pick（仅应用更改，不自动提交）",
-                    action: #selector(cherryPickNoCommitAction(_:)),
-                    keyEquivalent: ""
-                )
-                cherryPickNoCommitItem.target = self
-                cherryPickNoCommitItem.representedObject = commit
-                menu.addItem(cherryPickNoCommitItem)
             }
 
             if row == 0 && parent.canUndoHeadCommit && parent.onUndoHeadCommit != nil {

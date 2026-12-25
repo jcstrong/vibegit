@@ -2296,6 +2296,14 @@ final class AppState {
         )
     }
 
+    var hasMergeConflicts: Bool {
+        isCherryPickInProgress || workingChanges.contains(where: { $0.status == .unmerged })
+    }
+
+    var unmergedConflictPaths: [String] {
+        workingChanges.filter { $0.status == .unmerged }.map(\.path)
+    }
+
     func performCherryPick(
         commitHash: String,
         shortHash: String? = nil,
@@ -2334,9 +2342,8 @@ final class AppState {
             case .conflicts(let stderr):
                 await refreshActiveRepo(forceReloadLog: true)
                 let detailText = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = detailText.isEmpty
-                    ? "请在工作区解决冲突文件后，点击左侧「继续」完成 Cherry-Pick，或点击「中止」撤销。"
-                    : "\(detailText)\n\n请在工作区解决冲突文件后，点击左侧「继续」完成 Cherry-Pick，或点击「中止」撤销。"
+                let hint = "可点击「交给 Agent 解决」自动处理冲突，或在工作区手动解决。"
+                let message = detailText.isEmpty ? hint : "\(detailText)\n\n\(hint)"
                 reportError(
                     GitError.commandFailed(command: "git cherry-pick \(displayHash)", code: 1, stderr: message),
                     title: "Cherry-Pick 存在冲突"
@@ -2726,6 +2733,20 @@ final class AppState {
         guard let info = errorInfo else { return }
         showErrorDetailSheet = false
         triggerAIAction(.commandError(title: info.title, detail: info.detail))
+    }
+
+    /// Resolve Cherry-Pick / merge conflicts via AI Agent without auto-committing.
+    func resolveConflictsWithAI() {
+        showErrorDetailSheet = false
+        activeSidebarTab = .ai
+        let conflictPaths = unmergedConflictPaths
+        let summary = conflictPaths.isEmpty ? "当前工作区冲突" : conflictPaths.joined(separator: ", ")
+        let instruction = "请帮我解决当前 Cherry-Pick 产生的文件冲突（仅解决冲突并保留更改在工作区，不要自动提交）：\(summary)"
+        if let info = errorInfo {
+            triggerAIAction(.commandError(title: info.title, detail: info.detail), customUserInstruction: instruction)
+        } else {
+            triggerAIAction(.conflictFile(path: summary), customUserInstruction: instruction)
+        }
     }
 
     /// Unified entrypoint for all AI buttons across VibeGit (errors, branches, conflicts, commits, hunks).

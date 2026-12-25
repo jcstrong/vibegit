@@ -468,9 +468,6 @@ struct CommitDetailSplitPaneView: View {
                 CommitDetailView(
                     detail: appState.selectedCommitDetail,
                     isLoading: appState.isLoadingCommitDetail,
-                    onCherryPick: { detail, noCommit in
-                        appState.requestCherryPick(detail: detail, noCommit: noCommit)
-                    },
                     onClose: {
                         appState.closeCommitDetailPane()
                     }

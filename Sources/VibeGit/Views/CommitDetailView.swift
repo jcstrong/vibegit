@@ -55,31 +55,6 @@ struct CommitDetailView: View {
                     ) {
                         copyToClipboard(detail.fullMessage, toast: "已复制信息")
                     }
-
-                    if let onCherryPick {
-                        Menu {
-                            Button("Cherry-Pick 到当前分支") {
-                                onCherryPick(detail, false)
-                            }
-                            Button("仅应用更改（--no-commit）") {
-                                onCherryPick(detail, true)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
-                                        .fill(XcodeTheme.controlFill)
-                                )
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .instantTooltip("Cherry-Pick 到当前分支")
-                    }
                 }
 
                 if let onClose {

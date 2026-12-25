@@ -65,37 +65,58 @@ struct CommitPanelView: View {
 
             IslandDivider()
 
-            if appState.isCherryPickInProgress {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Text("Cherry-Pick 冲突处理中")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("继续") {
-                        Task { await appState.continueCherryPick() }
+            if appState.hasMergeConflicts {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(appState.unmergedConflictPaths.isEmpty
+                             ? "Cherry-Pick 存在冲突"
+                             : "存在 \(appState.unmergedConflictPaths.count) 个冲突文件")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(appState.isCherryPicking)
-                    .help("解决冲突后暂存并执行 git cherry-pick --continue")
 
-                    Button("中止") {
-                        Task { await appState.abortCherryPick() }
+                    HStack(spacing: 6) {
+                        AIGitButton(
+                            title: "交给 Agent 解决",
+                            systemImage: AIPromptOperation.gitAgent.systemImage,
+                            isRunning: appState.isAISessionOperating,
+                            style: .errorAction,
+                            helpText: "由 AI Agent 分析并解决当前冲突文件（不自动提交）"
+                        ) {
+                            appState.resolveConflictsWithAI()
+                        }
+
+                        Spacer()
+
+                        if appState.isCherryPickInProgress {
+                            Button("继续") {
+                                Task { await appState.continueCherryPick() }
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(appState.isCherryPicking)
+                            .help("解决冲突后暂存并执行 git cherry-pick --continue")
+
+                            Button("中止") {
+                                Task { await appState.abortCherryPick() }
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                            .disabled(appState.isCherryPicking)
+                            .help("执行 git cherry-pick --abort 放弃本次 Cherry-Pick")
+                        }
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
-                    .disabled(appState.isCherryPicking)
-                    .help("执行 git cherry-pick --abort 放弃本次 Cherry-Pick")
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.12))
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.11))
 
-                Divider()
+                IslandDivider()
             }
 
             PersistentSplitView(

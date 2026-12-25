@@ -78,7 +78,7 @@ struct CommitDetailView: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help("将此提交 Cherry-Pick 到当前分支")
+                        .instantTooltip("Cherry-Pick 到当前分支")
                     }
                 }
 

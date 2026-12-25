@@ -441,7 +441,7 @@ struct IslandIconButton: View {
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
         .onHover { isHovering = $0 }
-        .help(helpText)
+        .instantTooltip(helpText)
     }
 }
 

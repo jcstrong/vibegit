@@ -106,51 +106,41 @@ struct DiffWorkspaceView: View {
                     .help(appState.shortcutManager.tooltip("切换 双排并排 / 单栏统一 / 仅源码编辑 模式", for: .cycleDiffMode))
 
                     // External Editor & Finder buttons
-                    Button {
+                    IslandIconButton(
+                        systemImage: "arrow.up.forward.app",
+                        helpText: appState.shortcutManager.tooltip("在外部编辑器打开 (\(appState.defaultExternalEditor.name))", for: .openExternalEditor)
+                    ) {
                         appState.openInExternalEditor(relativePath: target.filePath)
-                    } label: {
-                        Image(systemName: "arrow.up.forward.app")
                     }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help(appState.shortcutManager.tooltip("在外部编辑器打开 (\(appState.defaultExternalEditor.name))", for: .openExternalEditor))
 
-                    Button {
+                    IslandIconButton(
+                        systemImage: "folder",
+                        helpText: appState.shortcutManager.tooltip("在 Finder 中显示", for: .revealInFinder)
+                    ) {
                         appState.revealInFinder(relativePath: target.filePath)
-                    } label: {
-                        Image(systemName: "folder")
                     }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help(appState.shortcutManager.tooltip("在 Finder 中显示", for: .revealInFinder))
                 }
 
                 if let result = appState.diffResult, result.guardReason == nil, !result.hunks.isEmpty {
                     HStack(spacing: 2) {
-                        Button {
+                        IslandIconButton(
+                            systemImage: "chevron.up",
+                            helpText: appState.shortcutManager.tooltip("上一个差异块", for: .prevHunk)
+                        ) {
                             jumpToHunk(offset: -1, in: result.hunks)
-                        } label: {
-                            Image(systemName: "chevron.up")
                         }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .help(appState.shortcutManager.tooltip("上一个差异块", for: .prevHunk))
 
                         Text("\(min(currentHunkIndex + 1, result.hunks.count))/\(result.hunks.count)")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 26)
 
-                        Button {
+                        IslandIconButton(
+                            systemImage: "chevron.down",
+                            helpText: appState.shortcutManager.tooltip("下一个差异块", for: .nextHunk)
+                        ) {
                             jumpToHunk(offset: 1, in: result.hunks)
-                        } label: {
-                            Image(systemName: "chevron.down")
                         }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .help(appState.shortcutManager.tooltip("下一个差异块", for: .nextHunk))
                     }
                 }
 

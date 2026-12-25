@@ -36,17 +36,17 @@ struct CommitPanelView: View {
 
                 Spacer()
 
-                Picker("", selection: $viewMode) {
+                HStack(spacing: 2) {
                     ForEach(FileListViewMode.allCases, id: \.self) { mode in
-                        Image(systemName: mode.systemImage)
-                            .help(mode.helpText)
-                            .tag(mode)
+                        IslandIconButton(
+                            systemImage: mode.systemImage,
+                            isActive: viewMode == mode,
+                            helpText: mode.helpText
+                        ) {
+                            viewMode = mode
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.mini)
-                .frame(width: 56)
 
                 Button("全选") { appState.setAllChecked(true) }
                     .buttonStyle(.borderless)

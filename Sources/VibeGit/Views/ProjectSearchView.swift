@@ -182,13 +182,13 @@ struct ProjectSearchView: View {
 
         VStack(spacing: 0) {
             headerBar
-            Divider()
+            IslandDivider()
             searchControls(state: $state)
-            Divider()
+            IslandDivider()
             resultsArea
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(XcodeTheme.islandSurface)
         .onAppear {
             if searchState.lastSearchedRepoPath != appState.activeRepo?.path {
                 searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
@@ -252,71 +252,74 @@ struct ProjectSearchView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Text("搜索")
                 .font(XcodeTheme.panelHeader)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
             Spacer()
 
-            Button {
+            IslandIconButton(
+                systemImage: "arrow.clockwise",
+                helpText: "刷新搜索"
+            ) {
                 searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11))
             }
-            .buttonStyle(.borderless)
             .disabled(searchState.options.query.isEmpty || appState.activeRepo == nil)
-            .help("刷新搜索")
 
-            Button {
+            IslandIconButton(
+                systemImage: "xmark.circle",
+                helpText: "清除搜索结果"
+            ) {
                 searchState.clearSearch()
-            } label: {
-                Image(systemName: "xmark.circle")
-                    .font(.system(size: 11))
             }
-            .buttonStyle(.borderless)
             .disabled(!searchState.canClear)
-            .help("清除搜索结果")
 
-            Button {
+            IslandIconButton(
+                systemImage: searchState.allFilesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
+                helpText: searchState.allFilesCollapsed ? "全部展开" : "全部折叠"
+            ) {
                 searchState.toggleCollapseAll()
-            } label: {
-                Image(systemName: searchState.allFilesCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
-                    .font(.system(size: 11))
             }
-            .buttonStyle(.borderless)
             .disabled(searchState.result.files.isEmpty)
-            .help(searchState.allFilesCollapsed ? "全部展开" : "全部折叠")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(XcodeTheme.islandHeaderSurface)
     }
 
     // MARK: - Search & Replace Controls
 
     private func searchControls(state: Bindable<WorkspaceSearchState>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 5) {
                 // VS Code-style chevron to toggle Replace row
                 Button {
-                    withAnimation(.easeInOut(duration: 0.12)) {
+                    withAnimation(.easeInOut(duration: 0.14)) {
                         searchState.showReplace.toggle()
                     }
                 } label: {
                     Image(systemName: searchState.showReplace ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 14, height: searchState.showReplace ? 52 : 24)
+                        .frame(width: 16, height: searchState.showReplace ? 58 : 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(searchState.showReplace ? XcodeTheme.controlFill : Color.clear)
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(searchState.showReplace ? "隐藏替换" : "切换替换")
+                .instantTooltip(searchState.showReplace ? "隐藏替换" : "展开替换")
 
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     // Search Input Box
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+
                         TextField("搜索", text: state.options.query)
                             .textFieldStyle(.plain)
                             .font(XcodeTheme.toolbarControl)
@@ -350,24 +353,26 @@ struct ProjectSearchView: View {
                             searchState.options.isRegex.toggle()
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(Color(nsColor: .controlBackgroundColor))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .fill(XcodeTheme.islandSurface)
+                    )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4)
-                            .stroke(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(
                                 searchState.result.errorMessage != nil
                                     ? Color.red.opacity(0.75)
-                                    : (isSearchFieldFocused ? Color.accentColor.opacity(0.75) : Color(nsColor: .separatorColor)),
-                                lineWidth: 1
+                                    : (isSearchFieldFocused ? XcodeTheme.brandAccent.opacity(0.8) : XcodeTheme.controlBorder),
+                                lineWidth: isSearchFieldFocused ? 1.25 : 1
                             )
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
 
                     // Replace Input Box
                     if searchState.showReplace {
-                        HStack(spacing: 4) {
-                            HStack(spacing: 3) {
+                        HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 TextField("替换", text: state.replaceText)
                                     .textFieldStyle(.plain)
                                     .font(XcodeTheme.toolbarControl)
@@ -385,78 +390,84 @@ struct ProjectSearchView: View {
                                     searchState.preserveCase.toggle()
                                 }
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .fill(XcodeTheme.islandSurface)
                             )
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                            )
 
-                            Button {
+                            IslandIconButton(
+                                systemImage: "arrow.2.squarepath",
+                                helpText: "全部替换"
+                            ) {
                                 showReplaceAllAlert = true
-                            } label: {
-                                Image(systemName: "arrow.2.squarepath")
-                                    .font(.system(size: 11))
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
                             .disabled(searchState.result.files.isEmpty || appState.activeRepo == nil)
-                            .help("全部替换")
                         }
                     }
                 }
             }
 
-            // Details toggle ("..." button, matching VS Code)
+            // Details toggle (filter files)
             HStack {
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.12)) {
+                    withAnimation(.easeInOut(duration: 0.14)) {
                         searchState.showDetails.toggle()
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(hasActiveDetailFilters ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(searchState.showDetails ? Color.accentColor.opacity(0.14) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("文件筛选")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(hasActiveDetailFilters || searchState.showDetails ? XcodeTheme.brandAccent : Color.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(searchState.showDetails || hasActiveDetailFilters ? XcodeTheme.selectionFill : XcodeTheme.controlFill)
+                    )
                 }
                 .buttonStyle(.plain)
-                .help("切换搜索详细信息（包含/排除的文件）")
+                .instantTooltip("切换文件筛选（包含 / 排除）")
             }
 
             if searchState.showDetails {
-                VStack(alignment: .leading, spacing: 5) {
-                    VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("包含的文件")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         TextField("例如 *.swift, Sources/**", text: state.options.includePattern)
                             .textFieldStyle(.plain)
                             .font(XcodeTheme.toolbarControl)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3.5)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .fill(XcodeTheme.islandSurface)
                             )
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                            )
                             .onSubmit {
                                 searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
                             }
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("排除的文件")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             TextField("例如 *.md, Tests/**", text: state.options.excludePattern)
                                 .textFieldStyle(.plain)
                                 .font(XcodeTheme.toolbarControl)
@@ -469,30 +480,34 @@ struct ProjectSearchView: View {
                             } label: {
                                 Image(systemName: "doc.badge.gearshape")
                                     .font(.system(size: 10.5))
-                                    .foregroundStyle(searchState.options.useIgnoreFiles ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(searchState.options.useIgnoreFiles ? XcodeTheme.brandAccent : Color.secondary)
                                     .frame(width: 20, height: 18)
-                                    .background(searchState.options.useIgnoreFiles ? Color.accentColor.opacity(0.18) : Color.clear)
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(searchState.options.useIgnoreFiles ? XcodeTheme.selectionFill : Color.clear)
+                                    )
                             }
                             .buttonStyle(.plain)
-                            .help(searchState.options.useIgnoreFiles ? "已启用：使用排除设置和 .gitignore 忽略文件" : "已禁用：包含被 .gitignore 忽略的文件")
+                            .instantTooltip(searchState.options.useIgnoreFiles ? "已启用 .gitignore 排除规则" : "已禁用 .gitignore 排除规则")
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3.5)
-                        .background(Color(nsColor: .controlBackgroundColor))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .fill(XcodeTheme.islandSurface)
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                        )
                     }
                 }
-                .padding(.leading, 18)
+                .padding(.leading, 21)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(XcodeTheme.islandHeaderSurface.opacity(0.65))
     }
 
     private var hasActiveDetailFilters: Bool {
@@ -506,10 +521,18 @@ struct ProjectSearchView: View {
     @ViewBuilder
     private var resultsArea: some View {
         if appState.activeRepo == nil {
-            VStack(spacing: 6) {
+            VStack(spacing: 10) {
                 Spacer()
+                ZStack {
+                    Circle()
+                        .fill(XcodeTheme.controlFill)
+                        .frame(width: 42, height: 42)
+                    Image(systemName: "folder")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
                 Text("请先选择或添加仓库")
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -528,10 +551,10 @@ struct ProjectSearchView: View {
                             .lineLimit(2)
                         Spacer()
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color.red.opacity(0.10))
-                    Divider()
+                    .background(Color.red.opacity(0.09))
+                    IslandDivider()
                 } else if searchState.isSearching {
                     HStack(spacing: 6) {
                         ProgressView()
@@ -541,42 +564,46 @@ struct ProjectSearchView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                } else if !searchState.options.query.isEmpty {
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                } else if !searchState.options.query.isEmpty && !searchState.result.files.isEmpty {
                     HStack(spacing: 4) {
-                        if searchState.result.files.isEmpty {
-                            Text("未找到结果")
-                                .font(XcodeTheme.sidebarSecondary)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("\(searchState.result.totalMatchCount) 个结果，位于 \(searchState.result.files.count) 个文件中")
-                                .font(XcodeTheme.sidebarSecondary)
-                                .foregroundStyle(.secondary)
-                            if searchState.result.isTruncated {
-                                Text("(已截断)")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.orange)
-                            }
+                        Text("\(searchState.result.totalMatchCount) 个结果，位于 \(searchState.result.files.count) 个文件中")
+                            .font(XcodeTheme.sidebarSecondary)
+                            .foregroundStyle(.secondary)
+                        if searchState.result.isTruncated {
+                            Text("(已截断)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.orange)
                         }
                         Spacer()
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                 }
 
                 // Result tree
                 if searchState.options.query.isEmpty {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 10) {
                         Spacer()
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 24))
-                            .foregroundStyle(.tertiary)
-                        Text("输入关键词在工作区文件中搜索")
-                            .font(XcodeTheme.sidebarSecondary)
+                        ZStack {
+                            Circle()
+                                .fill(XcodeTheme.brandAccent.opacity(0.10))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(XcodeTheme.brandAccent)
+                        }
+                        Text("工作区全局搜索")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("支持大小写、全字匹配、正则与批量替换")
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                         Spacer()
                     }
+                    .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if !searchState.result.files.isEmpty {
                     ScrollView {
@@ -585,8 +612,31 @@ struct ProjectSearchView: View {
                                 fileResultSection(file)
                             }
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
                     }
+                } else if !searchState.isSearching && searchState.result.errorMessage == nil {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        ZStack {
+                            Circle()
+                                .fill(XcodeTheme.controlFill)
+                                .frame(width: 42, height: 42)
+                            Image(systemName: "text.magnifyingglass")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("未找到匹配结果")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("尝试调整关键词或检查文件筛选条件")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     Spacer()
                 }
@@ -721,23 +771,25 @@ private struct SearchOptionToggleButton: View {
             Text(label)
                 .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular, design: .monospaced))
                 .underline(underline)
-                .foregroundStyle(isSelected ? Color.accentColor : (isHovering ? Color.primary : Color.secondary))
-                .frame(minWidth: 20, minHeight: 18)
+                .foregroundStyle(isSelected ? XcodeTheme.brandAccent : (isHovering ? Color.primary : Color.secondary))
+                .frame(minWidth: 21, minHeight: 19)
                 .padding(.horizontal, 2)
                 .background(
-                    isSelected
-                        ? Color.accentColor.opacity(0.18)
-                        : (isHovering ? Color.secondary.opacity(0.12) : Color.clear)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? XcodeTheme.selectionFill
+                                : (isHovering ? XcodeTheme.controlHoverFill : Color.clear)
+                        )
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 3)
-                        .stroke(isSelected ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(isSelected ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 3))
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help(tooltip)
+        .instantTooltip(tooltip)
     }
 }
 
@@ -795,7 +847,7 @@ private struct SearchFileHeaderRow: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("替换此文件中的全部匹配项")
+                    .instantTooltip("替换此文件中的全部匹配项")
                 }
 
                 Button(action: onDismissFile) {
@@ -804,20 +856,23 @@ private struct SearchFileHeaderRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("从搜索结果中移除")
+                .instantTooltip("从搜索结果中移除")
             }
 
             Text("\(file.matches.count)")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.14))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(XcodeTheme.controlFill)
                 .clipShape(Capsule())
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(isHovering ? Color.secondary.opacity(0.08) : Color.clear)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .fill(isHovering ? XcodeTheme.rowHoverFill : Color.clear)
+        )
         .onHover { isHovering = $0 }
         .contextMenu {
             Button("在内置编辑器打开", action: onOpenFile)
@@ -870,7 +925,7 @@ private struct SearchMatchRow: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("替换此匹配项")
+                    .instantTooltip("替换此匹配项")
                 }
 
                 Button(action: onDismissMatch) {
@@ -879,16 +934,23 @@ private struct SearchMatchRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("移除此结果")
+                .instantTooltip("移除此结果")
             }
         }
-        .padding(.leading, 22)
+        .padding(.leading, 20)
         .padding(.trailing, 8)
-        .padding(.vertical, 2.5)
+        .padding(.vertical, 4)
         .background(
-            isSelected
-                ? Color.accentColor.opacity(0.18)
-                : (isHovering ? Color.secondary.opacity(0.07) : Color.clear)
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .fill(
+                    isSelected
+                        ? XcodeTheme.selectionFill
+                        : (isHovering ? XcodeTheme.rowHoverFill : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .strokeBorder(isSelected ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
         )
         .onHover { isHovering = $0 }
     }

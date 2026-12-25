@@ -317,17 +317,17 @@ struct CommitDetailSplitPaneView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                         Spacer()
-                        Picker("", selection: $commitFilesViewMode) {
+                        HStack(spacing: 2) {
                             ForEach(FileListViewMode.allCases, id: \.self) { mode in
-                                Image(systemName: mode.systemImage)
-                                    .help(mode.helpText)
-                                    .tag(mode)
+                                IslandIconButton(
+                                    systemImage: mode.systemImage,
+                                    isActive: commitFilesViewMode == mode,
+                                    helpText: mode.helpText
+                                ) {
+                                    commitFilesViewMode = mode
+                                }
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .controlSize(.mini)
-                        .frame(width: 52)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)

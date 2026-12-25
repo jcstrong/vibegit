@@ -339,7 +339,7 @@ struct ChangeFileTreeView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("在编辑器中打开")
+                .instantTooltip("在编辑器中打开")
             }
 
             if isWorkingTree, let onDiscardFile {
@@ -351,7 +351,7 @@ struct ChangeFileTreeView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("回滚更改 (Discard)")
+                .instantTooltip("回滚更改 (Discard)")
             }
 
             Text(file.status.label)

@@ -23,31 +23,31 @@ struct ActivityBarView: View {
                 appState.selectSidebarTab(.search)
             }
 
-            // 3. Git 源代码管理 (a1 + a2 + b1)
+            // 3. Git 源代码管理
             ActivityIconButton(
                 systemImage: "arrow.triangle.branch",
                 isActive: appState.activeSidebarTab == .git,
                 badgeCount: appState.workingChanges.count,
-                tooltip: "Git 源代码管理 (a1 + a2 + b1)"
+                tooltip: "Git 源代码管理"
             ) {
                 appState.selectSidebarTab(.git)
             }
 
-            // 3. 终端 (覆盖 Diff 编辑器区域)
+            // 4. 终端
             ActivityIconButton(
                 systemImage: "terminal",
                 isActive: appState.showTerminalOverlay,
-                tooltip: appState.shortcutManager.tooltip("显示/隐藏终端（覆盖 Diff 编辑器区域）", for: .toggleTerminal)
+                tooltip: appState.shortcutManager.tooltip("终端", for: .toggleTerminal)
             ) {
                 appState.toggleTerminalOverlay()
             }
 
-            // 4. 运行 (打开在 b1 位置，并在 b2+b3 位置自动打开新运行终端)
+            // 5. 运行配置
             ActivityIconButton(
                 systemImage: "play.fill",
                 isActive: appState.isRunPanelVisible,
                 statusDotColor: appState.hasAnyRunningRunConfigurationInActiveRepo ? .green : nil,
-                tooltip: "显示/隐藏运行配置（位于 b1 位置，并在右侧打开运行终端）"
+                tooltip: "运行配置与运行终端"
             ) {
                 appState.toggleRunPanel()
             }
@@ -140,6 +140,6 @@ private struct ActivityIconButton: View {
         .onHover { hovering in
             isHovering = hovering
         }
-        .help(tooltip)
+        .instantTooltip(tooltip, edge: .trailing)
     }
 }

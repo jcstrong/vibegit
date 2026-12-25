@@ -286,7 +286,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
-        textView.autoresizingMask = [.width]
+        textView.autoresizingMask = []
         textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.delegate = delegate
@@ -356,6 +356,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                 renderUnifiedPane(to: coordinator)
             }
         }
+        coordinator.syncDocumentContentWidths(allowShrink: true)
         coordinator.syncTextViewMinSizes()
     }
 
@@ -397,6 +398,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         coordinator.unifiedRuler?.highlights = [:]
         coordinator.unifiedRuler?.needsDisplay = true
         coordinator.isUnifiedRendered = true
+        coordinator.syncDocumentContentWidths(allowShrink: true)
     }
 
     private func applyDiff(to coordinator: Coordinator, forceUpdateRightText: Bool) {
@@ -507,6 +509,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             coordinator.clearUnifiedBuffer()
         }
 
+        coordinator.syncDocumentContentWidths(allowShrink: true)
         coordinator.syncTextViewMinSizes()
 
         // Restore cursor and scroll positions on same-file incremental refresh
@@ -685,6 +688,8 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         var isUpdatingProgrammatically = false
         private var isSyncingScroll = false
+        private var lastSyncedLeftX: CGFloat?
+        private var lastSyncedRightX: CGFloat?
         private var lastSyncedLeftY: CGFloat?
         private var lastSyncedRightY: CGFloat?
         nonisolated(unsafe) private var highlightTask: Task<Void, Never>?
@@ -794,6 +799,8 @@ struct SideBySideDiffView: NSViewRepresentable {
             let len = min(savedSelection.length, max(0, maxLen - loc))
             rightTV.setSelectedRange(NSRange(location: loc, length: len))
 
+            syncDocumentContentWidths(allowShrink: true)
+
             performWithoutScrollSync {
                 if let origin = savedLeftOrigin, let leftClip = leftScroll?.contentView {
                     leftClip.scroll(to: origin)
@@ -851,6 +858,8 @@ struct SideBySideDiffView: NSViewRepresentable {
             unifiedRuler?.lineIndex = .empty
             lastAppliedResult = nil
             lastAppliedFilePath = ""
+            lastSyncedLeftX = nil
+            lastSyncedRightX = nil
             lastSyncedLeftY = nil
             lastSyncedRightY = nil
         }
@@ -860,6 +869,8 @@ struct SideBySideDiffView: NSViewRepresentable {
             isSyncingScroll = true
             defer { isSyncingScroll = wasSyncing }
             body()
+            lastSyncedLeftX = nil
+            lastSyncedRightX = nil
             lastSyncedLeftY = nil
             lastSyncedRightY = nil
         }
@@ -904,6 +915,122 @@ struct SideBySideDiffView: NSViewRepresentable {
             leftScroll?.syncDocumentMinSize()
             rightScroll?.syncDocumentMinSize()
             unifiedScroll?.syncDocumentMinSize()
+        }
+
+        func syncDocumentContentWidths(allowShrink: Bool) {
+            let isDark = XcodeTheme.isDarkAppearance(rootView?.effectiveAppearance)
+            let fontSize = parent.fontSize
+
+            switch parent.displayMode {
+            case .sideBySide:
+                let leftWidth = leftTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                let rightWidth = rightTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                let sharedWidth = max(leftWidth, rightWidth)
+                leftScroll?.applyContentWidth(sharedWidth, allowShrink: allowShrink)
+                rightScroll?.applyContentWidth(sharedWidth, allowShrink: allowShrink)
+            case .sourceOnly:
+                let leftWidth = leftTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                let rightWidth = rightTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                leftScroll?.applyContentWidth(leftWidth, allowShrink: allowShrink)
+                rightScroll?.applyContentWidth(rightWidth, allowShrink: allowShrink)
+            case .unified:
+                let effectiveEditable = parent.isEditable &&
+                    parent.diffResult.guardReason == nil &&
+                    !parent.diffResult.isTruncatedPreview &&
+                    !parent.diffResult.isNonUTF8
+                if effectiveEditable {
+                    let leftWidth = leftTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                    let rightWidth = rightTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
+                    leftScroll?.applyContentWidth(leftWidth, allowShrink: allowShrink)
+                    rightScroll?.applyContentWidth(rightWidth, allowShrink: allowShrink)
+                } else if isUnifiedRendered, let unifiedTV = unifiedTextView {
+                    let unifiedWidth = requiredContentWidth(for: unifiedTV, fontSize: fontSize, isDark: isDark)
+                    unifiedScroll?.applyContentWidth(unifiedWidth, allowShrink: allowShrink)
+                }
+            }
+        }
+
+        private func requiredContentWidth(for textView: NSTextView, fontSize: CGFloat, isDark: Bool) -> CGFloat {
+            let content = textView.string
+            guard !content.isEmpty else { return 0 }
+
+            let utf16 = content.utf16
+            var lineStart = 0
+            var lineUTF16Len = 0
+            var lineEstimatedWidth = 0
+
+            var bestVisualStart = 0
+            var bestVisualLen = 0
+            var bestVisualScore = -1
+
+            var bestRawStart = 0
+            var bestRawLen = 0
+
+            var offset = 0
+            for unit in utf16 {
+                if unit == 0x000A { // '\n'
+                    if lineEstimatedWidth > bestVisualScore {
+                        bestVisualScore = lineEstimatedWidth
+                        bestVisualStart = lineStart
+                        bestVisualLen = lineUTF16Len
+                    }
+                    if lineUTF16Len > bestRawLen {
+                        bestRawLen = lineUTF16Len
+                        bestRawStart = lineStart
+                    }
+                    offset += 1
+                    lineStart = offset
+                    lineUTF16Len = 0
+                    lineEstimatedWidth = 0
+                    continue
+                }
+                if unit != 0x000D { // ignore '\r'
+                    lineEstimatedWidth += (unit == 0x0009) ? 8 : (unit < 128 ? 1 : 2)
+                }
+                lineUTF16Len += 1
+                offset += 1
+            }
+
+            // Handle final line without trailing newline
+            if lineUTF16Len > 0 {
+                if lineEstimatedWidth > bestVisualScore {
+                    bestVisualScore = lineEstimatedWidth
+                    bestVisualStart = lineStart
+                    bestVisualLen = lineUTF16Len
+                }
+                if lineUTF16Len > bestRawLen {
+                    bestRawLen = lineUTF16Len
+                    bestRawStart = lineStart
+                }
+            }
+
+            let nsContent = content as NSString
+            let measureAttrs: [NSAttributedString.Key: Any] = [
+                .font: XcodeTheme.codeKeywordFont(size: fontSize, isDark: isDark),
+                .paragraphStyle: XcodeTheme.codeParagraphStyle(fontSize: fontSize)
+            ]
+
+            var measuredWidth: CGFloat = 0
+            if bestVisualLen > 0 && bestVisualStart + bestVisualLen <= nsContent.length {
+                let candidate = nsContent.substring(with: NSRange(location: bestVisualStart, length: bestVisualLen))
+                measuredWidth = max(measuredWidth, NSAttributedString(string: candidate, attributes: measureAttrs).size().width)
+            }
+            if bestRawLen > 0 && bestRawStart != bestVisualStart && bestRawStart + bestRawLen <= nsContent.length {
+                let candidate = nsContent.substring(with: NSRange(location: bestRawStart, length: bestRawLen))
+                measuredWidth = max(measuredWidth, NSAttributedString(string: candidate, attributes: measureAttrs).size().width)
+            }
+
+            let padding = (textView.textContainer?.lineFragmentPadding ?? 5) * 2
+            let horizontalInset = textView.textContainerInset.width * 2
+            let totalMeasured = measuredWidth + horizontalInset + padding + 24
+
+            var usedRectWidth: CGFloat = 0
+            if let layoutManager = textView.layoutManager,
+               let textContainer = textView.textContainer {
+                usedRectWidth = layoutManager.usedRect(for: textContainer).maxX + horizontalInset + 24
+            }
+
+            return ceil(max(totalMeasured, usedRectWidth))
         }
 
         func installScrollSync() {
@@ -967,20 +1094,30 @@ struct SideBySideDiffView: NSViewRepresentable {
             let targetMaxY = max(0, targetTV.bounds.height - targetClip.bounds.height)
             let clampedSourceY = min(max(0, origin.y), sourceMaxY)
 
-            let maxTargetX = max(0, targetTV.bounds.width - targetClip.bounds.width)
-            let clampedX = min(max(0, origin.x), maxTargetX)
+            let sourceMaxX = max(0, sourceTV.bounds.width - sourceClip.bounds.width)
+            let targetMaxX = max(0, targetTV.bounds.width - targetClip.bounds.width)
+            let clampedSourceX = min(max(0, origin.x), sourceMaxX)
 
+            let lastSourceX = fromLeft ? lastSyncedLeftX : lastSyncedRightX
             let lastSourceY = fromLeft ? lastSyncedLeftY : lastSyncedRightY
+            let horizontalChanged = lastSourceX.map { abs($0 - clampedSourceX) >= 0.5 } ?? true
             let verticalChanged = lastSourceY.map { abs($0 - clampedSourceY) >= 0.5 } ?? true
 
             if fromLeft {
+                lastSyncedLeftX = clampedSourceX
                 lastSyncedLeftY = clampedSourceY
             } else {
+                lastSyncedRightX = clampedSourceX
                 lastSyncedRightY = clampedSourceY
             }
 
             let currentTargetOrigin = targetClip.bounds.origin
+            var clampedX = currentTargetOrigin.x
             var clampedY = currentTargetOrigin.y
+
+            if horizontalChanged && sourceMaxX > 0 {
+                clampedX = min(max(0, clampedSourceX), targetMaxX)
+            }
 
             if verticalChanged && sourceMaxY > 0 {
                 if targetMaxY <= 0 {
@@ -1042,8 +1179,10 @@ struct SideBySideDiffView: NSViewRepresentable {
             defer { isSyncingScroll = false }
 
             if fromLeft {
+                lastSyncedRightX = clampedX
                 lastSyncedRightY = clampedY
             } else {
+                lastSyncedLeftX = clampedX
                 lastSyncedLeftY = clampedY
             }
 
@@ -1152,6 +1291,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                 self.rightLineIndex = updatedIndex
                 self.rightRuler?.lineIndex = updatedIndex
                 self.rightRuler?.needsDisplay = true
+                self.syncDocumentContentWidths(allowShrink: true)
             }
         }
 
@@ -1344,6 +1484,8 @@ fileprivate final class BalancedDiffSplitViewDelegateProxy: NSObject, NSSplitVie
 /// so empty or 1-line files remain clickable and editable across the full viewport.
 @MainActor
 fileprivate final class AutoSizingDiffScrollView: NSScrollView {
+    var minimumContentWidth: CGFloat = 0
+
     override func layout() {
         super.layout()
         syncDocumentMinSize()
@@ -1358,13 +1500,15 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
         guard let textView = documentView as? NSTextView else { return }
         let content = contentSize
         guard content.width > 0 && content.height > 0 else { return }
-        if textView.minSize != content {
-            textView.minSize = content
+        let targetMinWidth = max(content.width, minimumContentWidth)
+        let targetMinSize = NSSize(width: targetMinWidth, height: content.height)
+        if textView.minSize != targetMinSize {
+            textView.minSize = targetMinSize
         }
         var frame = textView.frame
         var changed = false
-        if frame.size.width < content.width {
-            frame.size.width = content.width
+        if frame.size.width < targetMinWidth {
+            frame.size.width = targetMinWidth
             changed = true
         }
         if frame.size.height < content.height {
@@ -1372,6 +1516,35 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
             changed = true
         }
         if changed {
+            textView.frame = frame
+        }
+    }
+
+    func applyContentWidth(_ contentWidth: CGFloat, allowShrink: Bool) {
+        minimumContentWidth = max(0, contentWidth)
+        guard let textView = documentView as? NSTextView else { return }
+        let content = contentSize
+        guard content.width > 0 else { return }
+        let targetWidth = max(content.width, minimumContentWidth)
+        let targetMinSize = NSSize(width: targetWidth, height: max(content.height, 180))
+        if textView.minSize != targetMinSize {
+            textView.minSize = targetMinSize
+        }
+        var frame = textView.frame
+        if allowShrink {
+            if abs(frame.size.width - targetWidth) > 0.5 {
+                frame.size.width = targetWidth
+                textView.frame = frame
+            }
+            let clip = contentView
+            let maxOriginX = max(0, targetWidth - clip.bounds.width)
+            if clip.bounds.origin.x > maxOriginX + 0.5 || clip.bounds.origin.x < -0.5 {
+                let clampedX = min(max(0, clip.bounds.origin.x), maxOriginX)
+                clip.scroll(to: NSPoint(x: clampedX, y: clip.bounds.origin.y))
+                reflectScrolledClipView(clip)
+            }
+        } else if frame.size.width < targetWidth {
+            frame.size.width = targetWidth
             textView.frame = frame
         }
     }

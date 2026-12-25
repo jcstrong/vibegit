@@ -35,9 +35,11 @@ struct GitLogListPaneView: View {
 
         VStack(spacing: 0) {
             // Row 1: "Git" + branch scope + inline Fetch / Pull / Push
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Text("Git")
                     .font(XcodeTheme.panelHeader)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if let repo = appState.activeRepo, repo.isGitRepo {
                     Menu {
@@ -95,16 +97,30 @@ struct GitLogListPaneView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 2) {
+                        HStack(spacing: 3) {
                             Text(logBranchScopeTitle)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .fill(XcodeTheme.controlFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                        )
                     }
-                    .controlSize(.mini)
-                    .menuStyle(.borderedButton)
-                    .frame(maxWidth: 92)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(maxWidth: 108, alignment: .leading)
                     .help("切换查看当前分支、所有分支或指定分支的提交历史")
                     .onAppear {
                         if appState.branches.isEmpty {
@@ -112,57 +128,50 @@ struct GitLogListPaneView: View {
                         }
                     }
 
-                    Spacer(minLength: 2)
+                    Spacer(minLength: 4)
 
-                    HStack(spacing: 3) {
-                        Button {
+                    HStack(spacing: 2) {
+                        IslandIconButton(
+                            systemImage: "arrow.triangle.2.circlepath",
+                            helpText: appState.shortcutManager.tooltip("Fetch (git fetch --all --prune)", for: .fetch)
+                        ) {
                             Task { await appState.fetchActiveRepo() }
-                        } label: {
-                            Text("↻ Fetch")
-                                .font(.system(size: 10.5))
                         }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git fetch --all --prune", for: .fetch))
 
-                        Button {
+                        IslandIconButton(
+                            systemImage: "arrow.down",
+                            badgeCount: repo.aheadBehind.behind,
+                            helpText: appState.shortcutManager.tooltip("Pull (git pull)", for: .pull)
+                        ) {
                             Task { await appState.pullActiveRepo() }
-                        } label: {
-                            Text(repo.aheadBehind.behind > 0 ? "↓ Pull(\(repo.aheadBehind.behind))" : "↓ Pull")
-                                .font(.system(size: 10.5))
                         }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git pull", for: .pull))
 
-                        Button {
+                        IslandIconButton(
+                            systemImage: "arrow.up",
+                            badgeCount: repo.aheadBehind.ahead,
+                            helpText: appState.shortcutManager.tooltip("Push (git push)", for: .push)
+                        ) {
                             Task { await appState.pushActiveRepo() }
-                        } label: {
-                            Text(repo.aheadBehind.ahead > 0 ? "↑ Push(\(repo.aheadBehind.ahead))" : "↑ Push")
-                                .font(.system(size: 10.5))
                         }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
                         .disabled(appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("git push", for: .push))
                     }
                 } else {
                     Spacer()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(XcodeTheme.islandHeaderSurface)
 
-            Divider()
+            IslandDivider()
 
             // Row 2: Search + Cherry-Pick + Legend + Count
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 TextField("筛选提交 / 哈希 / 作者...", text: $state.logSearchText)
                     .textFieldStyle(.roundedBorder)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .focused($isLogSearchFocused)
                     .onSubmit {
                         Task { await appState.searchFullHistory() }
@@ -177,41 +186,38 @@ struct GitLogListPaneView: View {
                     }
                     .controlSize(.mini)
                     .buttonStyle(.bordered)
+                    .fixedSize()
                     .help("使用 git log --grep 在完整历史中按需搜索")
                 }
 
                 if appState.isFullHistorySearchActive {
-                    Button {
+                    IslandIconButton(
+                        systemImage: "xmark.circle.fill",
+                        helpText: "清除全量历史搜索"
+                    ) {
                         Task { await appState.clearFullHistorySearch() }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(.borderless)
-                    .help("清除全量历史搜索")
                 }
 
                 if appState.activeRepo?.isGitRepo == true {
-                    Button {
+                    IslandIconButton(
+                        systemImage: "arrow.triangle.branch",
+                        helpText: "输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支"
+                    ) {
                         appState.showCherryPickSheet = true
-                    } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10.5))
                     }
-                    .buttonStyle(.borderless)
                     .disabled(appState.isCherryPicking)
-                    .help("输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支")
                 }
 
                 if !appState.commits.isEmpty {
-                    HStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: 2)
+                    HStack(spacing: 3) {
+                        Circle()
                             .fill(XcodeTheme.logUnpushedLegendColor)
-                            .frame(width: 8, height: 8)
+                            .frame(width: 6, height: 6)
                             .help("未 Push 提交")
-                        RoundedRectangle(cornerRadius: 2)
+                        Circle()
                             .fill(XcodeTheme.logPushedLegendColor)
-                            .frame(width: 8, height: 8)
+                            .frame(width: 6, height: 6)
                             .help("已 Push 提交")
                     }
                 }
@@ -219,13 +225,14 @@ struct GitLogListPaneView: View {
                 Text("\(appState.filteredCommits.count)")
                     .font(XcodeTheme.monoBadge)
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                     .help("已显示提交条数")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(XcodeTheme.islandSurface)
 
-            Divider()
+            IslandDivider()
 
             // Commit List
             VStack(spacing: 0) {
@@ -250,7 +257,7 @@ struct GitLogListPaneView: View {
                 )
 
                 if appState.isLoadingMoreCommits || appState.hasMoreCommits {
-                    Divider()
+                    IslandDivider()
                     HStack(spacing: 6) {
                         if appState.isLoadingMoreCommits {
                             ProgressView()
@@ -268,11 +275,12 @@ struct GitLogListPaneView: View {
                             }
                             .buttonStyle(.borderless)
                             .font(XcodeTheme.sidebarSecondary)
+                            .foregroundStyle(XcodeTheme.brandAccent)
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(nsColor: .controlBackgroundColor))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(XcodeTheme.islandHeaderSurface)
                 }
             }
         }
@@ -280,11 +288,12 @@ struct GitLogListPaneView: View {
     }
 }
 
-/// b2 + b3: Right-bottom Commit Changed Files + Commit Detail split pane.
+/// b2 + b3: Right-bottom Commit Changed Files + Commit Detail split pane (two floating islands).
 struct CommitDetailSplitPaneView: View {
     @Environment(AppState.self) private var appState
     @State private var commitFilesViewMode: FileListViewMode = .tree
     @State private var dragStartFraction: CGFloat?
+    @State private var isHoveringSplitter = false
 
     private var selectedCommitFilePath: String? {
         if case let .commitFile(_, file) = appState.diffTarget {
@@ -295,16 +304,18 @@ struct CommitDetailSplitPaneView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let totalWidth = max(400, geo.size.width)
-            let b2Width = min(max(180, floor(totalWidth * appState.b2WidthFraction)), totalWidth - 220)
+            let totalWidth = max(460, geo.size.width)
+            let b2Width = min(max(180, floor(totalWidth * appState.b2WidthFraction)), totalWidth - 260)
 
             HStack(spacing: 0) {
-                // b2: Changed Files Tree
+                // b2: Changed Files Tree Island
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text("变更文件 (\(appState.commitFiles.count))")
                             .font(XcodeTheme.panelHeader)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         Picker("", selection: $commitFilesViewMode) {
                             ForEach(FileListViewMode.allCases, id: \.self) { mode in
@@ -318,22 +329,25 @@ struct CommitDetailSplitPaneView: View {
                         .controlSize(.mini)
                         .frame(width: 52)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color(nsColor: .controlBackgroundColor))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(XcodeTheme.islandHeaderSurface)
 
-                    Divider()
+                    IslandDivider()
 
                     if appState.commitFiles.isEmpty {
-                        VStack {
+                        VStack(spacing: 8) {
                             Spacer()
-                            Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
-                                .font(XcodeTheme.sidebarSecondary)
+                            Image(systemName: "doc.plaintext")
+                                .font(.system(size: 18, weight: .light))
                                 .foregroundStyle(.tertiary)
+                            Text(appState.selectedCommitID == nil ? "未选择提交" : "该提交无文件变更")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .textBackgroundColor))
+                        .background(XcodeTheme.islandSurface)
                     } else {
                         ChangeFileTreeView(
                             files: appState.commitFiles,
@@ -368,40 +382,44 @@ struct CommitDetailSplitPaneView: View {
                     }
                 }
                 .frame(width: b2Width)
+                .islandCard()
 
-                // Draggable vertical splitter between b2 and b3
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: 1)
-                    .overlay(
-                        Color.clear
-                            .frame(width: 7)
-                            .contentShape(Rectangle())
-                            .onHover { hovering in
-                                if hovering {
-                                    NSCursor.resizeLeftRight.push()
-                                } else {
-                                    NSCursor.pop()
-                                }
+                // Draggable transparent gap splitter between b2 and b3
+                ZStack {
+                    Color.clear
+                    if isHoveringSplitter || dragStartFraction != nil {
+                        Capsule()
+                            .fill(XcodeTheme.brandAccent.opacity(0.45))
+                            .frame(width: 2.5, height: 36)
+                    }
+                }
+                .frame(width: XcodeTheme.islandGap)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isHoveringSplitter = hovering
+                    if hovering {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            let base = dragStartFraction ?? appState.b2WidthFraction
+                            if dragStartFraction == nil {
+                                dragStartFraction = base
                             }
-                            .gesture(
-                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                                    .onChanged { value in
-                                        let base = dragStartFraction ?? appState.b2WidthFraction
-                                        if dragStartFraction == nil {
-                                            dragStartFraction = base
-                                        }
-                                        let next = base + value.translation.width / totalWidth
-                                        appState.b2WidthFraction = min(max(next, 0.22), 0.70)
-                                    }
-                                    .onEnded { _ in
-                                        dragStartFraction = nil
-                                        appState.persistLayoutMetrics()
-                                    }
-                            )
-                    )
+                            let next = base + value.translation.width / totalWidth
+                            appState.b2WidthFraction = min(max(next, 0.22), 0.65)
+                        }
+                        .onEnded { _ in
+                            dragStartFraction = nil
+                            appState.persistLayoutMetrics()
+                        }
+                )
 
-                // b3: Full Multiline Commit Detail
+                // b3: Full Multiline Commit Detail Island
                 CommitDetailView(
                     detail: appState.selectedCommitDetail,
                     isLoading: appState.isLoadingCommitDetail,
@@ -413,6 +431,7 @@ struct CommitDetailSplitPaneView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .islandCard()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

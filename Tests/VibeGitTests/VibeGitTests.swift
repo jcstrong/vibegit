@@ -1453,6 +1453,201 @@ struct VibeGitTests {
         #expect(abs(rightScroll.contentView.bounds.origin.y - maxRightY) <= 1.0)
     }
 
+    @Test("SideBySideDiffView preserves full horizontal width across long lines, resize, mode switch, and asymmetric split")
+    @MainActor
+    func sideBySideDiffViewHorizontalScrollClippingAndSync() async throws {
+        _ = NSApplication.shared
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        func makeAsymmetricLongLineDiff(leftLong: Bool) -> DiffSideResult {
+            let longLine = "let veryLongIdentifier = \"" + String(repeating: "abcdefghij", count: 24) + "\""
+            let shortLine = "let shortIdentifier = \"short\""
+            var leftLines = (1...40).map { "let line\($0) = \($0)" }
+            var rightLines = leftLines
+            leftLines[5] = leftLong ? longLine : shortLine
+            rightLines[5] = leftLong ? shortLine : longLine
+            let unified = """
+            --- a/LongLine.swift
+            +++ b/LongLine.swift
+            @@ -5,3 +5,3 @@
+             let line5 = 5
+            -\(leftLines[5])
+            +\(rightLines[5])
+             let line7 = 7
+            """
+            return DiffParser.buildSideBySide(
+                leftContent: leftLines.joined(separator: "\n") + "\n",
+                rightContent: rightLines.joined(separator: "\n") + "\n",
+                unifiedDiff: unified
+            )
+        }
+
+        for leftLong in [true, false] {
+            let diff = makeAsymmetricLongLineDiff(leftLong: leftLong)
+            let hosting = NSHostingView(
+                rootView: SideBySideDiffView(
+                    diffResult: diff,
+                    filePath: "LongLine.swift",
+                    isEditable: true,
+                    displayMode: .sideBySide,
+                    fontSize: XcodeTheme.defaultCodeFontSize,
+                    clearToken: 0,
+                    scrollTarget: nil
+                ) { _ in }
+                .frame(width: 800, height: 320)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 800, height: 320),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = hosting
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+
+            let split = try #require(findViews(of: BalancedDiffSplitView.self, in: hosting).first)
+            let scrollViews = findViews(of: NSScrollView.self, in: split)
+            #expect(scrollViews.count == 2)
+            let leftScroll = scrollViews[0]
+            let rightScroll = scrollViews[1]
+
+            let leftTV = try #require(leftScroll.documentView as? NSTextView)
+            let rightTV = try #require(rightScroll.documentView as? NSTextView)
+            let leftLM = try #require(leftTV.layoutManager)
+            let leftTC = try #require(leftTV.textContainer)
+            let rightLM = try #require(rightTV.layoutManager)
+            let rightTC = try #require(rightTV.textContainer)
+            leftLM.ensureLayout(for: leftTC)
+            rightLM.ensureLayout(for: rightTC)
+
+            let requiredLeft = leftLM.usedRect(for: leftTC).maxX + leftTV.textContainerInset.width * 2
+            let requiredRight = rightLM.usedRect(for: rightTC).maxX + rightTV.textContainerInset.width * 2
+            let requiredShared = max(requiredLeft, requiredRight)
+
+            #expect(leftTV.frame.width >= requiredShared)
+            #expect(rightTV.frame.width >= requiredShared)
+
+            // Scrolling the shorter-line pane horizontally to its end must scroll the longer-line pane all the way right.
+            let shorterScroll = leftLong ? rightScroll : leftScroll
+            let longerScroll = leftLong ? leftScroll : rightScroll
+            let shorterTV = leftLong ? rightTV : leftTV
+            let longerTV = leftLong ? leftTV : rightTV
+            let longerRequired = leftLong ? requiredLeft : requiredRight
+
+            let shorterMaxX = max(0, shorterTV.bounds.width - shorterScroll.contentView.bounds.width)
+            let longerMaxX = max(0, longerTV.bounds.width - longerScroll.contentView.bounds.width)
+            #expect(shorterMaxX > 0)
+            #expect(longerMaxX > 0)
+
+            shorterScroll.contentView.scroll(to: NSPoint(x: shorterMaxX, y: 0))
+            shorterScroll.reflectScrolledClipView(shorterScroll.contentView)
+            try await Task.sleep(for: .milliseconds(50))
+
+            #expect(longerScroll.contentView.bounds.maxX >= longerRequired - 1.0)
+            #expect(abs(longerScroll.contentView.bounds.origin.x - min(shorterMaxX, longerMaxX)) <= 1.0)
+
+            // Narrowing and widening the window must not clip either pane's text view width.
+            window.setContentSize(NSSize(width: 520, height: 320))
+            hosting.rootView = SideBySideDiffView(
+                diffResult: diff,
+                filePath: "LongLine.swift",
+                isEditable: true,
+                displayMode: .sideBySide,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 520, height: 320)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            window.layoutIfNeeded()
+
+            #expect(leftTV.frame.width >= requiredShared)
+            #expect(rightTV.frame.width >= requiredShared)
+
+            window.setContentSize(NSSize(width: 800, height: 320))
+            hosting.rootView = SideBySideDiffView(
+                diffResult: diff,
+                filePath: "LongLine.swift",
+                isEditable: true,
+                displayMode: .sideBySide,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 800, height: 320)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            window.layoutIfNeeded()
+
+            #expect(leftTV.frame.width >= requiredShared)
+            #expect(rightTV.frame.width >= requiredShared)
+
+            // Switching .sourceOnly -> .sideBySide must preserve both panes' full required width.
+            hosting.rootView = SideBySideDiffView(
+                diffResult: diff,
+                filePath: "LongLine.swift",
+                isEditable: true,
+                displayMode: .sourceOnly,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 800, height: 320)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+
+            hosting.rootView = SideBySideDiffView(
+                diffResult: diff,
+                filePath: "LongLine.swift",
+                isEditable: true,
+                displayMode: .sideBySide,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 800, height: 320)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            window.layoutIfNeeded()
+
+            #expect(leftTV.frame.width >= requiredShared)
+            #expect(rightTV.frame.width >= requiredShared)
+
+            // Asymmetric split divider: scrolling narrower pane all the way right, then scrolling
+            // wider pane vertically must NOT snap the narrower pane's horizontal origin back.
+            split.setPosition(260, ofDividerAt: 0)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            window.layoutIfNeeded()
+
+            let narrowMaxX = max(0, leftTV.bounds.width - leftScroll.contentView.bounds.width)
+            let wideMaxX = max(0, rightTV.bounds.width - rightScroll.contentView.bounds.width)
+            let wideMaxY = max(0, rightTV.bounds.height - rightScroll.contentView.bounds.height)
+            #expect(narrowMaxX > wideMaxX)
+            #expect(wideMaxY > 0)
+
+            leftScroll.contentView.scroll(to: NSPoint(x: narrowMaxX, y: 0))
+            leftScroll.reflectScrolledClipView(leftScroll.contentView)
+            try await Task.sleep(for: .milliseconds(50))
+
+            let currentWideX = rightScroll.contentView.bounds.origin.x
+            rightScroll.contentView.scroll(to: NSPoint(x: currentWideX, y: min(120, wideMaxY)))
+            rightScroll.reflectScrolledClipView(rightScroll.contentView)
+            try await Task.sleep(for: .milliseconds(50))
+
+            #expect(abs(leftScroll.contentView.bounds.origin.x - narrowMaxX) <= 1.0)
+        }
+    }
+
     @MainActor
     @Test("Commit message and Amend state follow active repository across switches and removal")
     func commitMessageFollowsActiveRepoAcrossSwitchesAndRemoval() async throws {

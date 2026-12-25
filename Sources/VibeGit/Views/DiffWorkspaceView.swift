@@ -175,11 +175,11 @@ struct DiffWorkspaceView: View {
                     .help(appState.shortcutManager.tooltip("保存右侧修改", for: .saveDiff))
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(XcodeTheme.islandHeaderSurface)
 
-            Divider()
+            IslandDivider()
 
             // Main Content
             if let repo = appState.activeRepo, !repo.isGitRepo {

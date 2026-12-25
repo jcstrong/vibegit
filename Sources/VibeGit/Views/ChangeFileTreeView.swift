@@ -40,6 +40,7 @@ struct ChangeFileTreeView: View {
 
     @State private var collapsedDirectoryIDs: Set<String> = []
     @State private var collapsedGroupIDs: Set<String> = []
+    @State private var hoveredFilePath: String?
     @State private var lastTappedPath: String?
     @State private var lastTapTimestamp: TimeInterval = 0
     @State private var cachedTreeNodes: [ChangeTreeNode] = []
@@ -119,10 +120,10 @@ struct ChangeFileTreeView: View {
                     }
                 }
             }
-            .padding(.vertical, 4)
-            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(XcodeTheme.islandSurface)
         .onAppear {
             rebuildCaches()
         }
@@ -297,6 +298,7 @@ struct ChangeFileTreeView: View {
     @ViewBuilder
     private func fileRow(file: FileChange, depth: Int, showDirectorySuffix: Bool) -> some View {
         let isSelected = (selectedFilePath == file.path)
+        let isHovered = (hoveredFilePath == file.path)
         HStack(spacing: 5) {
             if viewMode == .tree {
                 Color.clear.frame(width: 12, height: 14)
@@ -357,17 +359,28 @@ struct ChangeFileTreeView: View {
                 .foregroundStyle(statusColor(file.status))
                 .frame(width: 16, alignment: .trailing)
         }
-        .padding(.leading, CGFloat(depth) * indentStep + 4)
-        .padding(.trailing, 6)
-        .padding(.vertical, 4)
+        .padding(.leading, CGFloat(depth) * indentStep + 6)
+        .padding(.trailing, 8)
+        .padding(.vertical, 4.5)
         .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .fill(isSelected ? XcodeTheme.selectionFill : (isHovered ? XcodeTheme.rowHoverFill : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .strokeBorder(isSelected ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
         )
         .overlay(alignment: .leading) {
             indentGuides(depth: depth)
         }
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous))
+        .onHover { hovering in
+            if hovering {
+                hoveredFilePath = file.path
+            } else if hoveredFilePath == file.path {
+                hoveredFilePath = nil
+            }
+        }
         .onTapGesture {
             handleFileTap(file)
         }
@@ -533,7 +546,7 @@ private struct TriStateCheckbox: View {
         Button(action: action) {
             Image(systemName: symbolName)
                 .font(.system(size: 13))
-                .foregroundStyle(state == .unchecked ? Color.secondary : Color.accentColor)
+                .foregroundStyle(state == .unchecked ? Color.secondary : XcodeTheme.brandAccent)
                 .frame(width: 15, height: 15)
         }
         .buttonStyle(.plain)

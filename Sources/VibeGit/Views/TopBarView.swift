@@ -6,21 +6,22 @@ struct TopBarView: View {
 
     @Environment(AppState.self) private var appState
     @State private var isHoveringRepoButton = false
+    @State private var isHoveringBranchButton = false
     @State private var isFullScreen = false
 
     var body: some View {
         @Bindable var state = appState
 
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             // Interactive Repository / Worktree Switcher Button
             Button {
                 appState.toggleRepoSwitcherPopover()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     if let repo = appState.activeRepo {
                         Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
                             .font(.system(size: 12))
-                            .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : Color.accentColor))
+                            .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent))
 
                         if let groupName = repo.workspaceGroupName {
                             Text(groupName)
@@ -40,10 +41,10 @@ struct TopBarView: View {
                         if repo.dirtyCount > 0 {
                             Text("\(repo.dirtyCount)")
                                 .font(XcodeTheme.monoBadgeBold)
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(XcodeTheme.brandAccent)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.16))
+                                .background(XcodeTheme.selectionFill)
                                 .clipShape(Capsule())
                         }
                     } else {
@@ -59,13 +60,17 @@ struct TopBarView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(
-                    RoundedRectangle(cornerRadius: 5)
+                    RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
                         .fill(isHoveringRepoButton || appState.showRepoSwitcherPopover
-                              ? Color.secondary.opacity(0.16)
-                              : Color.secondary.opacity(0.08))
+                              ? XcodeTheme.controlHoverFill
+                              : XcodeTheme.islandSurface.opacity(0.75))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                        .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -90,9 +95,10 @@ struct TopBarView: View {
                         Task { await appState.loadBranches() }
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: repo.isGitRepo ? "arrow.triangle.branch" : "exclamationmark.triangle")
-                            .font(XcodeTheme.sidebarSecondary)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(repo.isGitRepo ? XcodeTheme.brandAccent : Color.orange)
                         Text(repo.branch)
                             .font(XcodeTheme.monoBadge)
                             .lineLimit(1)
@@ -115,25 +121,36 @@ struct TopBarView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background((repo.isGitRepo ? Color.accentColor : Color.orange).opacity(0.14))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .fill(
+                                !repo.isGitRepo
+                                    ? Color.orange.opacity(0.12)
+                                    : (isHoveringBranchButton || appState.showBranchPopover
+                                       ? XcodeTheme.controlHoverFill
+                                       : XcodeTheme.islandSurface.opacity(0.75))
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                repo.isGitRepo ? XcodeTheme.controlBorder : Color.orange.opacity(0.30),
+                                lineWidth: 1
+                            )
+                    )
                     .foregroundStyle(repo.isGitRepo ? Color.primary : Color.orange)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    isHoveringBranchButton = hovering
+                }
                 .help(repo.isGitRepo ? appState.shortcutManager.tooltip("点击切换或新建分支", for: .branches) : "尚未初始化 Git")
                 .popover(isPresented: $state.showBranchPopover, arrowEdge: .bottom) {
                     BranchPopoverView(isPresented: $state.showBranchPopover)
                         .environment(appState)
                 }
-            }
-
-            if let banner = appState.statusBanner {
-                Text(banner)
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                    .lineLimit(1)
             }
 
             if let error = appState.errorMessage {
@@ -176,42 +193,49 @@ struct TopBarView: View {
             WindowDragArea()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Optional Performance Probe Metrics
+            // Optional Performance Probe Metrics (subtle muted monochrome strip so it never steals focus)
             if appState.showPerfMetrics {
                 HStack(spacing: 8) {
-                    MetricBadge(
-                        label: "内存",
-                        value: String(format: "%.1f MB", appState.perfMetrics.memoryMB),
-                        color: appState.perfMetrics.memoryMB < 120 ? .green : (appState.perfMetrics.memoryMB < 150 ? .orange : .red)
-                    )
-                    MetricBadge(
-                        label: "Status",
-                        value: String(format: "%.0f ms", appState.perfMetrics.statusDurationMs),
-                        color: .blue
-                    )
-                    MetricBadge(
-                        label: "Log(\(appState.perfMetrics.logCount))",
-                        value: String(format: "%.0f ms", appState.perfMetrics.logDurationMs),
-                        color: .purple
-                    )
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(appState.perfMetrics.memoryMB < 150 ? Color.secondary.opacity(0.45) : Color.orange)
+                            .frame(width: 5, height: 5)
+                        Text(String(format: "%.1f MB", appState.perfMetrics.memoryMB))
+                    }
+                    Text("·")
+                        .foregroundStyle(.quaternary)
+                    Text(String(format: "Status %.0fms", appState.perfMetrics.statusDurationMs))
+                    Text("·")
+                        .foregroundStyle(.quaternary)
+                    Text(String(format: "Log(%d) %.0fms", appState.perfMetrics.logCount, appState.perfMetrics.logDurationMs))
                 }
+                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                        .fill(XcodeTheme.controlFill)
+                )
+                .fixedSize()
+                .help("性能诊断指标（可在设置中关闭）")
             }
 
-            Button {
+            IslandIconButton(
+                systemImage: "arrow.clockwise",
+                tint: .secondary,
+                helpText: appState.shortcutManager.tooltip("刷新当前仓库", for: .refresh)
+            ) {
                 Task { await appState.refreshActiveRepo(forceReloadLog: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
             }
-            .controlSize(.small)
-            .help(appState.shortcutManager.tooltip("刷新当前仓库", for: .refresh))
             .disabled(appState.isLoading)
         }
         .padding(.leading, isFullScreen ? 12 : 78)
-        .padding(.trailing, 12)
+        .padding(.trailing, 10)
         .frame(height: Self.barHeight)
         .background(
             ZStack {
-                Color(nsColor: .windowBackgroundColor)
+                XcodeTheme.canvasBackground
                 WindowTitlebarConfigurator(barHeight: Self.barHeight)
             }
         )
@@ -386,27 +410,6 @@ private struct WindowDragArea: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             window?.performDrag(with: event)
         }
-    }
-}
-
-private struct MetricBadge: View {
-    let label: String
-    let value: String
-    let color: Color
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(XcodeTheme.sidebarSecondary)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(XcodeTheme.monoBadgeBold)
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
-        .background(color.opacity(0.1))
-        .clipShape(RoundedRectangle(cornerRadius: 4))
     }
 }
 

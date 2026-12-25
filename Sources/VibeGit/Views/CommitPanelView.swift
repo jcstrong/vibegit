@@ -32,6 +32,7 @@ struct CommitPanelView: View {
                 Text("提交 (\(appState.workingChanges.count))")
                     .font(XcodeTheme.panelHeader)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
@@ -50,15 +51,19 @@ struct CommitPanelView: View {
                 Button("全选") { appState.setAllChecked(true) }
                     .buttonStyle(.borderless)
                     .font(XcodeTheme.toolbarControl)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
                 Button("全不选") { appState.setAllChecked(false) }
                     .buttonStyle(.borderless)
                     .font(XcodeTheme.toolbarControl)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(XcodeTheme.islandHeaderSurface)
 
-            Divider()
+            IslandDivider()
 
             if appState.isCherryPickInProgress {
                 HStack(spacing: 6) {
@@ -112,28 +117,50 @@ struct CommitPanelView: View {
                 // Top: Working tree changes (~68% by default, absorbs extra vertical height)
                 Group {
                     if appState.activeRepo?.isGitRepo == false {
-                        VStack(spacing: 6) {
+                        VStack(spacing: 10) {
                             Spacer()
-                            Text("当前文件夹未初始化 Git 仓库")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Text("可在右侧点击 git init 进行初始化")
-                                .font(.caption2)
+                            ZStack {
+                                Circle()
+                                    .fill(Color.orange.opacity(0.12))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: "folder.badge.questionmark")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.orange)
+                            }
+                            Text("尚未初始化 Git 仓库")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text("可在右侧面板点击 git init 进行初始化")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                             Spacer()
                         }
+                        .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .textBackgroundColor))
+                        .background(XcodeTheme.islandSurface)
                     } else if appState.workingChanges.isEmpty {
-                        VStack(spacing: 6) {
+                        VStack(spacing: 10) {
                             Spacer()
-                            Text("工作区干净，暂无未提交更改")
-                                .font(.caption)
+                            ZStack {
+                                Circle()
+                                    .fill(XcodeTheme.brandAccent.opacity(0.10))
+                                    .frame(width: 42, height: 42)
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(XcodeTheme.brandAccent)
+                            }
+                            Text("工作区干净")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text("暂无未提交的更改")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             Spacer()
                         }
+                        .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .textBackgroundColor))
+                        .background(XcodeTheme.islandSurface)
                     } else {
                         ChangeFileTreeView(
                             files: appState.workingChanges,
@@ -227,11 +254,12 @@ struct CommitPanelView: View {
                         .lineSpacing(3)
                         .scrollContentBackground(.hidden)
                         .padding(6)
-                        .background(XcodeTheme.editorBackgroundColor)
+                        .background(XcodeTheme.islandSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
                         .frame(minHeight: 68, maxHeight: .infinity)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .stroke(XcodeTheme.controlBorder, lineWidth: 1)
                         )
                         .focused($isCommitMessageFocused)
                         .onChange(of: appState.commitMessageFocusToken) { _, _ in
@@ -243,6 +271,7 @@ struct CommitPanelView: View {
                             Task { await appState.performCommit() }
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(XcodeTheme.brandAccent)
                         .controlSize(.small)
                         .disabled(!appState.canCommit)
                         .help(appState.shortcutManager.tooltip("提交已勾选更改（提交信息为空时自动生成并提交）", for: .commit))
@@ -258,9 +287,9 @@ struct CommitPanelView: View {
                         Spacer()
                     }
                 }
-                .padding(8)
+                .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(XcodeTheme.islandHeaderSurface)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

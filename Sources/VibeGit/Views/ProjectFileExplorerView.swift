@@ -4,6 +4,7 @@ struct ProjectFileExplorerView: View {
     @Environment(AppState.self) private var appState
     @State private var expandedDirs: Set<String> = []
     @State private var childrenByDir: [String: [ExplorerEntry]] = [:]
+    @State private var hoveredPath: String?
     @State private var reloadToken: Int = 0
 
     private static let ignoredNames: Set<String> = [
@@ -44,31 +45,32 @@ struct ProjectFileExplorerView: View {
                         .truncationMode(.middle)
                 }
 
-                Button {
+                IslandIconButton(
+                    systemImage: "arrow.clockwise",
+                    helpText: "刷新文件目录"
+                ) {
                     reloadRoot()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11))
                 }
-                .buttonStyle(.borderless)
-                .help("刷新文件目录")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(XcodeTheme.islandHeaderSurface)
 
-            Divider()
+            IslandDivider()
 
             if appState.activeRepo == nil {
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
                     Spacer()
+                    Image(systemName: "folder")
+                        .font(.system(size: 20, weight: .light))
+                        .foregroundStyle(.tertiary)
                     Text("请先选择或添加仓库")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(XcodeTheme.islandSurface)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
@@ -76,9 +78,10 @@ struct ProjectFileExplorerView: View {
                             explorerNodeView(entry: entry, depth: 0)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 6)
                 }
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(XcodeTheme.islandSurface)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,7 +116,7 @@ struct ProjectFileExplorerView: View {
                                 .frame(width: 10)
                             Image(systemName: isExpanded ? "folder.fill" : "folder")
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(Color.accentColor.opacity(0.85))
+                                .foregroundStyle(XcodeTheme.brandAccent.opacity(0.85))
                             Text(entry.name)
                                 .font(XcodeTheme.sidebarFolder)
                                 .foregroundStyle(.primary)
@@ -143,6 +146,7 @@ struct ProjectFileExplorerView: View {
     @ViewBuilder
     private func fileRow(entry: ExplorerEntry, depth: Int) -> some View {
         let isSelected = selectedFilePath == entry.relativePath
+        let isHovered = hoveredPath == entry.relativePath
         let gitStatus = statusByPath[entry.relativePath]
 
         Button {
@@ -165,13 +169,27 @@ struct ProjectFileExplorerView: View {
                         .foregroundStyle(statusColor(gitStatus))
                 }
             }
-            .padding(.leading, CGFloat(18 + depth * 12))
+            .padding(.leading, CGFloat(14 + depth * 12))
             .padding(.trailing, 8)
-            .padding(.vertical, 3.5)
-            .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-            .contentShape(Rectangle())
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                    .fill(isSelected ? XcodeTheme.selectionFill : (isHovered ? XcodeTheme.rowHoverFill : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                    .strokeBorder(isSelected ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredPath = entry.relativePath
+            } else if hoveredPath == entry.relativePath {
+                hoveredPath = nil
+            }
+        }
         .contextMenu {
             Button("在内置编辑器打开") {
                 appState.openProjectFile(relativePath: entry.relativePath)

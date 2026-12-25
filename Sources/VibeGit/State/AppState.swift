@@ -70,7 +70,7 @@ final class AppState {
     var showBottomPanel: Bool = true
     var activeBottomPanel: BottomPanelMode = .gitLog
     var showAIDrawer: Bool = false
-    var showPerfMetrics: Bool = true
+    var showPerfMetrics: Bool = false
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
     var settingsInitialTab: AppSettingsTab = .general

@@ -238,33 +238,215 @@ enum XcodeTheme {
         isDark ? hex(0xD29922, alpha: 0.38) : hex(0xDBAB09, alpha: 0.34)
     }
 
+    // MARK: - Islands Visual Language Tokens (Canvas, Floating Cards & Unified Brand Accent)
+
+    static let islandCornerRadius: CGFloat = 10
+    static let islandGap: CGFloat = 6
+    static let controlCornerRadius: CGFloat = 6
+    static let rowCornerRadius: CGFloat = 6
+
+    /// Unified brand accent color (refined indigo-blue across Light & Dark appearances).
+    static let brandAccentNS = dynamic(name: "vibegit.brandAccent", darkHex: 0x5B9BFF, lightHex: 0x2F6FED)
+    static var brandAccent: Color { Color(nsColor: brandAccentNS) }
+
+    /// Window canvas background (cool light gray in Light mode, deep charcoal in Dark mode).
+    static let canvasBackgroundNS = dynamic(name: "vibegit.canvasBackground", darkHex: 0x15161A, lightHex: 0xF0F2F6)
+    static var canvasBackground: Color { Color(nsColor: canvasBackgroundNS) }
+
+    /// Floating island card surface (pure white in Light mode, elevated dark surface in Dark mode).
+    static let islandSurfaceNS = dynamic(name: "vibegit.islandSurface", darkHex: 0x1F2026, lightHex: 0xFFFFFF)
+    static var islandSurface: Color { Color(nsColor: islandSurfaceNS) }
+
+    /// Subtle header bar background inside an island card.
+    static let islandHeaderSurfaceNS = dynamic(name: "vibegit.islandHeaderSurface", darkHex: 0x24262D, lightHex: 0xFAFBFD)
+    static var islandHeaderSurface: Color { Color(nsColor: islandHeaderSurfaceNS) }
+
+    /// Crisp, whisper-thin border around each floating island card.
+    static let islandBorderNS = dynamic(
+        name: "vibegit.islandBorder",
+        darkHex: 0xFFFFFF, darkAlpha: 0.09,
+        lightHex: 0x0F172A, lightAlpha: 0.08
+    )
+    static var islandBorder: Color { Color(nsColor: islandBorderNS) }
+
+    /// Subtle hairline divider inside an island card.
+    static let islandDividerNS = dynamic(
+        name: "vibegit.islandDivider",
+        darkHex: 0xFFFFFF, darkAlpha: 0.07,
+        lightHex: 0x0F172A, lightAlpha: 0.065
+    )
+    static var islandDivider: Color { Color(nsColor: islandDividerNS) }
+
+    /// Subtle control fill (for toolbar pills, hover states, secondary badges).
+    static let controlFillNS = dynamic(
+        name: "vibegit.controlFill",
+        darkHex: 0xFFFFFF, darkAlpha: 0.06,
+        lightHex: 0x0F172A, lightAlpha: 0.045
+    )
+    static var controlFill: Color { Color(nsColor: controlFillNS) }
+
+    static let controlHoverFillNS = dynamic(
+        name: "vibegit.controlHoverFill",
+        darkHex: 0xFFFFFF, darkAlpha: 0.11,
+        lightHex: 0x0F172A, lightAlpha: 0.08
+    )
+    static var controlHoverFill: Color { Color(nsColor: controlHoverFillNS) }
+
+    static let controlBorderNS = dynamic(
+        name: "vibegit.controlBorder",
+        darkHex: 0xFFFFFF, darkAlpha: 0.10,
+        lightHex: 0x0F172A, lightAlpha: 0.09
+    )
+    static var controlBorder: Color { Color(nsColor: controlBorderNS) }
+
+    /// Unified selection fill & border for lists, file trees, and commit log rows.
+    static func selectionFillNSColor(isDark: Bool) -> NSColor {
+        isDark ? hex(0x5B9BFF, alpha: 0.22) : hex(0x2F6FED, alpha: 0.12)
+    }
+
+    static func selectionBorderNSColor(isDark: Bool) -> NSColor {
+        isDark ? hex(0x5B9BFF, alpha: 0.36) : hex(0x2F6FED, alpha: 0.22)
+    }
+
+    static var selectionFill: Color {
+        Color(nsColor: dynamic(
+            name: "vibegit.selectionFill",
+            darkHex: 0x5B9BFF, darkAlpha: 0.22,
+            lightHex: 0x2F6FED, lightAlpha: 0.12
+        ))
+    }
+
+    static var selectionBorder: Color {
+        Color(nsColor: dynamic(
+            name: "vibegit.selectionBorder",
+            darkHex: 0x5B9BFF, darkAlpha: 0.36,
+            lightHex: 0x2F6FED, lightAlpha: 0.22
+        ))
+    }
+
+    static var rowHoverFill: Color {
+        Color(nsColor: dynamic(
+            name: "vibegit.rowHoverFill",
+            darkHex: 0xFFFFFF, darkAlpha: 0.05,
+            lightHex: 0x0F172A, lightAlpha: 0.04
+        ))
+    }
+
     // MARK: - Commit Log Pushed / Unpushed Row Backgrounds
 
     static func logUnpushedRowBackground(isDark: Bool) -> NSColor {
-        isDark ? hex(0xD29922, alpha: 0.16) : hex(0xDBAB09, alpha: 0.14)
+        isDark ? hex(0xD29922, alpha: 0.08) : hex(0xDBAB09, alpha: 0.06)
     }
 
     static func logPushedRowBackground(isDark: Bool) -> NSColor {
-        isDark ? hex(0x2EA043, alpha: 0.07) : hex(0x28A745, alpha: 0.06)
+        .clear
+    }
+
+    static func logUnpushedIndicatorColor(isDark: Bool) -> NSColor {
+        isDark ? hex(0xE3B341, alpha: 0.90) : hex(0xD99B00, alpha: 0.85)
+    }
+
+    static func logPushedIndicatorColor(isDark: Bool) -> NSColor {
+        isDark ? hex(0x3FB950, alpha: 0.55) : hex(0x2DA44E, alpha: 0.45)
     }
 
     static var logUnpushedLegendColor: Color {
         Color(nsColor: dynamic(
             name: "xcode.logUnpushedLegend",
-            darkHex: 0xD29922,
-            darkAlpha: 0.55,
-            lightHex: 0xDBAB09,
-            lightAlpha: 0.55
+            darkHex: 0xE3B341,
+            darkAlpha: 0.85,
+            lightHex: 0xD99B00,
+            lightAlpha: 0.85
         ))
     }
 
     static var logPushedLegendColor: Color {
         Color(nsColor: dynamic(
             name: "xcode.logPushedLegend",
-            darkHex: 0x2EA043,
-            darkAlpha: 0.45,
-            lightHex: 0x28A745,
-            lightAlpha: 0.40
+            darkHex: 0x3FB950,
+            darkAlpha: 0.60,
+            lightHex: 0x2DA44E,
+            lightAlpha: 0.50
         ))
+    }
+}
+
+// MARK: - Islands Card & Shared Chrome Components
+
+struct IslandCardModifier: ViewModifier {
+    var cornerRadius: CGFloat = XcodeTheme.islandCornerRadius
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(XcodeTheme.islandSurface)
+            .clipShape(shape)
+            .overlay(
+                shape
+                    .strokeBorder(XcodeTheme.islandBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color.black.opacity(0.035), radius: 2, x: 0, y: 1)
+    }
+}
+
+struct IslandDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(XcodeTheme.islandDivider)
+            .frame(height: 1)
+    }
+}
+
+struct IslandIconButton: View {
+    let systemImage: String
+    var label: String? = nil
+    var badgeCount: Int = 0
+    var tint: Color = .secondary
+    var isActive: Bool = false
+    var helpText: String = ""
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                if let label {
+                    Text(label)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
+                        .background(XcodeTheme.brandAccent.opacity(0.16))
+                        .foregroundStyle(XcodeTheme.brandAccent)
+                        .clipShape(Capsule())
+                }
+            }
+            .foregroundStyle(isActive ? XcodeTheme.brandAccent : (isHovering ? Color.primary : tint))
+            .padding(.horizontal, label == nil && badgeCount == 0 ? 5 : 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                    .fill(isActive ? XcodeTheme.selectionFill : (isHovering ? XcodeTheme.controlHoverFill : Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .onHover { isHovering = $0 }
+        .help(helpText)
+    }
+}
+
+extension View {
+    func islandCard(cornerRadius: CGFloat = XcodeTheme.islandCornerRadius) -> some View {
+        modifier(IslandCardModifier(cornerRadius: cornerRadius))
     }
 }

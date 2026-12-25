@@ -6,18 +6,20 @@ struct MainView: View {
     @State private var isDropTargeted = false
     @State private var doubleShiftTracker = DoubleShiftTracker()
     @State private var doubleShiftMonitor: Any?
+    @State private var toastDismissTask: Task<Void, Never>?
 
     var body: some View {
         @Bindable var state = appState
 
         ZStack {
+            XcodeTheme.canvasBackground
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
                 TopBarView()
-                Divider()
 
                 HStack(spacing: 0) {
                     ActivityBarView()
-                    Divider()
 
                     if let activeTab = appState.activeSidebarTab {
                         leftSidebarView(for: activeTab)
@@ -32,15 +34,37 @@ struct MainView: View {
                     rightMainWorkspace
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .padding(.trailing, XcodeTheme.islandGap)
+                .padding(.bottom, XcodeTheme.islandGap)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .ignoresSafeArea(.container, edges: .top)
+
+            // Floating auto-dismiss status Toast (replaces permanent green text in TopBar)
+            if let banner = appState.statusBanner, !banner.isEmpty {
+                VStack {
+                    Spacer()
+                    StatusToastView(message: banner) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            appState.statusBanner = nil
+                        }
+                    }
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                .allowsHitTesting(true)
+                .zIndex(90)
+            }
 
             if appState.showCommandPalette {
                 CommandPaletteView()
                     .environment(appState)
                     .zIndex(100)
             }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.statusBanner)
+        .onChange(of: appState.statusBanner) { _, newValue in
+            scheduleToastAutoDismiss(for: newValue)
         }
         .overlay(
             RoundedRectangle(cornerRadius: 6)
@@ -166,9 +190,30 @@ struct MainView: View {
         }
         .onAppear {
             installDoubleShiftMonitor()
+            scheduleToastAutoDismiss(for: appState.statusBanner)
         }
         .onDisappear {
             removeDoubleShiftMonitor()
+            toastDismissTask?.cancel()
+        }
+    }
+
+    private func scheduleToastAutoDismiss(for message: String?) {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        guard let message, !message.isEmpty else { return }
+        // Keep ongoing progress toasts visible until replaced or cleared.
+        if message.contains("正在") || message.hasSuffix("...") {
+            return
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            if appState.statusBanner == message {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.statusBanner = nil
+                }
+            }
         }
     }
 
@@ -194,6 +239,7 @@ struct MainView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .islandCard()
 
             if appState.isLeftBottomSlotVisible {
                 SynchronizedHorizontalSplitter(
@@ -211,6 +257,7 @@ struct MainView: View {
                     }
                 }
                 .frame(height: appState.bottomRowHeight)
+                .islandCard()
             }
         }
         .frame(maxHeight: .infinity)
@@ -237,6 +284,7 @@ struct MainView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .islandCard()
 
             if appState.isRightBottomSlotVisible {
                 SynchronizedHorizontalSplitter(
@@ -250,6 +298,7 @@ struct MainView: View {
                             appState.closeRunTerminalPane()
                         }
                         .environment(appState)
+                        .islandCard()
                     } else {
                         CommitDetailSplitPaneView()
                             .environment(appState)
@@ -305,41 +354,92 @@ struct MainView: View {
     }
 }
 
+private struct StatusToastView: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    private var isProgress: Bool {
+        message.contains("正在") || message.hasSuffix("...")
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isProgress {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(XcodeTheme.brandAccent)
+            }
+
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if !isProgress {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            Capsule(style: .continuous)
+                .fill(XcodeTheme.islandSurface)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(XcodeTheme.islandBorder, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+    }
+}
+
 private struct VerticalSidebarSplitter: View {
     @Binding var width: CGFloat
     let onCommit: () -> Void
     @State private var dragStartWidth: CGFloat?
+    @State private var isHovering = false
 
     var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor))
-            .frame(width: 1)
-            .overlay(
-                Color.clear
-                    .frame(width: 7)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        if hovering {
-                            NSCursor.resizeLeftRight.push()
-                        } else {
-                            NSCursor.pop()
-                        }
+        ZStack {
+            Color.clear
+            if isHovering || dragStartWidth != nil {
+                Capsule()
+                    .fill(XcodeTheme.brandAccent.opacity(0.45))
+                    .frame(width: 2.5, height: 36)
+            }
+        }
+        .frame(width: XcodeTheme.islandGap)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    let base = dragStartWidth ?? width
+                    if dragStartWidth == nil {
+                        dragStartWidth = base
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                            .onChanged { value in
-                                let base = dragStartWidth ?? width
-                                if dragStartWidth == nil {
-                                    dragStartWidth = base
-                                }
-                                width = min(max(base + value.translation.width, 240), 480)
-                            }
-                            .onEnded { _ in
-                                dragStartWidth = nil
-                                onCommit()
-                            }
-                    )
-            )
+                    width = min(max(base + value.translation.width, 250), 480)
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    onCommit()
+                }
+        )
     }
 }
 
@@ -347,37 +447,41 @@ private struct SynchronizedHorizontalSplitter: View {
     @Binding var height: CGFloat
     let onCommit: () -> Void
     @State private var dragStartHeight: CGFloat?
+    @State private var isHovering = false
 
     var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor))
-            .frame(height: 1)
-            .overlay(
-                Color.clear
-                    .frame(height: 7)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        if hovering {
-                            NSCursor.resizeUpDown.push()
-                        } else {
-                            NSCursor.pop()
-                        }
+        ZStack {
+            Color.clear
+            if isHovering || dragStartHeight != nil {
+                Capsule()
+                    .fill(XcodeTheme.brandAccent.opacity(0.45))
+                    .frame(width: 36, height: 2.5)
+            }
+        }
+        .frame(height: XcodeTheme.islandGap)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.resizeUpDown.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    let base = dragStartHeight ?? height
+                    if dragStartHeight == nil {
+                        dragStartHeight = base
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                            .onChanged { value in
-                                let base = dragStartHeight ?? height
-                                if dragStartHeight == nil {
-                                    dragStartHeight = base
-                                }
-                                height = min(max(base - value.translation.height, 150), 460)
-                            }
-                            .onEnded { _ in
-                                dragStartHeight = nil
-                                onCommit()
-                            }
-                    )
-            )
+                    height = min(max(base - value.translation.height, 150), 460)
+                }
+                .onEnded { _ in
+                    dragStartHeight = nil
+                    onCommit()
+                }
+        )
     }
 }
 

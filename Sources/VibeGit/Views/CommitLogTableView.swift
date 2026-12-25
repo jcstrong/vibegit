@@ -22,22 +22,25 @@ struct CommitLogTableView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
 
         let tableView = NSTableView()
+        tableView.style = .plain
+        tableView.backgroundColor = .clear
         tableView.headerView = nil
-        tableView.rowHeight = 42
+        tableView.rowHeight = 46
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.selectionHighlightStyle = .regular
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.delegate = context.coordinator
         tableView.dataSource = context.coordinator
         tableView.target = context.coordinator
         tableView.action = #selector(Coordinator.handleRowClick(_:))
 
         let entryCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("commitEntry"))
-        entryCol.minWidth = 180
-        entryCol.width = 280
+        entryCol.minWidth = 100
+        entryCol.width = 240
         entryCol.resizingMask = .autoresizingMask
         tableView.addTableColumn(entryCol)
 
@@ -63,6 +66,7 @@ struct CommitLogTableView: NSViewRepresentable {
         if needsReload {
             tableView.reloadData()
         }
+        tableView.sizeLastColumnToFit()
 
         if let targetID = selectedCommitID,
            let row = commits.firstIndex(where: { $0.id == targetID }) {
@@ -291,19 +295,19 @@ private final class CommitEntryCellView: NSTableCellView {
         dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         NSLayoutConstraint.activate([
-            subjectLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            subjectLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            subjectLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            subjectLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            subjectLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            subjectLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
 
-            hashLabel.topAnchor.constraint(equalTo: subjectLabel.bottomAnchor, constant: 2),
-            hashLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            hashLabel.topAnchor.constraint(equalTo: subjectLabel.bottomAnchor, constant: 3),
+            hashLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
 
             authorLabel.centerYAnchor.constraint(equalTo: hashLabel.centerYAnchor),
             authorLabel.leadingAnchor.constraint(equalTo: hashLabel.trailingAnchor, constant: 6),
-            authorLabel.trailingAnchor.constraint(lessThanOrEqualTo: dateLabel.leadingAnchor, constant: -6),
+            authorLabel.trailingAnchor.constraint(lessThanOrEqualTo: dateLabel.leadingAnchor, constant: -8),
 
             dateLabel.centerYAnchor.constraint(equalTo: hashLabel.centerYAnchor),
-            dateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+            dateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
         ])
     }
 
@@ -325,12 +329,40 @@ private final class CommitLogRowView: NSTableRowView {
         }
     }
 
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        .normal
+    }
+
     override func drawBackground(in dirtyRect: NSRect) {
         let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
-        let color = isUnpushed
-            ? XcodeTheme.logUnpushedRowBackground(isDark: isDark)
-            : XcodeTheme.logPushedRowBackground(isDark: isDark)
-        color.setFill()
-        dirtyRect.fill()
+        let cardRect = bounds.insetBy(dx: 6, dy: 2)
+
+        if isUnpushed {
+            let bg = XcodeTheme.logUnpushedRowBackground(isDark: isDark)
+            bg.setFill()
+            NSBezierPath(roundedRect: cardRect, xRadius: 6, yRadius: 6).fill()
+        }
+
+        // Subtle left status indicator bar (amber for unpushed, muted green for pushed)
+        let barColor = isUnpushed
+            ? XcodeTheme.logUnpushedIndicatorColor(isDark: isDark)
+            : XcodeTheme.logPushedIndicatorColor(isDark: isDark)
+        let barRect = NSRect(x: 8, y: bounds.midY - 9, width: 2.5, height: 18)
+        barColor.setFill()
+        NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+        let selectionRect = bounds.insetBy(dx: 6, dy: 2)
+        let path = NSBezierPath(roundedRect: selectionRect, xRadius: 6, yRadius: 6)
+
+        XcodeTheme.selectionFillNSColor(isDark: isDark).setFill()
+        path.fill()
+
+        XcodeTheme.selectionBorderNSColor(isDark: isDark).setStroke()
+        path.lineWidth = 1
+        path.stroke()
     }
 }

@@ -4,7 +4,7 @@ struct ActivityBarView: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
             // 1. 文件浏览器
             ActivityIconButton(
                 systemImage: "doc.text",
@@ -75,9 +75,10 @@ struct ActivityBarView: View {
             }
         }
         .padding(.vertical, 6)
+        .padding(.horizontal, 5)
         .frame(width: 46)
         .frame(maxHeight: .infinity)
-        .background(Color(nsColor: .underPageBackgroundColor))
+        .background(XcodeTheme.canvasBackground)
     }
 }
 
@@ -100,8 +101,8 @@ private struct ActivityIconButton: View {
                         .controlSize(.small)
                 } else {
                     Image(systemName: systemImage)
-                        .font(.system(size: 16, weight: isActive ? .semibold : .regular))
-                        .foregroundStyle(isActive ? Color.primary : (isHovering ? Color.primary.opacity(0.85) : Color.secondary))
+                        .font(.system(size: 15.5, weight: isActive ? .semibold : .regular))
+                        .foregroundStyle(isActive ? XcodeTheme.brandAccent : (isHovering ? Color.primary : Color.secondary))
                 }
 
                 if badgeCount > 0 {
@@ -110,30 +111,30 @@ private struct ActivityIconButton: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
-                        .background(Color.accentColor)
+                        .background(XcodeTheme.brandAccent)
                         .clipShape(Capsule())
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        .padding(.trailing, 5)
-                        .padding(.bottom, 5)
+                        .padding(.trailing, 2)
+                        .padding(.bottom, 2)
                 } else if let statusDotColor {
                     Circle()
                         .fill(statusDotColor)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.top, 8)
-                        .padding(.trailing, 9)
+                        .padding(.top, 5)
+                        .padding(.trailing, 5)
                 }
             }
-            .frame(width: 46, height: 40)
-            .background(isHovering && !isActive ? Color.secondary.opacity(0.08) : Color.clear)
-            .overlay(alignment: .leading) {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color.accentColor)
-                        .frame(width: 2.5, height: 24)
-                }
-            }
-            .contentShape(Rectangle())
+            .frame(width: 36, height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isActive ? XcodeTheme.selectionFill : (isHovering ? XcodeTheme.controlHoverFill : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isActive ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in

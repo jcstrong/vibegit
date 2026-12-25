@@ -1,14 +1,19 @@
 import SwiftUI
 import AppKit
 
-/// b1: Left-bottom Git panel (header with inline Fetch/Pull/Push, search/legend subbar, commit list).
+/// b1: Left-bottom Git panel (header with inline Search/Pull/Push/Fetch, collapsible search bar, commit list).
 struct GitLogListPaneView: View {
     @Environment(AppState.self) private var appState
     @FocusState private var isLogSearchFocused: Bool
+    @State private var isSearchExpanded: Bool = false
 
     private var isUnfilteredLog: Bool {
         !appState.isFullHistorySearchActive &&
         appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var shouldShowSearchBar: Bool {
+        isSearchExpanded || !isUnfilteredLog
     }
 
     private var logBranchScopeTitle: String {
@@ -34,7 +39,7 @@ struct GitLogListPaneView: View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            // Row 1: "Git" + branch scope + inline Fetch / Pull / Push
+            // Row 1: "Git" + branch scope + Search / Pull / Push / Fetch (far right)
             HStack(spacing: 6) {
                 Text("Git")
                     .font(XcodeTheme.panelHeader)
@@ -121,7 +126,7 @@ struct GitLogListPaneView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(maxWidth: 108, alignment: .leading)
-                    .help("切换查看当前分支、所有分支或指定分支的提交历史")
+                    .instantTooltip("切换查看当前分支、所有分支或指定分支的提交历史")
                     .onAppear {
                         if appState.branches.isEmpty {
                             Task { await appState.loadBranches() }
@@ -132,12 +137,12 @@ struct GitLogListPaneView: View {
 
                     HStack(spacing: 2) {
                         IslandIconButton(
-                            systemImage: "arrow.triangle.2.circlepath",
-                            helpText: appState.shortcutManager.tooltip("Fetch (git fetch --all --prune)", for: .fetch)
+                            systemImage: "magnifyingglass",
+                            isActive: shouldShowSearchBar,
+                            helpText: appState.shortcutManager.tooltip("筛选提交", for: .searchLog)
                         ) {
-                            Task { await appState.fetchActiveRepo() }
+                            toggleSearchBar()
                         }
-                        .disabled(appState.isRemoteOperating)
 
                         IslandIconButton(
                             systemImage: "arrow.down",
@@ -156,6 +161,14 @@ struct GitLogListPaneView: View {
                             Task { await appState.pushActiveRepo() }
                         }
                         .disabled(appState.isRemoteOperating)
+
+                        IslandIconButton(
+                            systemImage: "arrow.triangle.2.circlepath",
+                            helpText: appState.shortcutManager.tooltip("Fetch (git fetch --all --prune)", for: .fetch)
+                        ) {
+                            Task { await appState.fetchActiveRepo() }
+                        }
+                        .disabled(appState.isRemoteOperating)
                     }
                 } else {
                     Spacer()
@@ -167,72 +180,76 @@ struct GitLogListPaneView: View {
 
             IslandDivider()
 
-            // Row 2: Search + Cherry-Pick + Legend + Count
-            HStack(spacing: 6) {
-                TextField("筛选提交 / 哈希 / 作者...", text: $state.logSearchText)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .focused($isLogSearchFocused)
-                    .onSubmit {
-                        Task { await appState.searchFullHistory() }
-                    }
-                    .onChange(of: appState.logSearchFocusToken) { _, _ in
-                        isLogSearchFocused = true
-                    }
+            // Collapsible Search Bar (expanded on demand via the search icon or shortcut)
+            if shouldShowSearchBar {
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
 
-                if !appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button("全量") {
-                        Task { await appState.searchFullHistory() }
+                        TextField("筛选提交 / 哈希 / 作者...", text: $state.logSearchText)
+                            .textFieldStyle(.plain)
+                            .font(XcodeTheme.toolbarControl)
+                            .focused($isLogSearchFocused)
+                            .onSubmit {
+                                Task { await appState.searchFullHistory() }
+                            }
+
+                        if !appState.logSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("全量") {
+                                Task { await appState.searchFullHistory() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(XcodeTheme.brandAccent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(XcodeTheme.selectionFill)
+                            )
+                            .fixedSize()
+                            .instantTooltip("使用 git log --grep 在完整历史中按需搜索")
+                        }
+
+                        Button {
+                            closeAndClearSearch()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .instantTooltip("关闭并清除筛选")
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
-                    .fixedSize()
-                    .help("使用 git log --grep 在完整历史中按需搜索")
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .fill(XcodeTheme.islandSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                isLogSearchFocused ? XcodeTheme.brandAccent.opacity(0.8) : XcodeTheme.controlBorder,
+                                lineWidth: isLogSearchFocused ? 1.25 : 1
+                            )
+                    )
+
+                    Text("\(appState.filteredCommits.count)")
+                        .font(XcodeTheme.monoBadge)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .instantTooltip("匹配的提交条数")
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(XcodeTheme.islandHeaderSurface.opacity(0.65))
+                .transition(.move(edge: .top).combined(with: .opacity))
 
-                if appState.isFullHistorySearchActive {
-                    IslandIconButton(
-                        systemImage: "xmark.circle.fill",
-                        helpText: "清除全量历史搜索"
-                    ) {
-                        Task { await appState.clearFullHistorySearch() }
-                    }
-                }
-
-                if appState.activeRepo?.isGitRepo == true {
-                    IslandIconButton(
-                        systemImage: "arrow.triangle.branch",
-                        helpText: "输入提交 Hash 或引用并将其 Cherry-Pick 到当前分支"
-                    ) {
-                        appState.showCherryPickSheet = true
-                    }
-                    .disabled(appState.isCherryPicking)
-                }
-
-                if !appState.commits.isEmpty {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(XcodeTheme.logUnpushedLegendColor)
-                            .frame(width: 6, height: 6)
-                            .help("未 Push 提交")
-                        Circle()
-                            .fill(XcodeTheme.logPushedLegendColor)
-                            .frame(width: 6, height: 6)
-                            .help("已 Push 提交")
-                    }
-                }
-
-                Text("\(appState.filteredCommits.count)")
-                    .font(XcodeTheme.monoBadge)
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                    .help("已显示提交条数")
+                IslandDivider()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(XcodeTheme.islandSurface)
-
-            IslandDivider()
 
             // Commit List
             VStack(spacing: 0) {
@@ -285,6 +302,34 @@ struct GitLogListPaneView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeInOut(duration: 0.16), value: shouldShowSearchBar)
+        .onChange(of: appState.logSearchFocusToken) { _, _ in
+            isSearchExpanded = true
+            DispatchQueue.main.async {
+                isLogSearchFocused = true
+            }
+        }
+    }
+
+    private func toggleSearchBar() {
+        if shouldShowSearchBar {
+            closeAndClearSearch()
+        } else {
+            isSearchExpanded = true
+            DispatchQueue.main.async {
+                isLogSearchFocused = true
+            }
+        }
+    }
+
+    private func closeAndClearSearch() {
+        isLogSearchFocused = false
+        isSearchExpanded = false
+        if appState.isFullHistorySearchActive {
+            Task { await appState.clearFullHistorySearch() }
+        } else {
+            appState.logSearchText = ""
+        }
     }
 }
 

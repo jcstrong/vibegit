@@ -3008,24 +3008,47 @@ struct VibeGitTests {
         window.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(80))
 
-        appState.showRepoSwitcherPopover = true
-        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<2 {
+            appState.showRepoSwitcherPopover = true
+            try await Task.sleep(for: .milliseconds(200))
 
-        let dropdownPanel = window.childWindows?.first {
-            $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel")
+            let dropdownPanel = window.childWindows?.first {
+                $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel")
+            }
+            let panel = try #require(dropdownPanel)
+            #expect(panel.isVisible)
+            #expect(panel.frame.width >= 360)
+            #expect(panel.frame.height > 100)
+
+            appState.showRepoSwitcherPopover = false
+            try await Task.sleep(for: .milliseconds(100))
+
+            let stillAttached = window.childWindows?.contains {
+                $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel") && $0.isVisible
+            } ?? false
+            #expect(stillAttached == false)
         }
-        let panel = try #require(dropdownPanel)
-        #expect(panel.isVisible)
-        #expect(panel.frame.width >= 360)
-        #expect(panel.frame.height > 100)
 
-        appState.showRepoSwitcherPopover = false
-        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<2 {
+            appState.showBranchPopover = true
+            try await Task.sleep(for: .milliseconds(200))
 
-        let stillAttached = window.childWindows?.contains {
-            $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel") && $0.isVisible
-        } ?? false
-        #expect(stillAttached == false)
+            let branchPanel = window.childWindows?.first {
+                $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel")
+            }
+            let panel = try #require(branchPanel)
+            #expect(panel.isVisible)
+            #expect(panel.frame.width >= 320)
+            #expect(panel.frame.height > 100)
+
+            appState.showBranchPopover = false
+            try await Task.sleep(for: .milliseconds(100))
+
+            let stillAttached = window.childWindows?.contains {
+                $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel") && $0.isVisible
+            } ?? false
+            #expect(stillAttached == false)
+        }
     }
 
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {

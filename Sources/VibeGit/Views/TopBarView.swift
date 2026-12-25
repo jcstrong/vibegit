@@ -139,7 +139,9 @@ struct TopBarView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
                             .strokeBorder(
-                                repo.isGitRepo ? XcodeTheme.controlBorder : Color.orange.opacity(0.30),
+                                !repo.isGitRepo
+                                    ? Color.orange.opacity(0.30)
+                                    : (appState.showBranchPopover ? XcodeTheme.selectionBorder : XcodeTheme.controlBorder),
                                 lineWidth: 1
                             )
                     )
@@ -150,7 +152,7 @@ struct TopBarView: View {
                     isHoveringBranchButton = hovering
                 }
                 .help(repo.isGitRepo ? appState.shortcutManager.tooltip("点击切换或新建分支", for: .branches) : "尚未初始化 Git")
-                .popover(isPresented: $state.showBranchPopover, arrowEdge: .bottom) {
+                .ideaDropdownPopover(isPresented: $state.showBranchPopover) {
                     BranchPopoverView(isPresented: $state.showBranchPopover)
                         .environment(appState)
                 }
@@ -429,6 +431,9 @@ private struct BranchPopoverView: View {
     @State private var searchText: String = ""
     @State private var newBranchName: String = ""
     @State private var isCreatingBranch: Bool = false
+    @State private var hoveredBranchID: String?
+    @FocusState private var isSearchFocused: Bool
+    @FocusState private var isNewBranchFocused: Bool
 
     private var localBranches: [BranchInfo] {
         filterBranches(appState.branches.filter { !$0.isRemote })
@@ -438,89 +443,205 @@ private struct BranchPopoverView: View {
         filterBranches(appState.branches.filter(\.isRemote))
     }
 
+    private var canCreateBranch: Bool {
+        !newBranchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isCreatingBranch
+    }
+
     private func filterBranches(_ list: [BranchInfo]) -> [BranchInfo] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return list }
         return list.filter { $0.name.lowercased().contains(q) }
     }
 
+    private func listHeight(localCount: Int, remoteCount: Int) -> CGFloat {
+        if localCount == 0 && remoteCount == 0 {
+            return 84
+        }
+        var total: CGFloat = 8
+        if localCount > 0 {
+            total += 22 + CGFloat(localCount) * 28 + CGFloat(max(0, localCount - 1)) * 2
+        }
+        if remoteCount > 0 {
+            total += 26 + CGFloat(remoteCount) * 28 + CGFloat(max(0, remoteCount - 1)) * 2
+        }
+        return min(280, max(64, total))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let local = localBranches
+        let remote = remoteBranches
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
             HStack {
                 Text("分支管理")
-                    .font(.headline)
+                    .font(XcodeTheme.panelHeader)
                 Spacer()
                 if appState.isBranchLoading {
                     ProgressView()
                         .controlSize(.small)
+                } else {
+                    Text("\(appState.branches.count) 个分支")
+                        .font(XcodeTheme.monoBadge)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(XcodeTheme.controlFill)
+                        .clipShape(Capsule())
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(XcodeTheme.islandHeaderSurface)
 
-            TextField("搜索本地 / 远程分支...", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
+            IslandDivider()
 
-            // Create new branch inline
-            HStack(spacing: 6) {
-                TextField("基于当前分支新建分支...", text: $newBranchName)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .onSubmit {
-                        submitNewBranch()
+            VStack(alignment: .leading, spacing: 6) {
+                // Search field
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索本地 / 远程分支...", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(XcodeTheme.toolbarControl)
+                        .focused($isSearchFocused)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                Button("新建") {
-                    submitNewBranch()
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .disabled(newBranchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreatingBranch)
-            }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(XcodeTheme.controlFill)
+                .clipShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                        .strokeBorder(
+                            isSearchFocused ? XcodeTheme.brandAccent.opacity(0.55) : XcodeTheme.controlBorder,
+                            lineWidth: 1
+                        )
+                )
 
-            Divider()
+                // Create new branch inline
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        TextField("基于当前分支新建分支...", text: $newBranchName)
+                            .textFieldStyle(.plain)
+                            .font(XcodeTheme.toolbarControl)
+                            .focused($isNewBranchFocused)
+                            .onSubmit {
+                                submitNewBranch()
+                            }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
+                    .background(XcodeTheme.controlFill)
+                    .clipShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                isNewBranchFocused ? XcodeTheme.brandAccent.opacity(0.55) : XcodeTheme.controlBorder,
+                                lineWidth: 1
+                            )
+                    )
+
+                    Button {
+                        submitNewBranch()
+                    } label: {
+                        Text("新建")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(canCreateBranch ? Color.white : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .fill(canCreateBranch ? XcodeTheme.brandAccent : XcodeTheme.controlFill)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(canCreateBranch ? Color.clear : XcodeTheme.controlBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canCreateBranch)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            IslandDivider()
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if !localBranches.isEmpty {
-                        Text("本地分支 (\(localBranches.count))")
-                            .font(.caption2.weight(.semibold))
+                    if !local.isEmpty {
+                        Text("本地分支 (\(local.count))")
+                            .font(XcodeTheme.sidebarSecondary.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.top, 2)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 4)
                             .padding(.bottom, 2)
 
-                        ForEach(localBranches) { branch in
+                        ForEach(local) { branch in
                             branchRow(branch)
                         }
                     }
 
-                    if !remoteBranches.isEmpty {
-                        Text("远程分支 (\(remoteBranches.count))")
-                            .font(.caption2.weight(.semibold))
+                    if !remote.isEmpty {
+                        Text("远程分支 (\(remote.count))")
+                            .font(XcodeTheme.sidebarSecondary.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.top, 6)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 8)
                             .padding(.bottom, 2)
 
-                        ForEach(remoteBranches) { branch in
+                        ForEach(remote) { branch in
                             branchRow(branch)
                         }
                     }
 
-                    if localBranches.isEmpty && remoteBranches.isEmpty {
-                        Text("无匹配分支")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity)
+                    if local.isEmpty && remote.isEmpty {
+                        VStack(spacing: 4) {
+                            Spacer()
+                            Text("无匹配分支")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 68)
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
-            .frame(maxHeight: 260)
+            .frame(height: listHeight(localCount: local.count, remoteCount: remote.count))
         }
-        .padding(12)
-        .frame(width: 310)
+        .frame(width: 320)
+        .onAppear {
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
+        .onKeyPress(.escape) {
+            isPresented = false
+            return .handled
+        }
     }
 
     @ViewBuilder
     private func branchRow(_ branch: BranchInfo) -> some View {
+        let isHovered = (hoveredBranchID == branch.id)
+
         Button {
             guard !branch.isCurrent else {
                 isPresented = false
@@ -533,8 +654,8 @@ private struct BranchPopoverView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: branch.isCurrent ? "checkmark.circle.fill" : (branch.isRemote ? "cloud" : "arrow.triangle.branch"))
-                    .font(.caption)
-                    .foregroundStyle(branch.isCurrent ? Color.accentColor : Color.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(branch.isCurrent ? XcodeTheme.brandAccent : Color.secondary)
                     .frame(width: 14)
 
                 Text(branch.name)
@@ -547,18 +668,35 @@ private struct BranchPopoverView: View {
 
                 if let upstream = branch.upstream {
                     Text(upstream)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(branch.isCurrent ? Color.accentColor.opacity(0.12) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                    .fill(
+                        branch.isCurrent
+                            ? XcodeTheme.selectionFill
+                            : (isHovered ? XcodeTheme.rowHoverFill : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                    .strokeBorder(branch.isCurrent ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredBranchID = branch.id
+            } else if hoveredBranchID == branch.id {
+                hoveredBranchID = nil
+            }
+        }
     }
 
     private func submitNewBranch() {

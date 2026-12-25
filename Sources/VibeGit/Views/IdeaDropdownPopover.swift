@@ -54,13 +54,13 @@ private struct DropdownCardContainer<Content: View>: View {
             .padding(.trailing, IdeaDropdownController.shadowInsets.trailing)
             .padding(.top, IdeaDropdownController.shadowInsets.top)
             .padding(.bottom, IdeaDropdownController.shadowInsets.bottom)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
 @MainActor
 private final class IdeaDropdownController {
     static let shadowInsets = EdgeInsets(top: 4, leading: 16, bottom: 22, trailing: 16)
+    static let anchorGap: CGFloat = 5
 
     private var panel: IdeaDropdownPanel?
     private var hostingView: NSHostingView<AnyView>?
@@ -108,26 +108,22 @@ private final class IdeaDropdownController {
             self?.dismissAndNotify(onDismiss)
         }
 
-        if let hostingView {
-            hostingView.rootView = wrapped
-        } else {
-            let hv = NSHostingView(rootView: wrapped)
-            hv.sizingOptions = []
-            hv.autoresizingMask = [.width, .height]
-            panel.contentView = hv
-            self.hostingView = hv
-        }
+        let hv = NSHostingView(rootView: wrapped)
+        hv.sizingOptions = []
+        hv.autoresizingMask = [.width, .height]
+        panel.contentView = hv
+        self.hostingView = hv
 
-        if let hostingView {
-            hostingView.invalidateIntrinsicContentSize()
-            let fitting = hostingView.fittingSize
-            let initialCardSize = CGSize(
-                width: max(1, fitting.width - Self.shadowInsets.leading - Self.shadowInsets.trailing),
-                height: max(1, fitting.height - Self.shadowInsets.top - Self.shadowInsets.bottom)
-            )
-            currentCardSize = initialCardSize
-            updatePanelFrame(cardSize: initialCardSize)
-        }
+        hv.invalidateIntrinsicContentSize()
+        let fitting = hv.fittingSize
+        let horizontalInsets = Self.shadowInsets.leading + Self.shadowInsets.trailing
+        let verticalInsets = Self.shadowInsets.top + Self.shadowInsets.bottom
+        let initialCardSize = CGSize(
+            width: fitting.width > horizontalInsets ? (fitting.width - horizontalInsets) : 360,
+            height: fitting.height > verticalInsets ? (fitting.height - verticalInsets) : 220
+        )
+        currentCardSize = initialCardSize
+        updatePanelFrame(cardSize: initialCardSize)
 
         if panel.parent !== parentWindow {
             panel.parent?.removeChildWindow(panel)
@@ -160,10 +156,13 @@ private final class IdeaDropdownController {
             parent?.removeChildWindow(panel)
             panel.orderOut(nil)
             panel.onEscape = nil
+            panel.contentView = nil
             if NSApplication.shared.isActive {
                 parent?.makeKey()
             }
         }
+        hostingView = nil
+        currentCardSize = .zero
         parentWindow = nil
         anchorScreenRectProvider = nil
     }
@@ -200,7 +199,7 @@ private final class IdeaDropdownController {
         let cardHeight = ceil(cardSize.height)
 
         var cardMinX = anchorRect.minX
-        var cardMaxY = anchorRect.minY
+        var cardMaxY = anchorRect.minY - Self.anchorGap
 
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) }) ?? NSScreen.main
         if let visible = screen?.visibleFrame {

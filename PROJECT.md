@@ -51,3 +51,18 @@
 ### 后续路线图
 - **Phase 1（V0.1 自用版）**：`FSEvents` 自动监听刷新、分支切换/新建弹窗、`Push/Pull` 操作、Commit Graph 分支连线绘制、Changelist 分组、`Cmd+K` / `Cmd+Shift+K` 等 IDEA 快捷键对齐。
 - **Phase 2（Vibe Coding 杀手锏）**：AI 批量改动无感快照（轻量 Local History / 隐藏 ref）、一键创建/清理 Worktree、三栏冲突合并器、`vibegit .` 终端唤起。
+
+---
+
+## 五、打包为 macOS 应用
+
+```bash
+scripts/build-app.sh        # 构建 Release 并组装 → dist/VibeGit.app
+open dist/VibeGit.app
+```
+
+- 产物是标准 `.app` 包：`Packaging/Info.plist` 模板 + `Packaging/AppIcon.icns`，默认 ad-hoc 签名，本机可直接运行；分发给他人需 `CODESIGN_IDENTITY="Developer ID Application: …" scripts/build-app.sh` 并做公证。
+- 常用环境变量：`BUNDLE_ID`、`VIBEGIT_VERSION`、`VIBEGIT_BUILD_NUMBER`、`OUTPUT_DIR`、`CODESIGN_IDENTITY`；`scripts/build-app.sh --help` 查看全部。
+- 仓库位于外置卷、且终端运行在 DSH 等受限沙箱里时加 `--staged`：先把源码快照到内置盘临时目录再构建（沙箱内的构建服务进程写不了外置卷）。
+- 图标由 `scripts/make_app_icon.py` 生成（依赖 Pillow、numpy），调整配色或比例后重新运行即可。
+- 偏好域：直接运行 SwiftPM 产物时 `UserDefaults` 域是可执行文件名 `VibeGit`，打包后变为 Bundle ID `com.vibegit.VibeGit`。入口 `main.swift` 会在打包版首次启动时把旧域里的设置一次性补迁过来（只补缺、不覆盖）。

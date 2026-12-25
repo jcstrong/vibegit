@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- 模板文件：由 scripts/build-app.sh 替换 __占位符__ 后写入 VibeGit.app/Contents/Info.plist。
+     LSMinimumSystemVersion 从 Package.swift 的 platforms 自动读取；修改 Bundle ID 请设置环境变量 BUNDLE_ID。 -->
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleExecutable</key>
+	<string>__EXECUTABLE_NAME__</string>
+	<key>CFBundleIdentifier</key>
+	<string>__BUNDLE_IDENTIFIER__</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>__APP_NAME__</string>
+	<key>CFBundleDisplayName</key>
+	<string>__APP_NAME__</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD_VERSION__</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<!-- 系统提供的菜单项（撤销/拷贝/退出等）按此列表本地化；应用自身的界面文案为中文 -->
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh_CN</string>
+		<string>en</string>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>__MINIMUM_SYSTEM_VERSION__</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

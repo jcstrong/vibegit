@@ -1416,14 +1416,18 @@ struct VibeGitTests {
             lm.ensureLayout(for: tc)
         }
 
-        let maxLeftY = max(0, leftTV.bounds.height - leftScroll.contentView.bounds.height)
-        let maxRightY = max(0, rightTV.bounds.height - rightScroll.contentView.bounds.height)
+        let leftInsets = leftScroll.contentView.contentInsets
+        let rightInsets = rightScroll.contentView.contentInsets
+        let minLeftY = -leftInsets.top
+        let minRightY = -rightInsets.top
+        let maxLeftY = max(minLeftY, leftTV.bounds.height - leftScroll.contentView.bounds.height + leftInsets.bottom)
+        let maxRightY = max(minRightY, rightTV.bounds.height - rightScroll.contentView.bounds.height + rightInsets.bottom)
         #expect(maxRightY > maxLeftY)
-        #expect(maxLeftY > 0)
+        #expect(maxLeftY > minLeftY)
 
         // 1. Scroll the longer (right) pane to its bottom; shorter (left) pane should clamp at maxLeftY
         // without snapping rightScroll back up.
-        rightScroll.contentView.scroll(to: NSPoint(x: 0, y: maxRightY))
+        rightScroll.contentView.scroll(to: NSPoint(x: -rightInsets.left, y: maxRightY))
         rightScroll.reflectScrolledClipView(rightScroll.contentView)
         try await Task.sleep(for: .milliseconds(50))
 
@@ -1431,9 +1435,9 @@ struct VibeGitTests {
         #expect(abs(leftScroll.contentView.bounds.origin.y - maxLeftY) <= 1.0)
 
         // 2. Simulate elastic overscroll on the shorter (left) pane; rightScroll must remain at maxRightY.
-        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY + 25))
+        leftScroll.contentView.scroll(to: NSPoint(x: -leftInsets.left, y: maxLeftY + 25))
         leftScroll.reflectScrolledClipView(leftScroll.contentView)
-        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY))
+        leftScroll.contentView.scroll(to: NSPoint(x: -leftInsets.left, y: maxLeftY))
         leftScroll.reflectScrolledClipView(leftScroll.contentView)
         try await Task.sleep(for: .milliseconds(50))
 
@@ -1441,11 +1445,11 @@ struct VibeGitTests {
 
         // 3. Scroll back to top, then scroll the shorter (left) pane to its bottom;
         // longer (right) pane should smoothly reach maxRightY as well.
-        rightScroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        rightScroll.contentView.scroll(to: NSPoint(x: -rightInsets.left, y: minRightY))
         rightScroll.reflectScrolledClipView(rightScroll.contentView)
         try await Task.sleep(for: .milliseconds(30))
 
-        leftScroll.contentView.scroll(to: NSPoint(x: 0, y: maxLeftY))
+        leftScroll.contentView.scroll(to: NSPoint(x: -leftInsets.left, y: maxLeftY))
         leftScroll.reflectScrolledClipView(leftScroll.contentView)
         try await Task.sleep(for: .milliseconds(50))
 
@@ -1709,27 +1713,34 @@ struct VibeGitTests {
         let leftScroll = scrollViews[0]
         let rightScroll = scrollViews[1]
 
+        // On initial open, both panes must sit at exact leftmost (-contentInsets.left)
+        #expect(abs(leftScroll.contentView.bounds.origin.x - (-leftScroll.contentView.contentInsets.left)) <= 0.5)
+        #expect(abs(rightScroll.contentView.bounds.origin.x - (-rightScroll.contentView.contentInsets.left)) <= 0.5)
+
         func assertSmallStepReturnToLeftmost(source: NSScrollView, target: NSScrollView) async throws {
-            source.contentView.scroll(to: NSPoint(x: 120, y: 0))
+            let sourceMinX = -source.contentView.contentInsets.left
+            let targetMinX = -target.contentView.contentInsets.left
+
+            source.contentView.scroll(to: NSPoint(x: sourceMinX + 120, y: -source.contentView.contentInsets.top))
             source.reflectScrolledClipView(source.contentView)
             try await Task.sleep(for: .milliseconds(30))
-            #expect(abs(target.contentView.bounds.origin.x - 120) <= 0.5)
+            #expect(abs(target.contentView.bounds.origin.x - (targetMinX + 120)) <= 0.5)
 
-            var x: CGFloat = 120
-            while x > 0.04 {
-                x = max(0.04, x - 0.25)
-                source.contentView.scroll(to: NSPoint(x: x, y: 0))
+            var offset: CGFloat = 120
+            while offset > 0.04 {
+                offset = max(0.04, offset - 0.25)
+                source.contentView.scroll(to: NSPoint(x: sourceMinX + offset, y: -source.contentView.contentInsets.top))
                 source.reflectScrolledClipView(source.contentView)
             }
-            while x > 0 {
-                x = max(0, x - 0.004)
-                source.contentView.scroll(to: NSPoint(x: x, y: 0))
+            while offset > 0 {
+                offset = max(0, offset - 0.004)
+                source.contentView.scroll(to: NSPoint(x: sourceMinX + offset, y: -source.contentView.contentInsets.top))
                 source.reflectScrolledClipView(source.contentView)
             }
             try await Task.sleep(for: .milliseconds(30))
 
-            #expect(source.contentView.bounds.origin.x == 0)
-            #expect(target.contentView.bounds.origin.x == 0)
+            #expect(abs(source.contentView.bounds.origin.x - sourceMinX) <= 0.01)
+            #expect(abs(target.contentView.bounds.origin.x - targetMinX) <= 0.01)
         }
 
         // Test both left-to-right and right-to-left under symmetric split
@@ -1741,6 +1752,20 @@ struct VibeGitTests {
         window.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         window.layoutIfNeeded()
+
+        try await assertSmallStepReturnToLeftmost(source: leftScroll, target: rightScroll)
+        try await assertSmallStepReturnToLeftmost(source: rightScroll, target: leftScroll)
+
+        // Explicitly verify non-zero left contentInset (e.g. 54pt vertical ruler inset on macOS 26)
+        leftScroll.automaticallyAdjustsContentInsets = false
+        rightScroll.automaticallyAdjustsContentInsets = false
+        leftScroll.contentInsets = NSEdgeInsets(top: 0, left: 54, bottom: 0, right: 0)
+        rightScroll.contentInsets = NSEdgeInsets(top: 0, left: 54, bottom: 0, right: 0)
+        leftScroll.contentView.scroll(to: NSPoint(x: -54, y: 0))
+        leftScroll.reflectScrolledClipView(leftScroll.contentView)
+        rightScroll.contentView.scroll(to: NSPoint(x: -54, y: 0))
+        rightScroll.reflectScrolledClipView(rightScroll.contentView)
+        try await Task.sleep(for: .milliseconds(30))
 
         try await assertSmallStepReturnToLeftmost(source: leftScroll, target: rightScroll)
         try await assertSmallStepReturnToLeftmost(source: rightScroll, target: leftScroll)

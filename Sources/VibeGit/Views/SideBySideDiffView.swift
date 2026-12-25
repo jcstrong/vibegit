@@ -547,7 +547,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         coordinator.syncDocumentContentWidths(allowShrink: true)
         coordinator.syncTextViewMinSizes()
 
-        // Restore cursor and scroll positions on same-file incremental refresh
+        // Restore cursor and scroll positions on same-file incremental refresh;
+        // reset to top-left (respecting contentInsets) when opening a different file.
         if isSameFile {
             if let sel = savedRightSelection {
                 let maxLen = (rightTV.string as NSString).length
@@ -563,6 +564,21 @@ struct SideBySideDiffView: NSViewRepresentable {
                 if let origin = savedRightOrigin, let rightClip = coordinator.rightScroll?.contentView {
                     rightClip.scroll(to: origin)
                     coordinator.rightScroll?.reflectScrolledClipView(rightClip)
+                }
+            }
+        } else {
+            coordinator.performWithoutScrollSync {
+                if let leftScroll = coordinator.leftScroll {
+                    let clip = leftScroll.contentView
+                    let origin = NSPoint(x: -clip.contentInsets.left, y: -clip.contentInsets.top)
+                    clip.scroll(to: origin)
+                    leftScroll.reflectScrolledClipView(clip)
+                }
+                if let rightScroll = coordinator.rightScroll {
+                    let clip = rightScroll.contentView
+                    let origin = NSPoint(x: -clip.contentInsets.left, y: -clip.contentInsets.top)
+                    clip.scroll(to: origin)
+                    rightScroll.reflectScrolledClipView(clip)
                 }
             }
         }
@@ -1124,39 +1140,49 @@ struct SideBySideDiffView: NSViewRepresentable {
             let sourceClip = sourceScroll.contentView
             let targetClip = targetScroll.contentView
             let origin = sourceClip.bounds.origin
+            let sourceInsets = sourceClip.contentInsets
+            let targetInsets = targetClip.contentInsets
 
-            let sourceMaxY = max(0, sourceTV.bounds.height - sourceClip.bounds.height)
-            let targetMaxY = max(0, targetTV.bounds.height - targetClip.bounds.height)
-            let clampedSourceY = min(max(0, origin.y), sourceMaxY)
+            let sourceMinY = -sourceInsets.top
+            let targetMinY = -targetInsets.top
+            let sourceMaxY = max(sourceMinY, sourceTV.bounds.height - sourceClip.bounds.height + sourceInsets.bottom)
+            let targetMaxY = max(targetMinY, targetTV.bounds.height - targetClip.bounds.height + targetInsets.bottom)
+            let sourceScrollableY = max(0, sourceMaxY - sourceMinY)
+            let targetScrollableY = max(0, targetMaxY - targetMinY)
+            let clampedSourceOffsetY = min(max(0, origin.y - sourceMinY), sourceScrollableY)
 
-            let sourceMaxX = max(0, sourceTV.bounds.width - sourceClip.bounds.width)
-            let targetMaxX = max(0, targetTV.bounds.width - targetClip.bounds.width)
-            let clampedSourceX = min(max(0, origin.x), sourceMaxX)
+            let sourceMinX = -sourceInsets.left
+            let targetMinX = -targetInsets.left
+            let sourceMaxX = max(sourceMinX, sourceTV.bounds.width - sourceClip.bounds.width + sourceInsets.right)
+            let targetMaxX = max(targetMinX, targetTV.bounds.width - targetClip.bounds.width + targetInsets.right)
+            let sourceScrollableX = max(0, sourceMaxX - sourceMinX)
+            let targetScrollableX = max(0, targetMaxX - targetMinX)
+            let clampedSourceOffsetX = min(max(0, origin.x - sourceMinX), sourceScrollableX)
 
             let axisEpsilon: CGFloat = 0.01
             let lastSourceX = fromLeft ? lastSyncedLeftX : lastSyncedRightX
             let lastSourceY = fromLeft ? lastSyncedLeftY : lastSyncedRightY
             let horizontalBoundaryReached = lastSourceX.map {
-                (clampedSourceX == 0 && $0 > 0) || (sourceMaxX > 0 && clampedSourceX >= sourceMaxX && $0 < sourceMaxX)
+                (clampedSourceOffsetX == 0 && $0 > 0) || (sourceScrollableX > 0 && clampedSourceOffsetX >= sourceScrollableX && $0 < sourceScrollableX)
             } ?? false
             let verticalBoundaryReached = lastSourceY.map {
-                (clampedSourceY == 0 && $0 > 0) || (sourceMaxY > 0 && clampedSourceY >= sourceMaxY && $0 < sourceMaxY)
+                (clampedSourceOffsetY == 0 && $0 > 0) || (sourceScrollableY > 0 && clampedSourceOffsetY >= sourceScrollableY && $0 < sourceScrollableY)
             } ?? false
-            let horizontalChanged = (lastSourceX.map { abs($0 - clampedSourceX) >= axisEpsilon } ?? true) || horizontalBoundaryReached
-            let verticalChanged = (lastSourceY.map { abs($0 - clampedSourceY) >= axisEpsilon } ?? true) || verticalBoundaryReached
+            let horizontalChanged = (lastSourceX.map { abs($0 - clampedSourceOffsetX) >= axisEpsilon } ?? true) || horizontalBoundaryReached
+            let verticalChanged = (lastSourceY.map { abs($0 - clampedSourceOffsetY) >= axisEpsilon } ?? true) || verticalBoundaryReached
 
             if horizontalChanged {
                 if fromLeft {
-                    lastSyncedLeftX = clampedSourceX
+                    lastSyncedLeftX = clampedSourceOffsetX
                 } else {
-                    lastSyncedRightX = clampedSourceX
+                    lastSyncedRightX = clampedSourceOffsetX
                 }
             }
             if verticalChanged {
                 if fromLeft {
-                    lastSyncedLeftY = clampedSourceY
+                    lastSyncedLeftY = clampedSourceOffsetY
                 } else {
-                    lastSyncedRightY = clampedSourceY
+                    lastSyncedRightY = clampedSourceOffsetY
                 }
             }
 
@@ -1164,13 +1190,15 @@ struct SideBySideDiffView: NSViewRepresentable {
             var clampedX = currentTargetOrigin.x
             var clampedY = currentTargetOrigin.y
 
-            if horizontalChanged && sourceMaxX > 0 {
-                clampedX = min(max(0, clampedSourceX), targetMaxX)
+            if horizontalChanged && sourceScrollableX > 0 {
+                let targetOffsetX = min(max(0, clampedSourceOffsetX), targetScrollableX)
+                clampedX = targetMinX + targetOffsetX
             }
 
-            if verticalChanged && sourceMaxY > 0 {
-                if targetMaxY <= 0 {
-                    clampedY = 0
+            if verticalChanged && sourceScrollableY > 0 {
+                let targetOffsetY: CGFloat
+                if targetScrollableY <= 0 {
+                    targetOffsetY = 0
                 } else if !scrollAnchors.isEmpty,
                           let srcLM = sourceTV.layoutManager,
                           let srcTC = sourceTV.textContainer,
@@ -1181,7 +1209,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                     let dstIndex = fromLeft ? rightLineIndex : leftLineIndex
 
                     let rawTargetY = anchorMappedTargetY(
-                        forSourceY: clampedSourceY,
+                        forSourceY: clampedSourceOffsetY,
                         fromLeft: fromLeft,
                         sourceTV: sourceTV,
                         targetTV: targetTV,
@@ -1191,10 +1219,10 @@ struct SideBySideDiffView: NSViewRepresentable {
                         dstTC: dstTC,
                         srcIndex: srcIndex,
                         dstIndex: dstIndex,
-                        targetMaxY: targetMaxY
+                        targetMaxY: targetScrollableY
                     )
                     let mappedAtBottom = anchorMappedTargetY(
-                        forSourceY: sourceMaxY,
+                        forSourceY: sourceScrollableY,
                         fromLeft: fromLeft,
                         sourceTV: sourceTV,
                         targetTV: targetTV,
@@ -1204,28 +1232,30 @@ struct SideBySideDiffView: NSViewRepresentable {
                         dstTC: dstTC,
                         srcIndex: srcIndex,
                         dstIndex: dstIndex,
-                        targetMaxY: targetMaxY
+                        targetMaxY: targetScrollableY
                     )
-                    let deficit = max(0, targetMaxY - mappedAtBottom)
+                    let deficit = max(0, targetScrollableY - mappedAtBottom)
                     if deficit > 0.5 {
-                        let tailSpan = min(sourceMaxY, max(1, sourceClip.bounds.height))
-                        let tailStart = sourceMaxY - tailSpan
-                        let t = min(max(0, (clampedSourceY - tailStart) / tailSpan), 1.0)
-                        clampedY = min(targetMaxY, rawTargetY + deficit * t)
+                        let visibleSourceHeight = max(1, sourceClip.bounds.height - sourceInsets.top - sourceInsets.bottom)
+                        let tailSpan = min(sourceScrollableY, visibleSourceHeight)
+                        let tailStart = sourceScrollableY - tailSpan
+                        let t = min(max(0, (clampedSourceOffsetY - tailStart) / tailSpan), 1.0)
+                        targetOffsetY = min(targetScrollableY, rawTargetY + deficit * t)
                     } else {
-                        clampedY = min(targetMaxY, rawTargetY)
+                        targetOffsetY = min(targetScrollableY, rawTargetY)
                     }
                 } else {
-                    clampedY = min(targetMaxY, (clampedSourceY / sourceMaxY) * targetMaxY)
+                    targetOffsetY = min(targetScrollableY, (clampedSourceOffsetY / sourceScrollableY) * targetScrollableY)
                 }
+                clampedY = targetMinY + targetOffsetY
             }
 
             let targetXNeedsUpdate = abs(currentTargetOrigin.x - clampedX) >= axisEpsilon
-                || (horizontalChanged && clampedX == 0 && currentTargetOrigin.x != 0)
-                || (horizontalChanged && targetMaxX > 0 && clampedX >= targetMaxX && currentTargetOrigin.x < targetMaxX)
+                || (horizontalChanged && clampedX == targetMinX && currentTargetOrigin.x != targetMinX)
+                || (horizontalChanged && targetScrollableX > 0 && clampedX >= targetMaxX && currentTargetOrigin.x < targetMaxX)
             let targetYNeedsUpdate = abs(currentTargetOrigin.y - clampedY) >= axisEpsilon
-                || (verticalChanged && clampedY == 0 && currentTargetOrigin.y != 0)
-                || (verticalChanged && targetMaxY > 0 && clampedY >= targetMaxY && currentTargetOrigin.y < targetMaxY)
+                || (verticalChanged && clampedY == targetMinY && currentTargetOrigin.y != targetMinY)
+                || (verticalChanged && targetScrollableY > 0 && clampedY >= targetMaxY && currentTargetOrigin.y < targetMaxY)
             guard targetXNeedsUpdate || targetYNeedsUpdate else {
                 return
             }
@@ -1234,11 +1264,11 @@ struct SideBySideDiffView: NSViewRepresentable {
             defer { isSyncingScroll = false }
 
             if fromLeft {
-                if horizontalChanged || lastSyncedRightX == nil { lastSyncedRightX = clampedX }
-                if verticalChanged || lastSyncedRightY == nil { lastSyncedRightY = clampedY }
+                if horizontalChanged || lastSyncedRightX == nil { lastSyncedRightX = max(0, clampedX - targetMinX) }
+                if verticalChanged || lastSyncedRightY == nil { lastSyncedRightY = max(0, clampedY - targetMinY) }
             } else {
-                if horizontalChanged || lastSyncedLeftX == nil { lastSyncedLeftX = clampedX }
-                if verticalChanged || lastSyncedLeftY == nil { lastSyncedLeftY = clampedY }
+                if horizontalChanged || lastSyncedLeftX == nil { lastSyncedLeftX = max(0, clampedX - targetMinX) }
+                if verticalChanged || lastSyncedLeftY == nil { lastSyncedLeftY = max(0, clampedY - targetMinY) }
             }
 
             targetClip.scroll(to: NSPoint(x: clampedX, y: clampedY))
@@ -1339,20 +1369,23 @@ struct SideBySideDiffView: NSViewRepresentable {
                let textContainer = textView.textContainer {
                 layoutManager.ensureLayout(forCharacterRange: lineRange)
                 if let scrollView {
-                    let visibleHeight = scrollView.contentView.bounds.height
+                    let clip = scrollView.contentView
+                    let insets = clip.contentInsets
+                    let visibleHeight = max(0, clip.bounds.height - insets.top - insets.bottom)
                     if visibleHeight > 0 {
                         let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
                         let lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
                         let usedHeight = max(textView.bounds.height, layoutManager.usedRect(for: textContainer).height + textView.textContainerInset.height * 2)
-                        let maxY = max(0, usedHeight - visibleHeight)
+                        let maxOffsetY = max(0, usedHeight - visibleHeight)
                         let topContextPadding = min(max(lineRect.height * 4, 48), visibleHeight * 0.25)
-                        let desiredY = min(
+                        let desiredOffsetY = min(
                             max(0, lineRect.origin.y + textView.textContainerInset.height - topContextPadding),
-                            maxY
+                            maxOffsetY
                         )
-                        let currentX = scrollView.contentView.bounds.origin.x
-                        scrollView.contentView.scroll(to: NSPoint(x: currentX, y: desiredY))
-                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                        let desiredY = -insets.top + desiredOffsetY
+                        let currentX = clip.bounds.origin.x
+                        clip.scroll(to: NSPoint(x: currentX, y: desiredY))
+                        scrollView.reflectScrolledClipView(clip)
                     } else {
                         textView.scrollRangeToVisible(lineRange)
                     }
@@ -1603,8 +1636,12 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
         guard let textView = documentView as? NSTextView else { return }
         let content = contentSize
         guard content.width > 0 && content.height > 0 else { return }
-        let targetMinWidth = max(content.width, minimumContentWidth)
-        let targetMinSize = NSSize(width: targetMinWidth, height: content.height)
+        let insets = contentView.contentInsets
+        let visibleWidth = max(0, content.width - insets.left - insets.right)
+        let visibleHeight = max(0, content.height - insets.top - insets.bottom)
+        let targetMinWidth = max(visibleWidth, minimumContentWidth)
+        let targetMinHeight = max(visibleHeight, 1)
+        let targetMinSize = NSSize(width: targetMinWidth, height: targetMinHeight)
         if textView.minSize != targetMinSize {
             textView.minSize = targetMinSize
         }
@@ -1614,8 +1651,8 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
             frame.size.width = targetMinWidth
             changed = true
         }
-        if frame.size.height < content.height {
-            frame.size.height = content.height
+        if frame.size.height < targetMinHeight {
+            frame.size.height = targetMinHeight
             changed = true
         }
         if changed {
@@ -1628,8 +1665,12 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
         guard let textView = documentView as? NSTextView else { return }
         let content = contentSize
         guard content.width > 0 else { return }
-        let targetWidth = max(content.width, minimumContentWidth)
-        let targetMinSize = NSSize(width: targetWidth, height: max(content.height, 180))
+        let clip = contentView
+        let insets = clip.contentInsets
+        let visibleWidth = max(0, content.width - insets.left - insets.right)
+        let visibleHeight = max(0, content.height - insets.top - insets.bottom)
+        let targetWidth = max(visibleWidth, minimumContentWidth)
+        let targetMinSize = NSSize(width: targetWidth, height: max(visibleHeight, 180))
         if textView.minSize != targetMinSize {
             textView.minSize = targetMinSize
         }
@@ -1639,10 +1680,10 @@ fileprivate final class AutoSizingDiffScrollView: NSScrollView {
                 frame.size.width = targetWidth
                 textView.frame = frame
             }
-            let clip = contentView
-            let maxOriginX = max(0, targetWidth - clip.bounds.width)
-            if clip.bounds.origin.x > maxOriginX + 0.5 || clip.bounds.origin.x < -0.5 {
-                let clampedX = min(max(0, clip.bounds.origin.x), maxOriginX)
+            let minOriginX = -insets.left
+            let maxOriginX = max(minOriginX, targetWidth - clip.bounds.width + insets.right)
+            if clip.bounds.origin.x > maxOriginX + 0.5 || clip.bounds.origin.x < minOriginX - 0.5 {
+                let clampedX = min(max(minOriginX, clip.bounds.origin.x), maxOriginX)
                 clip.scroll(to: NSPoint(x: clampedX, y: clip.bounds.origin.y))
                 reflectScrolledClipView(clip)
             }

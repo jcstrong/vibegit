@@ -6,6 +6,10 @@ struct DiffWorkspaceView: View {
     @State private var scrollToken: Int = 0
     @State private var scrollTarget: SideBySideDiffScrollTarget?
 
+    private var isActiveSourceTab: Bool {
+        appState.activeWorkspaceTab?.kind == .sourceFile
+    }
+
     var body: some View {
         @Bindable var state = appState
 
@@ -15,8 +19,9 @@ struct DiffWorkspaceView: View {
                 IslandDivider()
             }
 
-            // Toolbar
-            HStack(spacing: 8) {
+            if !isActiveSourceTab {
+                // Toolbar
+                HStack(spacing: 8) {
                 if let target = appState.diffTarget {
                     let descriptor = FileTypeIcon.descriptor(for: target.filePath)
                     FileIconView(path: target.filePath)
@@ -175,6 +180,7 @@ struct DiffWorkspaceView: View {
             .background(XcodeTheme.islandHeaderSurface)
 
             IslandDivider()
+            }
 
             // Main Content
             if let repo = appState.activeRepo, !repo.isGitRepo {
@@ -327,54 +333,66 @@ struct DiffWorkspaceView: View {
         let fileNameCounts = Dictionary(grouping: appState.workspaceTabs, by: \.fileName)
             .mapValues(\.count)
 
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(appState.workspaceTabs) { tab in
-                        let showDisambiguator = (fileNameCounts[tab.fileName] ?? 0) > 1
-                        WorkspaceTabPill(
-                            tab: tab,
-                            isSelected: tab.id == appState.activeWorkspaceTabID,
-                            showParentFolder: showDisambiguator,
-                            onSelect: {
-                                appState.selectWorkspaceTab(id: tab.id)
-                            },
-                            onDoubleClick: {
-                                if tab.kind == .diffPreview {
-                                    appState.promotePreviewTabToSource(id: tab.id)
+        HStack(spacing: 6) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(appState.workspaceTabs) { tab in
+                            let showDisambiguator = (fileNameCounts[tab.fileName] ?? 0) > 1
+                            WorkspaceTabPill(
+                                tab: tab,
+                                isSelected: tab.id == appState.activeWorkspaceTabID,
+                                showParentFolder: showDisambiguator,
+                                onSelect: {
+                                    appState.selectWorkspaceTab(id: tab.id)
+                                },
+                                onDoubleClick: {
+                                    if tab.kind == .diffPreview {
+                                        appState.promotePreviewTabToSource(id: tab.id)
+                                    }
+                                },
+                                onClose: {
+                                    appState.closeWorkspaceTab(id: tab.id)
+                                },
+                                onCloseOthers: {
+                                    appState.closeOtherWorkspaceTabs(keeping: tab.id)
+                                },
+                                onCloseAll: {
+                                    appState.closeAllWorkspaceTabs()
+                                },
+                                onOpenExternal: {
+                                    appState.openInExternalEditor(relativePath: tab.target.filePath)
+                                },
+                                onRevealInFinder: {
+                                    appState.revealInFinder(relativePath: tab.target.filePath)
                                 }
-                            },
-                            onClose: {
-                                appState.closeWorkspaceTab(id: tab.id)
-                            },
-                            onCloseOthers: {
-                                appState.closeOtherWorkspaceTabs(keeping: tab.id)
-                            },
-                            onCloseAll: {
-                                appState.closeAllWorkspaceTabs()
-                            },
-                            onOpenExternal: {
-                                appState.openInExternalEditor(relativePath: tab.target.filePath)
-                            },
-                            onRevealInFinder: {
-                                appState.revealInFinder(relativePath: tab.target.filePath)
-                            }
-                        )
-                        .id(tab.id)
+                            )
+                            .id(tab.id)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                }
+                .onChange(of: appState.activeWorkspaceTabID) { _, newID in
+                    if let newID {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
             }
-            .background(XcodeTheme.islandHeaderSurface)
-            .onChange(of: appState.activeWorkspaceTabID) { _, newID in
-                if let newID {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    }
+
+            if isActiveSourceTab && appState.hasUnsavedDiffEdits {
+                Button("保存") {
+                    Task { await appState.saveEditedRightContent() }
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .padding(.trailing, 8)
+                .help(appState.shortcutManager.tooltip("保存修改", for: .saveDiff))
             }
         }
+        .background(XcodeTheme.islandHeaderSurface)
     }
 
     @ViewBuilder

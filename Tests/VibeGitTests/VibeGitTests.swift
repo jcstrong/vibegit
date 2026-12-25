@@ -3272,6 +3272,132 @@ struct VibeGitTests {
         }
     }
 
+    @Test("Cmd+W closeActivePanel closes overlays, terminals, diff, source tabs, and secondary panes without closing app")
+    @MainActor
+    func closeActivePanelShortcutBehavior() async throws {
+        #expect(ShortcutAction.closeActivePanel.defaultShortcut == KeyShortcut(key: .w, modifiers: [.command]))
+
+        let suiteName = "vibegit.test.closeActivePanel.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(repoDefaults: isolatedDefaults)
+        defer { state.terminateAllTerminals() }
+        state.workspaceTabs = []
+        state.activeWorkspaceTabID = nil
+        state.diffTarget = nil
+        state.showTerminalOverlay = false
+        state.showRunPanel = false
+        state.showRunTerminalPane = false
+        state.showCommitDetailPane = false
+        state.showCommandPalette = false
+        state.showAISettingsSheet = false
+        state.showRunConfigEditorSheet = false
+        state.showCherryPickSheet = false
+        state.showErrorDetailSheet = false
+
+        // Initially nothing closable
+        #expect(state.canExecute(.closeActivePanel) == false)
+
+        // 1. Command Palette & sheets take highest priority
+        state.showCommandPalette = true
+        state.showAISettingsSheet = true
+        #expect(state.canExecute(.closeActivePanel) == true)
+
+        state.executeShortcutAction(.closeActivePanel)
+        #expect(state.showCommandPalette == false)
+        #expect(state.showAISettingsSheet == true)
+
+        // While recording a shortcut, closeActivePanel must not fire
+        state.shortcutManager.isRecordingShortcut = true
+        #expect(state.canExecute(.closeActivePanel) == false)
+        state.closeActivePanel()
+        #expect(state.showAISettingsSheet == true)
+        state.shortcutManager.isRecordingShortcut = false
+
+        state.executeShortcutAction(.closeActivePanel)
+        #expect(state.showAISettingsSheet == false)
+
+        // 2. Open a diff preview tab + a source editor tab
+        let diffFile = FileChange(path: "Sources/Diff.swift", status: .modified, isChecked: true)
+        let sourceFile = FileChange(path: "Sources/Editor.swift", status: .modified, isChecked: true)
+        let diffTab = WorkspaceTab(
+            kind: .diffPreview,
+            target: .workingFile(diffFile),
+            displayMode: .sideBySide
+        )
+        let sourceTab = WorkspaceTab(
+            kind: .sourceFile,
+            target: .workingFile(sourceFile),
+            displayMode: .sourceOnly
+        )
+        state.workspaceTabs = [diffTab, sourceTab]
+        state.activeWorkspaceTabID = sourceTab.id
+        state.diffTarget = sourceTab.target
+        state.diffDisplayMode = .sourceOnly
+
+        // 3. Open Terminal overlay with 2 tabs -> Cmd+W closes one tab at a time, then hides overlay
+        state.toggleBottomPanel(.terminal)
+        state.createNewTerminalTab(in: .overlay)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).count == 2)
+
+        state.executeShortcutAction(.closeActivePanel)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).count == 1)
+        #expect(state.workspaceTabs.count == 2)
+
+        state.executeShortcutAction(.closeActivePanel)
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).isEmpty)
+        #expect(state.workspaceTabs.count == 2)
+
+        // 4. Open Run Panel + Run Bottom terminal with 2 tabs; when focused on runBottom, Cmd+W closes runBottom tab first
+        state.toggleRunPanel()
+        state.createNewTerminalTab(in: .runBottom)
+        #expect(state.isRunTerminalVisible == true)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .runBottom).count == 2)
+
+        state.closeActivePanel(focusedTerminalPane: .runBottom)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .runBottom).count == 1)
+        #expect(state.workspaceTabs.count == 2)
+
+        // 5. When not focused on runBottom, Cmd+W closes active source tab (respecting unsaved changes guard)
+        state.hasUnsavedDiffEdits = true
+        state.closeActivePanel(focusedTerminalPane: nil)
+        #expect(state.showUnsavedChangesAlert == true)
+        #expect(state.workspaceTabs.count == 2)
+
+        // Discard and proceed closes the dirty source tab, activating diff tab
+        await state.confirmDiscardAndProceed()
+        #expect(state.workspaceTabs.count == 1)
+        #expect(state.activeWorkspaceTabID == diffTab.id)
+
+        // Next Cmd+W closes the diff preview tab
+        state.closeActivePanel(focusedTerminalPane: nil)
+        #expect(state.workspaceTabs.isEmpty)
+        #expect(state.diffTarget == nil)
+
+        // 6. With no workspace tabs left, Cmd+W closes remaining runBottom terminal tab (and pane), then Run Panel
+        #expect(state.isRunTerminalVisible == true)
+        state.closeActivePanel(focusedTerminalPane: nil)
+        #expect(state.isRunTerminalVisible == false)
+        #expect(state.showRunPanel == true)
+
+        state.closeActivePanel(focusedTerminalPane: nil)
+        #expect(state.showRunPanel == false)
+
+        // 7. Commit detail pane also closes when open
+        state.activeSidebarTab = .git
+        state.selectedCommitID = "abc1234"
+        state.showCommitDetailPane = true
+        #expect(state.isCommitDetailVisible == true)
+
+        state.closeActivePanel(focusedTerminalPane: nil)
+        #expect(state.isCommitDetailVisible == false)
+        #expect(state.canExecute(.closeActivePanel) == false)
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

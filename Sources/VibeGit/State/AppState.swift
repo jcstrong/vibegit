@@ -241,6 +241,7 @@ final class AppState {
 
     // Status, Errors & Metrics
     var perfMetrics = PerfMetrics()
+    var fileTreeRevision: Int = 0
     var isLoading = false
     var errorMessage: String?
     var errorInfo: RepoErrorInfo?
@@ -512,6 +513,124 @@ final class AppState {
         }
     }
 
+    var canCloseActivePanel: Bool {
+        if shortcutManager.isRecordingShortcut {
+            return false
+        }
+        return showCommandPalette
+            || showAISettingsSheet
+            || showRunConfigEditorSheet
+            || showCherryPickSheet
+            || showErrorDetailSheet
+            || showTerminalOverlay
+            || !workspaceTabs.isEmpty
+            || diffTarget != nil
+            || isRunTerminalVisible
+            || isCommitDetailVisible
+            || showRunPanel
+    }
+
+    func focusedTerminalPane() -> TerminalPane? {
+        guard let app = NSApp as NSApplication?,
+              let responder = app.keyWindow?.firstResponder as? NSView else {
+            return nil
+        }
+        if isRunTerminalVisible,
+           let runTab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .runBottom),
+           responder === runTab.terminalView || responder.isDescendant(of: runTab.terminalView) {
+            return .runBottom
+        }
+        if showTerminalOverlay,
+           let overlayTab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .overlay),
+           responder === overlayTab.terminalView || responder.isDescendant(of: overlayTab.terminalView) {
+            return .overlay
+        }
+        return nil
+    }
+
+    func closeActivePanel(focusedTerminalPane focusedPaneOverride: TerminalPane? = nil) {
+        guard !shortcutManager.isRecordingShortcut else { return }
+
+        // 1. Transient overlays & modal sheets
+        if showCommandPalette {
+            showCommandPalette = false
+            return
+        }
+        if showAISettingsSheet {
+            showAISettingsSheet = false
+            return
+        }
+        if showRunConfigEditorSheet {
+            showRunConfigEditorSheet = false
+            return
+        }
+        if showCherryPickSheet {
+            showCherryPickSheet = false
+            return
+        }
+        if showErrorDetailSheet {
+            showErrorDetailSheet = false
+            return
+        }
+
+        // 2. Focus-aware terminal panes
+        let focusedPane = focusedPaneOverride ?? focusedTerminalPane()
+        if focusedPane == .runBottom && isRunTerminalVisible {
+            if let tab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .runBottom) {
+                closeTerminalTab(id: tab.id, pane: .runBottom)
+            } else {
+                closeRunTerminalPane()
+            }
+            return
+        }
+
+        if showTerminalOverlay {
+            if let tab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .overlay) {
+                closeTerminalTab(id: tab.id, pane: .overlay)
+            } else {
+                closeTerminalOverlay()
+            }
+            return
+        }
+
+        // 3. Diff & source editor workspace tabs
+        if let activeID = activeWorkspaceTabID ?? workspaceTabs.last?.id {
+            closeWorkspaceTab(id: activeID)
+            return
+        }
+
+        if diffTarget != nil {
+            if hasUnsavedDiffEdits {
+                requestNavigationWithUnsavedGuard { [weak self] in
+                    self?.closeDiff()
+                }
+            } else {
+                closeDiff()
+            }
+            return
+        }
+
+        // 4. Secondary bottom panes when no top-right editor/diff/terminal is open
+        if isRunTerminalVisible {
+            if let tab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .runBottom) {
+                closeTerminalTab(id: tab.id, pane: .runBottom)
+            } else {
+                closeRunTerminalPane()
+            }
+            return
+        }
+
+        if isCommitDetailVisible {
+            closeCommitDetailPane()
+            return
+        }
+
+        if showRunPanel {
+            closeRunPanel()
+            return
+        }
+    }
+
     func handleCommitClick(hash: String) {
         if selectedCommitID == hash && showCommitDetailPane {
             showCommitDetailPane = false
@@ -662,6 +781,8 @@ final class AppState {
             return !workingChanges.isEmpty
         case .cycleDiffMode, .openExternalEditor, .revealInFinder:
             return diffTarget != nil
+        case .closeActivePanel:
+            return canCloseActivePanel
         case .runSelected, .editRunConfigurations:
             return activeRepo != nil
         case .stopSelected:
@@ -722,6 +843,8 @@ final class AppState {
             openCurrentDiffInExternalEditor()
         case .revealInFinder:
             revealCurrentDiffInFinder()
+        case .closeActivePanel:
+            closeActivePanel()
         case .toggleGitLog:
             toggleBottomPanel(.gitLog)
         case .toggleTerminal:
@@ -1657,10 +1780,14 @@ final class AppState {
     // MARK: - Refresh Active Repository
 
     func refreshActiveRepoOnActivate() {
-        guard activeRepo != nil, !isLoading else { return }
+        guard let repo = activeRepo, !isLoading else { return }
         let now = Date()
         guard now.timeIntervalSince(lastAutoRefreshTime) >= 0.5 else { return }
         lastAutoRefreshTime = now
+        if !repo.isGitRepo {
+            fileTreeRevision += 1
+            return
+        }
         Task {
             await smartRefreshActiveRepo()
         }
@@ -1706,6 +1833,7 @@ final class AppState {
 
             workingChanges = freshChanges
             unpushedCommitHashes = unpushed
+            fileTreeRevision += 1
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
@@ -1761,6 +1889,7 @@ final class AppState {
                 startWatchingActiveRepo()
             } else {
                 clearActiveCaches()
+                fileTreeRevision += 1
                 perfMetrics.statusDurationMs = 0
                 perfMetrics.logDurationMs = 0
                 perfMetrics.logCount = 0
@@ -1825,6 +1954,7 @@ final class AppState {
             workingChanges = freshChanges
             unpushedCommitHashes = unpushed
             isCherryPickInProgress = cherryPickInProgress
+            fileTreeRevision += 1
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 

@@ -77,7 +77,7 @@ struct TerminalPanelView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .help("关闭\(title)")
+                    .help(appState.shortcutManager.tooltip("关闭\(title)", for: .closeActivePanel))
                 }
             }
             .padding(.horizontal, 10)

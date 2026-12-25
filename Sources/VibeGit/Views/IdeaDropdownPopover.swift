@@ -48,8 +48,7 @@ private struct DropdownCardContainer<Content: View>: View {
                 onSizeChange(newSize)
             }
             .fixedSize()
-            .shadow(color: Color.black.opacity(0.20), radius: 14, x: 0, y: 8)
-            .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
+            .shadow(color: Color.black.opacity(0.11), radius: 7, x: 0, y: 3)
             .padding(.leading, IdeaDropdownController.shadowInsets.leading)
             .padding(.trailing, IdeaDropdownController.shadowInsets.trailing)
             .padding(.top, IdeaDropdownController.shadowInsets.top)
@@ -59,7 +58,7 @@ private struct DropdownCardContainer<Content: View>: View {
 
 @MainActor
 private final class IdeaDropdownController {
-    static let shadowInsets = EdgeInsets(top: 4, leading: 16, bottom: 22, trailing: 16)
+    static let shadowInsets = EdgeInsets(top: 12, leading: 16, bottom: 20, trailing: 16)
     static let anchorGap: CGFloat = 5
 
     private var panel: IdeaDropdownPanel?

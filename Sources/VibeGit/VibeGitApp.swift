@@ -47,6 +47,10 @@ struct VibeGitApp: App {
                 shortcutMenuButton(.refresh, shortcuts: shortcuts)
             }
 
+            CommandGroup(replacing: .saveItem) {
+                shortcutMenuButton(.closeActivePanel, shortcuts: shortcuts)
+            }
+
             CommandMenu("导航") {
                 shortcutMenuButton(.findAction, shortcuts: shortcuts)
                 shortcutMenuButton(.switchRepo, shortcuts: shortcuts)

@@ -5,7 +5,6 @@ struct ProjectFileExplorerView: View {
     @State private var expandedDirs: Set<String> = []
     @State private var childrenByDir: [String: [ExplorerEntry]] = [:]
     @State private var hoveredPath: String?
-    @State private var reloadToken: Int = 0
 
     private static let ignoredNames: Set<String> = [
         ".git", ".build", ".swiftpm", "node_modules", ".DS_Store", "DerivedData"
@@ -44,13 +43,6 @@ struct ProjectFileExplorerView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-
-                IslandIconButton(
-                    systemImage: "arrow.clockwise",
-                    helpText: "刷新文件目录"
-                ) {
-                    reloadRoot()
-                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -86,18 +78,15 @@ struct ProjectFileExplorerView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            reloadRoot()
+            reloadExpandedDirectories()
         }
         .onChange(of: appState.activeRepoID) { _, _ in
             expandedDirs.removeAll()
             childrenByDir.removeAll()
-            reloadRoot()
+            reloadExpandedDirectories()
         }
-        .onChange(of: reloadToken) { _, _ in
-            loadChildren(for: "")
-            for dir in expandedDirs {
-                loadChildren(for: dir)
-            }
+        .onChange(of: appState.fileTreeRevision) { _, _ in
+            reloadExpandedDirectories()
         }
     }
 
@@ -221,8 +210,11 @@ struct ProjectFileExplorerView: View {
         }
     }
 
-    private func reloadRoot() {
-        reloadToken += 1
+    private func reloadExpandedDirectories() {
+        loadChildren(for: "")
+        for dir in expandedDirs {
+            loadChildren(for: dir)
+        }
     }
 
     private func toggleDir(_ relativePath: String) {
@@ -250,7 +242,12 @@ struct ProjectFileExplorerView: View {
             includingPropertiesForKeys: [.isDirectoryKey],
             options: []
         ) else {
-            childrenByDir[relativeDir] = []
+            if relativeDir.isEmpty {
+                childrenByDir[""] = []
+            } else {
+                expandedDirs.remove(relativeDir)
+                childrenByDir.removeValue(forKey: relativeDir)
+            }
             return
         }
 

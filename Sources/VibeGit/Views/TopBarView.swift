@@ -231,15 +231,6 @@ struct TopBarView: View {
                 .fixedSize()
                 .help("性能诊断指标（可在设置中关闭）")
             }
-
-            IslandIconButton(
-                systemImage: "arrow.clockwise",
-                tint: .secondary,
-                helpText: appState.shortcutManager.tooltip("刷新当前仓库", for: .refresh)
-            ) {
-                Task { await appState.refreshActiveRepo(forceReloadLog: true) }
-            }
-            .disabled(appState.isLoading)
         }
         .padding(.leading, isFullScreen ? 12 : 78)
         .padding(.trailing, 10)

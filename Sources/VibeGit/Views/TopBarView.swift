@@ -70,7 +70,10 @@ struct TopBarView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
-                        .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                        .strokeBorder(
+                            appState.showRepoSwitcherPopover ? XcodeTheme.selectionBorder : XcodeTheme.controlBorder,
+                            lineWidth: 1
+                        )
                 )
             }
             .buttonStyle(.plain)
@@ -82,7 +85,7 @@ struct TopBarView: View {
                     appState.shortcutManager.tooltip("\($0.path)\n点击切换仓库", for: .switchRepo)
                 } ?? appState.shortcutManager.tooltip("点击选择或添加仓库", for: .switchRepo)
             )
-            .popover(isPresented: $state.showRepoSwitcherPopover, arrowEdge: .bottom) {
+            .ideaDropdownPopover(isPresented: $state.showRepoSwitcherPopover) {
                 RepoSwitcherPopoverView(isPresented: $state.showRepoSwitcherPopover)
                     .environment(appState)
             }

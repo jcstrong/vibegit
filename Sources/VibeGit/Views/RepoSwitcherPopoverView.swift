@@ -10,6 +10,7 @@ struct RepoSwitcherPopoverView: View {
     @State private var hoveredRowID: String?
     @State private var collapsedFolderIDs: Set<String> = []
     @State private var isDropTargeted: Bool = false
+    @State private var isHoveringAddButton: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     private var isSearching: Bool {
@@ -37,17 +38,27 @@ struct RepoSwitcherPopoverView: View {
     var body: some View {
         let rows = hierarchyRows
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
             HStack {
                 Text("切换仓库 & Worktrees")
                     .font(XcodeTheme.panelHeader)
                 Spacer()
                 Text("\(appState.repos.count) 个仓库")
-                    .font(XcodeTheme.sidebarSecondary)
+                    .font(XcodeTheme.monoBadge)
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(XcodeTheme.controlFill)
+                    .clipShape(Capsule())
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(XcodeTheme.islandHeaderSurface)
 
-            // Auto-focused search field
+            IslandDivider()
+
+            // Search Field
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(XcodeTheme.sidebarSecondary)
@@ -72,15 +83,20 @@ struct RepoSwitcherPopoverView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .background(XcodeTheme.controlFill)
+            .clipShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
+                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isSearchFocused ? XcodeTheme.brandAccent.opacity(0.55) : XcodeTheme.controlBorder,
+                        lineWidth: 1
+                    )
             )
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
-            Divider()
-
+            // Repo & Folder List
             if rows.isEmpty {
                 VStack(spacing: 6) {
                     Spacer()
@@ -94,6 +110,7 @@ struct RepoSwitcherPopoverView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 120)
+                .padding(.horizontal, 8)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -109,7 +126,8 @@ struct RepoSwitcherPopoverView: View {
                                 }
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                     }
                     .frame(maxHeight: 380)
                     .onChange(of: highlightedIndex) { _, newIdx in
@@ -123,8 +141,9 @@ struct RepoSwitcherPopoverView: View {
                 }
             }
 
-            Divider()
+            IslandDivider()
 
+            // Footer
             HStack {
                 Button {
                     isPresented = false
@@ -134,9 +153,22 @@ struct RepoSwitcherPopoverView: View {
                 } label: {
                     Label("添加仓库...", systemImage: "plus")
                         .font(XcodeTheme.toolbarControl)
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .fill(isHoveringAddButton ? XcodeTheme.controlHoverFill : XcodeTheme.controlFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                                .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    isHoveringAddButton = hovering
+                }
 
                 Spacer()
 
@@ -144,12 +176,14 @@ struct RepoSwitcherPopoverView: View {
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.tertiary)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(XcodeTheme.islandHeaderSurface)
         }
-        .padding(12)
         .frame(width: 360)
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.accentColor, lineWidth: isDropTargeted ? 2 : 0)
+            RoundedRectangle(cornerRadius: XcodeTheme.islandCornerRadius, style: .continuous)
+                .stroke(XcodeTheme.brandAccent, lineWidth: isDropTargeted ? 2 : 0)
                 .padding(2)
         )
         .dropDestination(for: URL.self) { items, _ in
@@ -208,7 +242,7 @@ struct RepoSwitcherPopoverView: View {
 
             Image(systemName: isExpanded ? "folder.fill" : "folder")
                 .font(.system(size: 12))
-                .foregroundStyle((!isExpanded && containsActive) ? Color.accentColor : Color.secondary)
+                .foregroundStyle((!isExpanded && containsActive) ? XcodeTheme.brandAccent : Color.secondary)
                 .frame(width: 15)
 
             Text(node.name)
@@ -219,7 +253,7 @@ struct RepoSwitcherPopoverView: View {
 
             if !isExpanded && containsActive {
                 Circle()
-                    .fill(Color.accentColor)
+                    .fill(XcodeTheme.brandAccent)
                     .frame(width: 5, height: 5)
             }
 
@@ -262,10 +296,10 @@ struct RepoSwitcherPopoverView: View {
             if !isExpanded && node.totalDirtyCount > 0 {
                 Text("\(node.totalDirtyCount)")
                     .font(XcodeTheme.monoBadgeBold)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(XcodeTheme.brandAccent)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.14))
+                    .background(XcodeTheme.selectionFill)
                     .clipShape(Capsule())
             }
 
@@ -274,15 +308,15 @@ struct RepoSwitcherPopoverView: View {
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.1))
+                .background(XcodeTheme.controlFill)
                 .clipShape(Capsule())
         }
         .padding(.leading, 8 + CGFloat(depth) * 16)
         .padding(.trailing, 8)
         .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(isHovered ? Color.secondary.opacity(0.12) : Color.secondary.opacity(node.isWorkspaceRoot ? 0.05 : 0))
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .fill(isHovered ? XcodeTheme.rowHoverFill : (node.isWorkspaceRoot ? XcodeTheme.controlFill : Color.clear))
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -329,7 +363,7 @@ struct RepoSwitcherPopoverView: View {
         HStack(spacing: 7) {
             Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
                 .font(.system(size: 12))
-                .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : Color.accentColor))
+                .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent))
                 .frame(width: 16)
 
             VStack(alignment: .leading, spacing: 1.5) {
@@ -343,7 +377,7 @@ struct RepoSwitcherPopoverView: View {
                     if isActive {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(XcodeTheme.brandAccent)
                     }
 
                     if appState.hasRunningRunConfiguration(for: repo.id) {
@@ -390,10 +424,10 @@ struct RepoSwitcherPopoverView: View {
             if repo.dirtyCount > 0 {
                 Text("\(repo.dirtyCount)")
                     .font(XcodeTheme.monoBadgeBold)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(XcodeTheme.brandAccent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.16))
+                    .background(XcodeTheme.selectionFill)
                     .clipShape(Capsule())
             }
 
@@ -408,12 +442,16 @@ struct RepoSwitcherPopoverView: View {
         .padding(.trailing, 8)
         .padding(.vertical, 5)
         .background(
-            RoundedRectangle(cornerRadius: 5)
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
                 .fill(
                     isHighlighted
-                        ? Color.accentColor.opacity(0.18)
-                        : (isHovered ? Color.secondary.opacity(0.12) : Color.clear)
+                        ? XcodeTheme.selectionFill
+                        : (isHovered ? XcodeTheme.rowHoverFill : Color.clear)
                 )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                .strokeBorder(isHighlighted ? XcodeTheme.selectionBorder : Color.clear, lineWidth: 1)
         )
         .contentShape(Rectangle())
         .onHover { hovering in

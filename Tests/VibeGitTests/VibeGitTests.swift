@@ -2238,6 +2238,248 @@ struct VibeGitTests {
         appState.terminateAllTerminals()
     }
 
+    @Test("WorkspaceSearchService matches VS Code case, whole word, regex, glob, gitignore, and replace semantics")
+    func workspaceSearchServiceVSCodeSemantics() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-search-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        try runSyncGit(["init"], in: tempDir.path)
+
+        let sourcesDir = tempDir.appendingPathComponent("Sources")
+        let docsDir = tempDir.appendingPathComponent("Docs")
+        let ignoredDir = tempDir.appendingPathComponent("IgnoredDir")
+        try fm.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+
+        try "IgnoredDir/\n".write(to: tempDir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try """
+        let foo = 1
+        let FooBar = 2
+        let FOO = foo + FooBar
+        """.write(to: sourcesDir.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
+        try "This doc mentions foo and bar.\n".write(to: docsDir.appendingPathComponent("Guide.md"), atomically: true, encoding: .utf8)
+        try "secret foo inside ignored dir\n".write(to: ignoredDir.appendingPathComponent("secret.txt"), atomically: true, encoding: .utf8)
+        // Binary file containing NUL bytes should be skipped
+        try Data([0x66, 0x6F, 0x6F, 0x00, 0xFF]).write(to: sourcesDir.appendingPathComponent("bin.dat"))
+
+        let service = WorkspaceSearchService()
+
+        // 1. Default case-insensitive search respects .gitignore and skips binary
+        let basic = service.search(in: tempDir.path, options: WorkspaceSearchOptions(query: "foo"))
+        #expect(basic.errorMessage == nil)
+        #expect(basic.files.map(\.relativePath) == ["Docs/Guide.md", "Sources/App.swift"])
+        #expect(basic.totalMatchCount == 6) // 1 in Guide.md + 5 in App.swift
+
+        // 2. Match Case (Aa)
+        let matchCase = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "Foo", isCaseSensitive: true)
+        )
+        #expect(matchCase.totalMatchCount == 2) // FooBar x2 in App.swift
+
+        // 3. Whole Word (ab)
+        let wholeWord = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "foo", isWholeWord: true)
+        )
+        #expect(wholeWord.totalMatchCount == 4) // Guide.md:foo, App.swift:foo, FOO, foo (excludes FooBar)
+
+        // 4. Regex (.*) + invalid regex error reporting
+        let regexResult = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "let\\s+(Foo\\w*)", isCaseSensitive: true, isRegex: true)
+        )
+        #expect(regexResult.totalMatchCount == 1)
+        #expect(regexResult.files.first?.matches.first?.lineNumber == 2)
+
+        let invalidRegex = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "[unclosed", isRegex: true)
+        )
+        #expect(invalidRegex.errorMessage != nil)
+        #expect(invalidRegex.files.isEmpty)
+
+        // 5. Files to include / exclude globs
+        let includedOnly = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "foo", includePattern: "*.swift")
+        )
+        #expect(includedOnly.files.map(\.relativePath) == ["Sources/App.swift"])
+
+        let excludedDocs = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "foo", excludePattern: "Docs/**")
+        )
+        #expect(excludedDocs.files.map(\.relativePath) == ["Sources/App.swift"])
+
+        // 6. Disabling useIgnoreFiles includes .gitignore'd files
+        let withIgnored = service.search(
+            in: tempDir.path,
+            options: WorkspaceSearchOptions(query: "foo", useIgnoreFiles: false)
+        )
+        #expect(withIgnored.files.contains(where: { $0.relativePath == "IgnoredDir/secret.txt" }))
+
+        // 7. Preserve Case (AB) and Replace All in file
+        #expect(WorkspaceSearchService.applyPreserveCase(source: "FOO", target: "bar") == "BAR")
+        #expect(WorkspaceSearchService.applyPreserveCase(source: "Foo", target: "bar") == "Bar")
+        #expect(WorkspaceSearchService.applyPreserveCase(source: "foo", target: "Bar") == "bar")
+
+        let replaceOptions = WorkspaceSearchOptions(query: "foo", isWholeWord: true)
+        let toReplace = service.search(in: tempDir.path, options: replaceOptions)
+        let appFile = try #require(toReplace.files.first(where: { $0.relativePath == "Sources/App.swift" }))
+        let replacedCount = try service.replaceMatchesInFile(
+            in: tempDir.path,
+            fileResult: appFile,
+            replacementTemplate: "baz",
+            options: replaceOptions,
+            preserveCase: true
+        )
+        #expect(replacedCount == 3)
+        let updatedApp = try String(contentsOf: sourcesDir.appendingPathComponent("App.swift"), encoding: .utf8)
+        #expect(updatedApp.contains("let baz = 1"))
+        #expect(updatedApp.contains("let FooBar = 2"))
+        #expect(updatedApp.contains("let BAZ = baz + FooBar"))
+    }
+
+    @Test("AppState sidebar search tab switches cleanly and increments search focus token")
+    @MainActor
+    func sidebarSearchTabBehavior() {
+        let appState = AppState()
+        let initialFocus = appState.searchFocusToken
+
+        appState.selectSidebarTab(.search)
+        #expect(appState.activeSidebarTab == .search)
+        #expect(appState.searchFocusToken == initialFocus + 1)
+        #expect(appState.isB1Visible == false)
+
+        // Clicking search tab again collapses sidebar (VS Code toggle behavior)
+        appState.selectSidebarTab(.search)
+        #expect(appState.activeSidebarTab == nil)
+
+        appState.terminateAllTerminals()
+    }
+
+    @Test("Perform commit with empty message auto-generates commit message and commits")
+    @MainActor
+    func performCommitWithEmptyMessageAutoGeneratesAndCommits() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-autocommit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        try runSyncGit(["init"], in: tempDir.path)
+        try runSyncGit(["config", "user.name", "Tester"], in: tempDir.path)
+        try runSyncGit(["config", "user.email", "tester@example.com"], in: tempDir.path)
+
+        let fileURL = tempDir.appendingPathComponent("hello.txt")
+        try "initial\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "hello.txt"], in: tempDir.path)
+        try runSyncGit(["commit", "-m", "chore: initial"], in: tempDir.path)
+
+        try "initial\nupdated line\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let generatedMessage = "feat: update hello.txt content"
+        let state = AppState(commitMessageGenerateHandler: { diffContext, _, _ in
+            #expect(diffContext.contains("updated line"))
+            return generatedMessage
+        })
+        defer { state.terminateAllTerminals() }
+
+        let repo = RepoItem(
+            name: "autocommit",
+            path: tempDir.path,
+            branch: "main",
+            dirtyCount: 1,
+            worktrees: [],
+            isWorktree: false,
+            isGitRepo: true
+        )
+        state.repos = [repo]
+        state.activeRepoID = repo.id
+        await state.refreshActiveRepo(forceReloadLog: true)
+
+        #expect(state.commitMessage.isEmpty)
+        #expect(state.canCommit == true)
+
+        // When AI config is not ready, clicking commit with empty message prompts AI settings and does not commit
+        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "")
+        let blocked = await state.performCommit()
+        #expect(blocked == false)
+        #expect(state.showAISettingsSheet == true)
+        #expect(state.statusBanner == "请先配置 AI 接口参数")
+
+        // When AI config is ready, clicking commit with empty message auto-generates and commits
+        state.showAISettingsSheet = false
+        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "sk-test")
+        let committed = await state.performCommit()
+        #expect(committed == true)
+        #expect(state.commitMessage.isEmpty)
+        #expect(state.statusBanner == "提交成功")
+        #expect(state.workingChanges.isEmpty)
+
+        let headSubject = try runSyncGitOutput(["log", "-1", "--pretty=%s"], in: tempDir.path)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(headSubject == generatedMessage)
+
+        // When commit message is already provided, commit succeeds even without AI config
+        try "initial\nupdated line\nmanual line\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        await state.refreshActiveRepo(forceReloadLog: true)
+        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "", apiKey: "")
+        state.commitMessage = "docs: manual commit message"
+        let manualCommitted = await state.performCommit()
+        #expect(manualCommitted == true)
+
+        let manualSubject = try runSyncGitOutput(["log", "-1", "--pretty=%s"], in: tempDir.path)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(manualSubject == "docs: manual commit message")
+    }
+
+    @Test("TopBarView vertically centers window traffic light buttons initially and after resize")
+    @MainActor
+    func topBarVerticallyCentersTrafficLights() async throws {
+        let appState = AppState()
+        let rootView = VStack(spacing: 0) {
+            TopBarView()
+                .environment(appState)
+            Color.clear
+        }
+        .ignoresSafeArea(.container, edges: .top)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = NSHostingView(rootView: rootView)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        window.layoutIfNeeded()
+
+        let expectedCenterY = window.frame.height - 19.0
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            let button = try #require(window.standardWindowButton(type))
+            let midYInWindow = button.convert(NSPoint(x: 0, y: button.bounds.midY), to: nil).y
+            #expect(abs(midYInWindow - expectedCenterY) <= 1.0, "Button \(type) midY \(midYInWindow) != expected \(expectedCenterY)")
+        }
+
+        // Verify traffic lights stay centered after window resize
+        window.setContentSize(NSSize(width: 1120, height: 720))
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        window.layoutIfNeeded()
+
+        let resizedExpectedCenterY = window.frame.height - 19.0
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            let button = try #require(window.standardWindowButton(type))
+            let midYInWindow = button.convert(NSPoint(x: 0, y: button.bounds.midY), to: nil).y
+            #expect(abs(midYInWindow - resizedExpectedCenterY) <= 1.0, "Resized button \(type) midY \(midYInWindow) != expected \(resizedExpectedCenterY)")
+        }
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

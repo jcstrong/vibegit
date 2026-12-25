@@ -14,7 +14,16 @@ struct ActivityBarView: View {
                 appState.selectSidebarTab(.files)
             }
 
-            // 2. Git 源代码管理 (a1 + a2 + b1)
+            // 2. 搜索 (VS Code 风格全局搜索与替换)
+            ActivityIconButton(
+                systemImage: "magnifyingglass",
+                isActive: appState.activeSidebarTab == .search,
+                tooltip: "搜索"
+            ) {
+                appState.selectSidebarTab(.search)
+            }
+
+            // 3. Git 源代码管理 (a1 + a2 + b1)
             ActivityIconButton(
                 systemImage: "arrow.triangle.branch",
                 isActive: appState.activeSidebarTab == .git,

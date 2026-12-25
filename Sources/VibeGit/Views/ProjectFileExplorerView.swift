@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ProjectFileExplorerView: View {
     @Environment(AppState.self) private var appState
-    @State private var searchText: String = ""
     @State private var expandedDirs: Set<String> = []
     @State private var childrenByDir: [String: [ExplorerEntry]] = [:]
     @State private var reloadToken: Int = 0
@@ -60,31 +59,6 @@ struct ProjectFileExplorerView: View {
 
             Divider()
 
-            // Search filter
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                TextField("搜索文件...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(XcodeTheme.toolbarControl)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .textBackgroundColor))
-
-            Divider()
-
             if appState.activeRepo == nil {
                 VStack(spacing: 6) {
                     Spacer()
@@ -98,24 +72,8 @@ struct ProjectFileExplorerView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if q.isEmpty {
-                            ForEach(rootEntries) { entry in
-                                explorerNodeView(entry: entry, depth: 0)
-                            }
-                        } else {
-                            let matches = filteredEntries(query: q)
-                            if matches.isEmpty {
-                                Text("无匹配文件")
-                                    .font(XcodeTheme.sidebarSecondary)
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.vertical, 16)
-                                    .frame(maxWidth: .infinity)
-                            } else {
-                                ForEach(matches) { entry in
-                                    fileRow(entry: entry, depth: 0, showRelativePath: true)
-                                }
-                            }
+                        ForEach(rootEntries) { entry in
+                            explorerNodeView(entry: entry, depth: 0)
                         }
                     }
                     .padding(.vertical, 4)
@@ -178,12 +136,12 @@ struct ProjectFileExplorerView: View {
                 }
             )
         } else {
-            return AnyView(fileRow(entry: entry, depth: depth, showRelativePath: false))
+            return AnyView(fileRow(entry: entry, depth: depth))
         }
     }
 
     @ViewBuilder
-    private func fileRow(entry: ExplorerEntry, depth: Int, showRelativePath: Bool) -> some View {
+    private func fileRow(entry: ExplorerEntry, depth: Int) -> some View {
         let isSelected = selectedFilePath == entry.relativePath
         let gitStatus = statusByPath[entry.relativePath]
 
@@ -193,21 +151,11 @@ struct ProjectFileExplorerView: View {
             HStack(spacing: 6) {
                 FileIconView(path: entry.relativePath)
 
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(entry.name)
-                        .font(XcodeTheme.sidebarPrimary)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    if showRelativePath {
-                        Text(entry.relativePath)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                }
+                Text(entry.name)
+                    .font(XcodeTheme.sidebarPrimary)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
                 Spacer(minLength: 4)
 
@@ -217,7 +165,7 @@ struct ProjectFileExplorerView: View {
                         .foregroundStyle(statusColor(gitStatus))
                 }
             }
-            .padding(.leading, CGFloat(showRelativePath ? 10 : (18 + depth * 12)))
+            .padding(.leading, CGFloat(18 + depth * 12))
             .padding(.trailing, 8)
             .padding(.vertical, 3.5)
             .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
@@ -304,34 +252,6 @@ struct ProjectFileExplorerView: View {
         }
 
         childrenByDir[relativeDir] = entries
-    }
-
-    private func filteredEntries(query: String) -> [ExplorerEntry] {
-        guard let repoPath = appState.activeRepo?.path else { return [] }
-        let rootURL = URL(fileURLWithPath: repoPath)
-        var results: [ExplorerEntry] = []
-        guard let enumerator = FileManager.default.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: []
-        ) else { return [] }
-
-        for case let fileURL as URL in enumerator {
-            let name = fileURL.lastPathComponent
-            if Self.ignoredNames.contains(name) {
-                enumerator.skipDescendants()
-                continue
-            }
-            let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            if isDir { continue }
-
-            let relPath = fileURL.path.replacingOccurrences(of: repoPath + "/", with: "")
-            if relPath.lowercased().contains(query) {
-                results.append(ExplorerEntry(name: name, relativePath: relPath, isDirectory: false))
-                if results.count >= 120 { break }
-            }
-        }
-        return results.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 

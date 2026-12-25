@@ -276,6 +276,15 @@ struct DiffWorkspaceView: View {
                             jumpToHunk(offset: appState.hunkJumpOffset, in: hunks)
                         }
                     }
+                    .onChange(of: appState.lineJumpToken) { _, _ in
+                        scrollToken += 1
+                        scrollTarget = SideBySideDiffScrollTarget(
+                            line: appState.lineJumpLine,
+                            column: appState.lineJumpColumn,
+                            matchLength: appState.lineJumpLength,
+                            token: scrollToken
+                        )
+                    }
                 }
             } else {
                 VStack(spacing: 8) {

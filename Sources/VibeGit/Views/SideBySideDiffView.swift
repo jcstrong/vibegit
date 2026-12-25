@@ -3,6 +3,8 @@ import AppKit
 
 struct SideBySideDiffScrollTarget: Equatable {
     let line: Int
+    var column: Int? = nil
+    var matchLength: Int? = nil
     let token: Int
 }
 
@@ -217,7 +219,11 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         if let target = scrollTarget, target.token != coordinator.lastScrollToken {
             coordinator.lastScrollToken = target.token
-            coordinator.scrollBothPanes(toLine: target.line)
+            coordinator.scrollBothPanes(
+                toLine: target.line,
+                column: target.column,
+                matchLength: target.matchLength
+            )
         }
     }
 
@@ -1087,27 +1093,42 @@ struct SideBySideDiffView: NSViewRepresentable {
             return min(targetY, targetMaxY)
         }
 
-        func scrollBothPanes(toLine line: Int) {
+        func scrollBothPanes(toLine line: Int, column: Int? = nil, matchLength: Int? = nil) {
             let targetLine = max(1, line)
             performWithoutScrollSync {
                 if let leftTV = leftTextView {
-                    scrollTextView(leftTV, lineIndex: leftLineIndex, toLine: targetLine)
+                    scrollTextView(leftTV, lineIndex: leftLineIndex, toLine: targetLine, column: nil, matchLength: nil)
                 }
                 if let rightTV = rightTextView {
-                    scrollTextView(rightTV, lineIndex: rightLineIndex, toLine: targetLine)
+                    scrollTextView(rightTV, lineIndex: rightLineIndex, toLine: targetLine, column: column, matchLength: matchLength)
                 }
             }
             leftRuler?.needsDisplay = true
             rightRuler?.needsDisplay = true
         }
 
-        private func scrollTextView(_ textView: NSTextView, lineIndex: LineIndex, toLine targetLine: Int) {
+        private func scrollTextView(
+            _ textView: NSTextView,
+            lineIndex: LineIndex,
+            toLine targetLine: Int,
+            column: Int?,
+            matchLength: Int?
+        ) {
             let nsString = textView.string as NSString
             guard nsString.length > 0 else { return }
             let offset = lineIndex.utf16Offset(forLine: targetLine)
             let clampedLoc = min(offset, max(0, nsString.length - 1))
-            let targetRange = nsString.lineRange(for: NSRange(location: clampedLoc, length: 0))
-            textView.scrollRangeToVisible(targetRange)
+            let lineRange = nsString.lineRange(for: NSRange(location: clampedLoc, length: 0))
+            if let column, let matchLength, matchLength > 0 {
+                let start = min(lineRange.location + max(0, column), nsString.length)
+                let len = min(matchLength, max(0, nsString.length - start))
+                let matchRange = NSRange(location: start, length: len)
+                textView.setSelectedRange(matchRange)
+                textView.scrollRangeToVisible(matchRange)
+                textView.showFindIndicator(for: matchRange)
+            } else {
+                textView.scrollRangeToVisible(lineRange)
+            }
         }
 
         func textDidChange(_ notification: Notification) {

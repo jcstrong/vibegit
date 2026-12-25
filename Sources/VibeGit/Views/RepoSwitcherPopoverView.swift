@@ -7,28 +7,36 @@ struct RepoSwitcherPopoverView: View {
 
     @State private var searchText: String = ""
     @State private var highlightedIndex: Int = 0
-    @State private var hoveredRepoID: String?
+    @State private var hoveredRowID: String?
+    @State private var collapsedFolderIDs: Set<String> = []
     @State private var isDropTargeted: Bool = false
     @FocusState private var isSearchFocused: Bool
 
-    private struct IndexedRepo: Identifiable {
-        let globalIndex: Int
-        let repo: RepoItem
-        var id: String { repo.id }
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filteredRepos: [IndexedRepo] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let indexed = appState.repos.enumerated().map { IndexedRepo(globalIndex: $0.offset, repo: $0.element) }
-        guard !q.isEmpty else { return indexed }
-        return indexed.filter {
-            $0.repo.name.lowercased().contains(q) ||
-            $0.repo.branch.lowercased().contains(q) ||
-            $0.repo.path.lowercased().contains(q)
+    private var hierarchyRows: [RepoHierarchyRow] {
+        let tree = RepoHierarchyBuilder.buildTree(from: appState.repos, searchQuery: searchText)
+        return RepoHierarchyBuilder.flatten(
+            nodes: tree,
+            collapsedFolderIDs: collapsedFolderIDs,
+            isSearching: isSearching
+        )
+    }
+
+    private var visibleRepos: [IndexedRepo] {
+        hierarchyRows.compactMap { row in
+            if case .repo(let item, _, _) = row {
+                return item
+            }
+            return nil
         }
     }
 
     var body: some View {
+        let rows = hierarchyRows
+
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("切换仓库 & Worktrees")
@@ -44,7 +52,7 @@ struct RepoSwitcherPopoverView: View {
                 Image(systemName: "magnifyingglass")
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.secondary)
-                TextField("搜索仓库、Worktree 或分支...", text: $searchText)
+                TextField("搜索仓库、文件夹、Worktree 或分支...", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(XcodeTheme.toolbarControl)
                     .focused($isSearchFocused)
@@ -73,7 +81,7 @@ struct RepoSwitcherPopoverView: View {
 
             Divider()
 
-            if filteredRepos.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: 6) {
                     Spacer()
                     Image(systemName: "folder.badge.questionmark")
@@ -90,16 +98,22 @@ struct RepoSwitcherPopoverView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(filteredRepos.enumerated()), id: \.element.id) { visibleIdx, item in
-                                repoRow(item: item, visibleIndex: visibleIdx)
-                                    .id(item.id)
+                            ForEach(rows) { row in
+                                switch row {
+                                case .folder(let node, let depth, let isExpanded):
+                                    folderRow(node: node, depth: depth, isExpanded: isExpanded)
+                                        .id(row.id)
+                                case .repo(let item, let depth, let visibleIdx):
+                                    repoRow(item: item, depth: depth, visibleIndex: visibleIdx)
+                                        .id(row.id)
+                                }
                             }
                         }
                         .padding(.vertical, 2)
                     }
-                    .frame(maxHeight: 360)
+                    .frame(maxHeight: 380)
                     .onChange(of: highlightedIndex) { _, newIdx in
-                        let list = filteredRepos
+                        let list = visibleRepos
                         if newIdx >= 0 && newIdx < list.count {
                             withAnimation(.easeOut(duration: 0.12)) {
                                 proxy.scrollTo(list[newIdx].id, anchor: .center)
@@ -132,7 +146,7 @@ struct RepoSwitcherPopoverView: View {
             }
         }
         .padding(12)
-        .frame(width: 340)
+        .frame(width: 360)
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.accentColor, lineWidth: isDropTargeted ? 2 : 0)
@@ -160,6 +174,9 @@ struct RepoSwitcherPopoverView: View {
         .onChange(of: searchText) { _, _ in
             highlightedIndex = 0
         }
+        .onChange(of: collapsedFolderIDs) { _, _ in
+            clampHighlight()
+        }
         .onKeyPress(.upArrow) {
             moveHighlight(by: -1)
             return .handled
@@ -179,18 +196,141 @@ struct RepoSwitcherPopoverView: View {
     }
 
     @ViewBuilder
-    private func repoRow(item: IndexedRepo, visibleIndex: Int) -> some View {
+    private func folderRow(node: RepoFolderNode, depth: Int, isExpanded: Bool) -> some View {
+        let isHovered = (hoveredRowID == node.id)
+        let containsActive = appState.activeRepoID.map { node.containsRepo(id: $0) } ?? false
+
+        HStack(spacing: 5) {
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 10)
+
+            Image(systemName: isExpanded ? "folder.fill" : "folder")
+                .font(.system(size: 12))
+                .foregroundStyle((!isExpanded && containsActive) ? Color.accentColor : Color.secondary)
+                .frame(width: 15)
+
+            Text(node.name)
+                .font(node.isWorkspaceRoot ? XcodeTheme.sidebarPrimary.weight(.semibold) : XcodeTheme.sidebarPrimary)
+                .foregroundStyle(node.isWorkspaceRoot ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if !isExpanded && containsActive {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 5, height: 5)
+            }
+
+            Spacer(minLength: 4)
+
+            if isHovered {
+                Button {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: node.path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("在 Finder 中显示")
+
+                if node.isWorkspaceRoot {
+                    Button {
+                        Task { await appState.rescanWorkspaceGroup(rootPath: node.path) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("重新扫描子仓库")
+
+                    Button {
+                        Task { await appState.removeWorkspaceGroup(rootPath: node.path) }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("移除文件夹分组")
+                }
+            }
+
+            if !isExpanded && node.totalDirtyCount > 0 {
+                Text("\(node.totalDirtyCount)")
+                    .font(XcodeTheme.monoBadgeBold)
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            Text("\(node.repoCount)")
+                .font(XcodeTheme.monoBadge)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.1))
+                .clipShape(Capsule())
+        }
+        .padding(.leading, 8 + CGFloat(depth) * 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(isHovered ? Color.secondary.opacity(0.12) : Color.secondary.opacity(node.isWorkspaceRoot ? 0.05 : 0))
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredRowID = node.id
+            } else if hoveredRowID == node.id {
+                hoveredRowID = nil
+            }
+        }
+        .onTapGesture {
+            guard !isSearching else { return }
+            withAnimation(.easeOut(duration: 0.12)) {
+                if collapsedFolderIDs.contains(node.id) {
+                    collapsedFolderIDs.remove(node.id)
+                } else {
+                    collapsedFolderIDs.insert(node.id)
+                }
+            }
+        }
+        .contextMenu {
+            Button("在 Finder 中显示") {
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: node.path)
+            }
+            if node.isWorkspaceRoot {
+                Button("重新扫描子仓库") {
+                    Task { await appState.rescanWorkspaceGroup(rootPath: node.path) }
+                }
+                Divider()
+                Button("移除文件夹分组", role: .destructive) {
+                    Task { await appState.removeWorkspaceGroup(rootPath: node.path) }
+                }
+            }
+        }
+        .help(node.path)
+    }
+
+    @ViewBuilder
+    private func repoRow(item: IndexedRepo, depth: Int, visibleIndex: Int) -> some View {
         let repo = item.repo
         let isActive = (repo.id == appState.activeRepoID)
         let isHighlighted = (visibleIndex == highlightedIndex)
-        let isHovered = (hoveredRepoID == repo.id)
+        let isHovered = (hoveredRowID == repo.id)
 
         HStack(spacing: 7) {
             Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
                 .font(.system(size: 12))
                 .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : Color.accentColor))
                 .frame(width: 16)
-                .padding(.leading, repo.isWorktree ? 14 : 0)
 
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 4) {
@@ -264,7 +404,8 @@ struct RepoSwitcherPopoverView: View {
                     .frame(minWidth: 22, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 8 + CGFloat(depth) * 16)
+        .padding(.trailing, 8)
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 5)
@@ -277,10 +418,10 @@ struct RepoSwitcherPopoverView: View {
         .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
-                hoveredRepoID = repo.id
+                hoveredRowID = repo.id
                 highlightedIndex = visibleIndex
-            } else if hoveredRepoID == repo.id {
-                hoveredRepoID = nil
+            } else if hoveredRowID == repo.id {
+                hoveredRowID = nil
             }
         }
         .onTapGesture {
@@ -301,22 +442,32 @@ struct RepoSwitcherPopoverView: View {
     }
 
     private func syncInitialHighlight() {
+        let list = visibleRepos
         if let activeID = appState.activeRepoID,
-           let idx = filteredRepos.firstIndex(where: { $0.id == activeID }) {
+           let idx = list.firstIndex(where: { $0.id == activeID }) {
             highlightedIndex = idx
         } else {
             highlightedIndex = 0
         }
     }
 
+    private func clampHighlight() {
+        let count = visibleRepos.count
+        if count == 0 {
+            highlightedIndex = 0
+        } else if highlightedIndex >= count {
+            highlightedIndex = count - 1
+        }
+    }
+
     private func moveHighlight(by delta: Int) {
-        let count = filteredRepos.count
+        let count = visibleRepos.count
         guard count > 0 else { return }
         highlightedIndex = (highlightedIndex + delta + count) % count
     }
 
     private func confirmHighlightedSelection() {
-        let list = filteredRepos
+        let list = visibleRepos
         guard highlightedIndex >= 0 && highlightedIndex < list.count else { return }
         selectRepo(list[highlightedIndex].repo)
     }

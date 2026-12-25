@@ -48,6 +48,12 @@ struct RepoItem: Identifiable, Hashable, Sendable {
     var parentRepoPath: String?
     var isGitRepo: Bool = true
     var aheadBehind: AheadBehind = .zero
+    var workspaceRootPath: String? = nil
+
+    var workspaceGroupName: String? {
+        guard let workspaceRootPath, !workspaceRootPath.isEmpty else { return nil }
+        return URL(fileURLWithPath: workspaceRootPath).lastPathComponent
+    }
 }
 
 struct FileChange: Identifiable, Hashable, Sendable {

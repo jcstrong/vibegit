@@ -2,6 +2,8 @@ import SwiftUI
 import AppKit
 
 struct TopBarView: View {
+    private static let barHeight: CGFloat = 38
+
     @Environment(AppState.self) private var appState
     @State private var isHoveringRepoButton = false
     @State private var isFullScreen = false
@@ -19,6 +21,16 @@ struct TopBarView: View {
                         Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
                             .font(.system(size: 12))
                             .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : Color.accentColor))
+
+                        if let groupName = repo.workspaceGroupName {
+                            Text(groupName)
+                                .font(XcodeTheme.toolbarTitle)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("/")
+                                .font(XcodeTheme.toolbarTitle)
+                                .foregroundStyle(.tertiary)
+                        }
 
                         Text(repo.name)
                             .font(XcodeTheme.toolbarTitle)
@@ -196,11 +208,11 @@ struct TopBarView: View {
         }
         .padding(.leading, isFullScreen ? 12 : 78)
         .padding(.trailing, 12)
-        .frame(height: 38)
+        .frame(height: Self.barHeight)
         .background(
             ZStack {
                 Color(nsColor: .windowBackgroundColor)
-                WindowTitlebarConfigurator()
+                WindowTitlebarConfigurator(barHeight: Self.barHeight)
             }
         )
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
@@ -220,19 +232,145 @@ struct TopBarView: View {
 }
 
 private struct WindowTitlebarConfigurator: NSViewRepresentable {
+    let barHeight: CGFloat
+
     func makeNSView(context: Context) -> TitlebarConfiguratorNSView {
-        TitlebarConfiguratorNSView()
+        TitlebarConfiguratorNSView(barHeight: barHeight)
     }
 
-    func updateNSView(_ nsView: TitlebarConfiguratorNSView, context: Context) {}
+    func updateNSView(_ nsView: TitlebarConfiguratorNSView, context: Context) {
+        nsView.barHeight = barHeight
+        nsView.repositionTrafficLights()
+    }
 
     final class TitlebarConfiguratorNSView: NSView {
+        var barHeight: CGFloat
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+        private var isRepositioning = false
+
+        init(barHeight: CGFloat) {
+            self.barHeight = barHeight
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            tearDownObservers()
             guard let window else { return }
+
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
+
+            installObservers(for: window)
+            repositionTrafficLights()
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionTrafficLights()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            repositionTrafficLights()
+        }
+
+        func repositionTrafficLights() {
+            guard !isRepositioning,
+                  let window,
+                  !window.styleMask.contains(.fullScreen) else { return }
+
+            let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            let buttons = buttonTypes.compactMap { window.standardWindowButton($0) }
+            guard !buttons.isEmpty else { return }
+
+            let targetMidYInWindow: CGFloat
+            if bounds.height > 0 {
+                targetMidYInWindow = convert(NSPoint(x: 0, y: bounds.midY), to: nil).y
+            } else {
+                targetMidYInWindow = window.frame.height - barHeight / 2
+            }
+
+            let scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 2.0
+
+            isRepositioning = true
+            defer { isRepositioning = false }
+
+            for button in buttons {
+                guard let superview = button.superview else { continue }
+                let targetCenterInSuperview = superview.convert(NSPoint(x: 0, y: targetMidYInWindow), from: nil)
+                let rawOriginY = targetCenterInSuperview.y - button.frame.height / 2
+                let targetOriginY = (rawOriginY * scale).rounded() / scale
+                if abs(button.frame.origin.y - targetOriginY) > 0.25 {
+                    button.setFrameOrigin(NSPoint(x: button.frame.origin.x, y: targetOriginY))
+                }
+            }
+        }
+
+        private func installObservers(for window: NSWindow) {
+            let center = NotificationCenter.default
+            let windowNotifications: [Notification.Name] = [
+                NSWindow.didResizeNotification,
+                NSWindow.didEndLiveResizeNotification,
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification,
+                NSWindow.didChangeScreenNotification,
+                NSWindow.didDeminiaturizeNotification
+            ]
+
+            for name in windowNotifications {
+                let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.repositionTrafficLights()
+                    }
+                }
+                observers.append(token)
+            }
+
+            let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            var observedSuperviews: Set<ObjectIdentifier> = []
+
+            for type in buttonTypes {
+                guard let button = window.standardWindowButton(type) else { continue }
+                button.postsFrameChangedNotifications = true
+                let buttonToken = center.addObserver(forName: NSView.frameDidChangeNotification, object: button, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.repositionTrafficLights()
+                    }
+                }
+                observers.append(buttonToken)
+
+                if let superview = button.superview {
+                    let id = ObjectIdentifier(superview)
+                    if observedSuperviews.insert(id).inserted {
+                        superview.postsFrameChangedNotifications = true
+                        let superviewToken = center.addObserver(forName: NSView.frameDidChangeNotification, object: superview, queue: .main) { [weak self] _ in
+                            MainActor.assumeIsolated {
+                                self?.repositionTrafficLights()
+                            }
+                        }
+                        observers.append(superviewToken)
+                    }
+                }
+            }
+        }
+
+        private func tearDownObservers() {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            observers.removeAll()
         }
     }
 }

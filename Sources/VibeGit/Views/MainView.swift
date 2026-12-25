@@ -182,6 +182,9 @@ struct MainView: View {
                 case .files:
                     ProjectFileExplorerView()
                         .environment(appState)
+                case .search:
+                    ProjectSearchView()
+                        .environment(appState)
                 case .git:
                     CommitPanelView()
                         .environment(appState)

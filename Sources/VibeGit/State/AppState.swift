@@ -9,6 +9,7 @@ enum BottomPanelMode: String, Sendable {
 
 enum PrimarySidebarTab: String, Sendable {
     case files
+    case search
     case git
     case ai
 }
@@ -35,14 +36,22 @@ enum DiffTarget: Equatable {
 @MainActor
 @Observable
 final class AppState {
+    typealias CommitMessageGenerationHandler = @Sendable (
+        _ diffContext: String,
+        _ config: AIConfig,
+        _ amendMessage: String?
+    ) async throws -> String
+
     private let git = GitRunner()
-    private let commitMessageGenerator = CommitMessageGenerator()
+    private let commitMessageGenerator: CommitMessageGenerator
+    private let commitMessageGenerateHandler: CommitMessageGenerationHandler
     private let aiAgentService = AIGitAgentService()
     private let remoteHostingService = RemoteHostingService()
     private let aiSessionStore: AISessionStore
     private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
+    private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
     private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
@@ -66,6 +75,7 @@ final class AppState {
     var settingsInitialTab: AppSettingsTab = .general
     var commitMessageFocusToken: Int = 0
     var logSearchFocusToken: Int = 0
+    var searchFocusToken: Int = 0
 
     // New VS Code-style sidebar & synchronized bottom-band state
     var activeSidebarTab: PrimarySidebarTab? = .git
@@ -90,6 +100,7 @@ final class AppState {
 
     let terminalManager = TerminalSessionManager()
     let shortcutManager: ShortcutManager
+    let searchState = WorkspaceSearchState()
 
     // Run Configurations (per repository)
     var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
@@ -132,8 +143,9 @@ final class AppState {
     private var commitDraftsByRepoID: [String: RepoCommitDraft] = [:]
     var aiConfig: AIConfig = AIConfig.load()
     var isGeneratingCommitMessage: Bool = false
+    var isCommitting: Bool = false
     var showAISettingsSheet: Bool = false
-    private var generateMessageTask: Task<Void, Never>?
+    private var generateMessageTask: Task<String, Error>?
 
     // External Editor Settings
     var installedEditors: [ExternalEditor] = ExternalEditorService.installedEditors()
@@ -150,6 +162,10 @@ final class AppState {
     var diffClearToken: Int = 0
     var hunkJumpToken: Int = 0
     var hunkJumpOffset: Int = 0
+    var lineJumpToken: Int = 0
+    var lineJumpLine: Int = 1
+    var lineJumpColumn: Int? = nil
+    var lineJumpLength: Int? = nil
 
     struct PendingCherryPick: Equatable {
         let commitHash: String
@@ -225,8 +241,18 @@ final class AppState {
     init(
         aiSessionStore: AISessionStore = AISessionStore(),
         runConfigStore: RunConfigurationStore = RunConfigurationStore(),
-        shortcutManager: ShortcutManager = ShortcutManager()
+        shortcutManager: ShortcutManager = ShortcutManager(),
+        commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil
     ) {
+        let generator = CommitMessageGenerator()
+        self.commitMessageGenerator = generator
+        self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, config, amendMessage in
+            try await generator.generate(
+                diffContext: diffContext,
+                config: config,
+                amendMessage: amendMessage
+            )
+        }
         self.aiSessionStore = aiSessionStore
         self.runConfigStore = runConfigStore
         self.shortcutManager = shortcutManager
@@ -369,6 +395,9 @@ final class AppState {
 
         activeSidebarTab = tab
         lastSidebarTab = tab
+        if tab == .search {
+            searchFocusToken += 1
+        }
         if tab == .git {
             showRunPanel = false
         }
@@ -445,12 +474,37 @@ final class AppState {
         }
     }
 
-    func openProjectFile(relativePath: String) {
+    func openProjectFile(
+        relativePath: String,
+        line: Int? = nil,
+        column: Int? = nil,
+        matchLength: Int? = nil
+    ) {
+        if let line,
+           case let .workingFile(existing) = diffTarget,
+           existing.path == relativePath,
+           diffResult != nil {
+            showTerminalOverlay = false
+            requestLineJump(line: line, column: column, matchLength: matchLength)
+            return
+        }
+
         let file = workingChanges.first(where: { $0.path == relativePath })
             ?? FileChange(path: relativePath, status: .modified, isChecked: false)
         requestNavigationWithUnsavedGuard { [weak self] in
-            await self?.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+            guard let self else { return }
+            await self.openWorkingDiff(for: file, preferredMode: .sourceOnly)
+            if let line {
+                self.requestLineJump(line: line, column: column, matchLength: matchLength)
+            }
         }
+    }
+
+    func requestLineJump(line: Int, column: Int? = nil, matchLength: Int? = nil) {
+        lineJumpLine = max(1, line)
+        lineJumpColumn = column
+        lineJumpLength = matchLength
+        lineJumpToken += 1
     }
 
     func selectAdjacentChangedFile(offset: Int) {
@@ -1028,6 +1082,7 @@ final class AppState {
 
     func loadSavedRepos() async {
         let saved = UserDefaults.standard.stringArray(forKey: repoDefaultsKey) ?? []
+        let workspaceMap = UserDefaults.standard.dictionary(forKey: repoWorkspaceMapDefaultsKey) as? [String: String] ?? [:]
         var pathsToLoad = saved
         if pathsToLoad.isEmpty {
             let cwd = FileManager.default.currentDirectoryPath
@@ -1036,7 +1091,15 @@ final class AppState {
             }
         }
         for path in pathsToLoad {
-            await addRepo(at: path, selectAfterAdd: false)
+            await addRepo(
+                at: path,
+                workspaceRootPath: workspaceMap[path],
+                selectAfterAdd: false,
+                persist: false
+            )
+        }
+        if saved.isEmpty && !repos.isEmpty {
+            persistRepoPaths()
         }
         if activeRepoID == nil, let first = repos.first {
             await selectRepo(id: first.id)
@@ -1044,8 +1107,21 @@ final class AppState {
     }
 
     private func persistRepoPaths() {
-        let primaryPaths = repos.filter { !$0.isWorktree }.map(\.path)
+        let primaryRepos = repos.filter { !$0.isWorktree }
+        let primaryPaths = primaryRepos.map(\.path)
         UserDefaults.standard.set(primaryPaths, forKey: repoDefaultsKey)
+
+        var workspaceMap: [String: String] = [:]
+        for repo in primaryRepos {
+            if let workspaceRoot = repo.workspaceRootPath, !workspaceRoot.isEmpty {
+                workspaceMap[repo.path] = workspaceRoot
+            }
+        }
+        if workspaceMap.isEmpty {
+            UserDefaults.standard.removeObject(forKey: repoWorkspaceMapDefaultsKey)
+        } else {
+            UserDefaults.standard.set(workspaceMap, forKey: repoWorkspaceMapDefaultsKey)
+        }
     }
 
     func openRepoPicker() {
@@ -1068,27 +1144,35 @@ final class AppState {
         guard !urls.isEmpty else { return }
         clearError()
 
-        var discoveredPaths: [String] = []
+        struct DiscoveredRepoEntry {
+            let path: String
+            let workspaceRootPath: String?
+        }
+
+        var discoveredEntries: [DiscoveredRepoEntry] = []
         var seenPaths = Set<String>()
 
         for url in urls {
             let path = url.path
             if let rootPath = await git.validateRepo(at: path) {
                 if seenPaths.insert(rootPath).inserted {
-                    discoveredPaths.append(rootPath)
+                    discoveredEntries.append(DiscoveredRepoEntry(path: rootPath, workspaceRootPath: nil))
                 }
             } else {
                 let childRepos = await discoverChildRepos(in: url)
                 if !childRepos.isEmpty {
+                    let normalizedWorkspaceRoot = url.resolvingSymlinksInPath().standardizedFileURL.path
                     for childRoot in childRepos where seenPaths.insert(childRoot).inserted {
-                        discoveredPaths.append(childRoot)
+                        discoveredEntries.append(
+                            DiscoveredRepoEntry(path: childRoot, workspaceRootPath: normalizedWorkspaceRoot)
+                        )
                     }
                 } else {
                     let standardized = url.standardizedFileURL.path
                     var isDir: ObjCBool = false
                     if FileManager.default.fileExists(atPath: standardized, isDirectory: &isDir), isDir.boolValue {
                         if seenPaths.insert(standardized).inserted {
-                            discoveredPaths.append(standardized)
+                            discoveredEntries.append(DiscoveredRepoEntry(path: standardized, workspaceRootPath: nil))
                         }
                     }
                 }
@@ -1097,8 +1181,27 @@ final class AppState {
 
         var newlyAddedPaths: [String] = []
         var newlyAddedNonGitCount = 0
-        for path in discoveredPaths {
-            if let addedPath = await addRepo(at: path, selectAfterAdd: false, persist: false) {
+        var updatedWorkspaceMetadata = false
+
+        for entry in discoveredEntries {
+            if let existingIndex = repos.firstIndex(where: { $0.path == entry.path }) {
+                if let workspaceRoot = entry.workspaceRootPath,
+                   repos[existingIndex].workspaceRootPath != workspaceRoot {
+                    repos[existingIndex].workspaceRootPath = workspaceRoot
+                    for wtIdx in repos.indices where repos[wtIdx].parentRepoPath == entry.path {
+                        repos[wtIdx].workspaceRootPath = workspaceRoot
+                    }
+                    updatedWorkspaceMetadata = true
+                }
+                continue
+            }
+
+            if let addedPath = await addRepo(
+                at: entry.path,
+                workspaceRootPath: entry.workspaceRootPath,
+                selectAfterAdd: false,
+                persist: false
+            ) {
                 newlyAddedPaths.append(addedPath)
                 if repos.first(where: { $0.id == addedPath })?.isGitRepo == false {
                     newlyAddedNonGitCount += 1
@@ -1106,11 +1209,11 @@ final class AppState {
             }
         }
 
-        if !newlyAddedPaths.isEmpty {
+        if !newlyAddedPaths.isEmpty || updatedWorkspaceMetadata {
             persistRepoPaths()
         }
 
-        if let targetToSelect = newlyAddedPaths.first ?? discoveredPaths.first {
+        if let targetToSelect = newlyAddedPaths.first ?? discoveredEntries.first?.path {
             await selectRepo(id: targetToSelect)
         }
 
@@ -1120,38 +1223,81 @@ final class AppState {
             } else {
                 statusBanner = "已添加 \(newlyAddedPaths.count) 个仓库"
             }
-        } else if !discoveredPaths.isEmpty {
+        } else if updatedWorkspaceMetadata {
+            statusBanner = "已更新仓库目录层级"
+        } else if !discoveredEntries.isEmpty {
             statusBanner = "所选文件夹均已在列表中"
         }
     }
 
-    private func discoverChildRepos(in parentURL: URL) async -> [String] {
+    private func discoverChildRepos(in parentURL: URL, maxDepth: Int = 5) async -> [String] {
+        let skippedDirectories: Set<String> = [
+            "node_modules", ".build", ".swiftpm", "DerivedData",
+            "Pods", "Carthage", "vendor", "target", "dist", "build",
+            "__pycache__", ".venv", "venv", ".idea", ".vscode"
+        ]
         let fm = FileManager.default
-        guard let children = try? fm.contentsOfDirectory(
-            at: parentURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
         var found: [String] = []
-        for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDir else { continue }
-            let gitMarker = child.appendingPathComponent(".git").path
-            guard fm.fileExists(atPath: gitMarker) else { continue }
-            if let rootPath = await git.validateRepo(at: child.path) {
-                found.append(rootPath)
+        var visited = Set<String>()
+
+        func scan(directory: URL, depth: Int) async {
+            guard depth <= maxDepth else { return }
+            guard let children = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return
+            }
+
+            let sortedChildren = children.sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            }
+
+            for child in sortedChildren {
+                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+                if skippedDirectories.contains(child.lastPathComponent) { continue }
+
+                let gitMarker = child.appendingPathComponent(".git").path
+                if fm.fileExists(atPath: gitMarker) {
+                    if let rootPath = await git.validateRepo(at: child.path),
+                       visited.insert(rootPath).inserted {
+                        found.append(rootPath)
+                    }
+                    continue
+                }
+
+                await scan(directory: child, depth: depth + 1)
             }
         }
+
+        await scan(directory: parentURL, depth: 1)
         return found
     }
 
     @discardableResult
-    func addRepo(at rawPath: String, selectAfterAdd: Bool = true, persist: Bool = true) async -> String? {
+    func addRepo(
+        at rawPath: String,
+        workspaceRootPath: String? = nil,
+        selectAfterAdd: Bool = true,
+        persist: Bool = true
+    ) async -> String? {
+        let normalizedWorkspaceRoot = workspaceRootPath.map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
         if let rootPath = await git.validateRepo(at: rawPath) {
-            if repos.contains(where: { $0.path == rootPath }) {
+            if let existingIdx = repos.firstIndex(where: { $0.path == rootPath }) {
+                if let wsRoot = normalizedWorkspaceRoot, repos[existingIdx].workspaceRootPath == nil {
+                    repos[existingIdx].workspaceRootPath = wsRoot
+                    for wtIdx in repos.indices where repos[wtIdx].parentRepoPath == rootPath {
+                        repos[wtIdx].workspaceRootPath = wsRoot
+                    }
+                    if persist {
+                        persistRepoPaths()
+                    }
+                }
                 if selectAfterAdd {
                     await selectRepo(id: rootPath)
                 }
@@ -1177,7 +1323,8 @@ final class AppState {
                 isWorktree: false,
                 parentRepoPath: nil,
                 isGitRepo: true,
-                aheadBehind: ab
+                aheadBehind: ab,
+                workspaceRootPath: normalizedWorkspaceRoot
             )
             repos.append(item)
 
@@ -1192,7 +1339,8 @@ final class AppState {
                     worktrees: [],
                     isWorktree: true,
                     parentRepoPath: rootPath,
-                    isGitRepo: true
+                    isGitRepo: true,
+                    workspaceRootPath: normalizedWorkspaceRoot
                 )
                 repos.append(wtItem)
             }
@@ -1229,7 +1377,8 @@ final class AppState {
             worktrees: [],
             isWorktree: false,
             parentRepoPath: nil,
-            isGitRepo: false
+            isGitRepo: false,
+            workspaceRootPath: normalizedWorkspaceRoot
         )
         repos.append(item)
 
@@ -1262,6 +1411,39 @@ final class AppState {
                 await selectRepo(id: nextID)
             }
         }
+    }
+
+    func removeWorkspaceGroup(rootPath: String) async {
+        let normalizedRoot = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let removedIDs = repos
+            .filter { $0.workspaceRootPath == normalizedRoot || $0.workspaceRootPath == rootPath }
+            .map(\.id)
+        guard !removedIDs.isEmpty else { return }
+
+        let removedSet = Set(removedIDs)
+        for removedID in removedIDs {
+            terminalManager.closeAllTabs(for: removedID)
+            commitDraftsByRepoID.removeValue(forKey: removedID)
+            runConfigurationsByRepo.removeValue(forKey: removedID)
+            selectedRunConfigIDByRepo.removeValue(forKey: removedID)
+        }
+        repos.removeAll { removedSet.contains($0.id) }
+        persistRepoPaths()
+
+        if let currentActiveID = activeRepoID, removedSet.contains(currentActiveID) {
+            fileWatcher.stop()
+            clearActiveCaches()
+            commitMessage = ""
+            isAmend = false
+            activeRepoID = nil
+            if let nextID = repos.first?.id {
+                await selectRepo(id: nextID)
+            }
+        }
+    }
+
+    func rescanWorkspaceGroup(rootPath: String) async {
+        await addRepos(urls: [URL(fileURLWithPath: rootPath)])
     }
 
     func selectRepo(index: Int) async {
@@ -1338,7 +1520,8 @@ final class AppState {
         diffLoadTask = nil
         commitDetailTask?.cancel()
         commitDetailTask = nil
-        if isGeneratingCommitMessage && statusBanner == "正在生成提交信息..." {
+        if isGeneratingCommitMessage &&
+            (statusBanner == "正在生成提交信息..." || statusBanner == "正在生成提交信息并提交...") {
             statusBanner = nil
         }
         isGeneratingCommitMessage = false
@@ -1857,6 +2040,51 @@ final class AppState {
         statusBanner = "已取消生成"
     }
 
+    private func runCommitMessageGeneration(
+        repoID: String,
+        repoPath: String,
+        checkedFiles: [FileChange],
+        amend: Bool,
+        config: AIConfig,
+        statusText: String
+    ) async throws -> String {
+        isGeneratingCommitMessage = true
+        clearError()
+        statusBanner = statusText
+
+        let git = self.git
+        let generateHandler = self.commitMessageGenerateHandler
+        let task = Task<String, Error> {
+            let context = try await git.commitDiffContext(
+                at: repoPath,
+                files: checkedFiles,
+                amend: amend
+            )
+            try Task.checkCancellation()
+            let generated = try await generateHandler(
+                context.diffText,
+                config,
+                context.previousMessage
+            )
+            try Task.checkCancellation()
+            return generated
+        }
+        generateMessageTask = task
+
+        defer {
+            if generateMessageTask == task {
+                generateMessageTask = nil
+                isGeneratingCommitMessage = false
+            }
+        }
+
+        let generated = try await task.value
+        guard activeRepoID == repoID else {
+            throw CancellationError()
+        }
+        return generated
+    }
+
     func generateCommitMessage() {
         if isGeneratingCommitMessage {
             cancelGenerateCommitMessage()
@@ -1880,30 +2108,17 @@ final class AppState {
             return
         }
 
-        isGeneratingCommitMessage = true
-        clearError()
-        statusBanner = "正在生成提交信息..."
-
-        generateMessageTask = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
-            defer {
-                self.isGeneratingCommitMessage = false
-                self.generateMessageTask = nil
-            }
             do {
-                let context = try await self.git.commitDiffContext(
-                    at: repoPath,
-                    files: checkedFiles,
-                    amend: amend
-                )
-                try Task.checkCancellation()
-                let generated = try await self.commitMessageGenerator.generate(
-                    diffContext: context.diffText,
+                let generated = try await self.runCommitMessageGeneration(
+                    repoID: repoID,
+                    repoPath: repoPath,
+                    checkedFiles: checkedFiles,
+                    amend: amend,
                     config: config,
-                    amendMessage: context.previousMessage
+                    statusText: "正在生成提交信息..."
                 )
-                try Task.checkCancellation()
-                guard self.activeRepoID == repoID else { return }
                 self.commitMessage = generated
                 self.statusBanner = "已生成提交信息"
             } catch is CancellationError {
@@ -1918,24 +2133,72 @@ final class AppState {
 
     var canCommit: Bool {
         activeRepo?.isGitRepo == true &&
-        !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !isCommitting &&
+        !isGeneratingCommitMessage &&
         (isAmend || workingChanges.contains(where: \.isChecked))
     }
 
     @discardableResult
     func performCommit() async -> Bool {
         guard let repo = activeRepo, canCommit else { return false }
-        let selectedFiles = workingChanges.filter(\.isChecked).map(\.path)
+        let repoID = repo.id
+        let repoPath = repo.path
+        let checkedFiles = workingChanges.filter(\.isChecked)
+        let selectedFiles = checkedFiles.map(\.path)
+        let amend = isAmend
+        let messageToCommit: String
+
+        isCommitting = true
+        defer { isCommitting = false }
+
+        if commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !aiConfig.isReadyForRequest {
+                showAISettingsSheet = true
+                statusBanner = "请先配置 AI 接口参数"
+                return false
+            }
+
+            do {
+                let generated = try await runCommitMessageGeneration(
+                    repoID: repoID,
+                    repoPath: repoPath,
+                    checkedFiles: checkedFiles,
+                    amend: amend,
+                    config: aiConfig,
+                    statusText: "正在生成提交信息并提交..."
+                )
+                let trimmed = generated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    statusBanner = nil
+                    reportError(CommitMessageError.invalidResponse("AI 返回了空的提交信息"), title: "生成提交信息失败")
+                    return false
+                }
+                commitMessage = generated
+                messageToCommit = generated
+            } catch is CancellationError {
+                return false
+            } catch {
+                guard activeRepoID == repoID else { return false }
+                statusBanner = nil
+                reportError(error, title: "生成提交信息失败")
+                return false
+            }
+        } else {
+            messageToCommit = commitMessage
+        }
+
+        guard activeRepoID == repoID else { return false }
+
         do {
             try await git.commit(
-                at: repo.path,
+                at: repoPath,
                 files: selectedFiles,
-                message: commitMessage,
-                amend: isAmend
+                message: messageToCommit,
+                amend: amend
             )
             commitMessage = ""
             isAmend = false
-            commitDraftsByRepoID.removeValue(forKey: repo.id)
+            commitDraftsByRepoID.removeValue(forKey: repoID)
             statusBanner = "提交成功"
             await refreshActiveRepo(forceReloadLog: true)
             return true

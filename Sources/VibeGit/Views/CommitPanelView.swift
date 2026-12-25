@@ -245,7 +245,7 @@ struct CommitPanelView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(!appState.canCommit)
-                        .help(appState.shortcutManager.tooltip("提交已勾选更改", for: .commit))
+                        .help(appState.shortcutManager.tooltip("提交已勾选更改（提交信息为空时自动生成并提交）", for: .commit))
 
                         Button("提交并推送") {
                             Task { await appState.performCommitAndPush() }
@@ -253,7 +253,7 @@ struct CommitPanelView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!appState.canCommit || appState.isRemoteOperating)
-                        .help(appState.shortcutManager.tooltip("提交并推送到远程", for: .commitAndPush))
+                        .help(appState.shortcutManager.tooltip("提交并推送到远程（提交信息为空时自动生成并提交）", for: .commitAndPush))
 
                         Spacer()
                     }

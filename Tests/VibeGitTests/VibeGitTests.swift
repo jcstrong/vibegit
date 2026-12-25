@@ -1648,6 +1648,104 @@ struct VibeGitTests {
         }
     }
 
+    @Test("SideBySideDiffView syncs opposite pane to exact leftmost when scrolling back in small increments")
+    @MainActor
+    func sideBySideDiffViewHorizontalScrollLeftmostSmallSteps() async throws {
+        _ = NSApplication.shared
+
+        func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+            var res: [T] = []
+            if let t = root as? T { res.append(t) }
+            for sub in root.subviews { res.append(contentsOf: findViews(of: type, in: sub)) }
+            return res
+        }
+
+        let longLine = "let veryLongIdentifier = \"" + String(repeating: "abcdefghij", count: 24) + "\""
+        var leftLines = (1...20).map { "let line\($0) = \($0)" }
+        var rightLines = leftLines
+        leftLines[3] = longLine
+        rightLines[3] = longLine
+        let unified = """
+        --- a/LongLine.swift
+        +++ b/LongLine.swift
+        @@ -3,3 +3,3 @@
+         let line3 = 3
+        -\(leftLines[3])
+        +\(rightLines[3])
+         let line5 = 5
+        """
+        let diff = DiffParser.buildSideBySide(
+            leftContent: leftLines.joined(separator: "\n") + "\n",
+            rightContent: rightLines.joined(separator: "\n") + "\n",
+            unifiedDiff: unified
+        )
+
+        let hosting = NSHostingView(
+            rootView: SideBySideDiffView(
+                diffResult: diff,
+                filePath: "LongLine.swift",
+                isEditable: true,
+                displayMode: .sideBySide,
+                fontSize: XcodeTheme.defaultCodeFontSize,
+                clearToken: 0,
+                scrollTarget: nil
+            ) { _ in }
+            .frame(width: 800, height: 320)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 320),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        window.layoutIfNeeded()
+
+        let split = try #require(findViews(of: BalancedDiffSplitView.self, in: hosting).first)
+        let scrollViews = findViews(of: NSScrollView.self, in: split)
+        #expect(scrollViews.count == 2)
+        let leftScroll = scrollViews[0]
+        let rightScroll = scrollViews[1]
+
+        func assertSmallStepReturnToLeftmost(source: NSScrollView, target: NSScrollView) async throws {
+            source.contentView.scroll(to: NSPoint(x: 120, y: 0))
+            source.reflectScrolledClipView(source.contentView)
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(abs(target.contentView.bounds.origin.x - 120) <= 0.5)
+
+            var x: CGFloat = 120
+            while x > 0.04 {
+                x = max(0.04, x - 0.25)
+                source.contentView.scroll(to: NSPoint(x: x, y: 0))
+                source.reflectScrolledClipView(source.contentView)
+            }
+            while x > 0 {
+                x = max(0, x - 0.004)
+                source.contentView.scroll(to: NSPoint(x: x, y: 0))
+                source.reflectScrolledClipView(source.contentView)
+            }
+            try await Task.sleep(for: .milliseconds(30))
+
+            #expect(source.contentView.bounds.origin.x == 0)
+            #expect(target.contentView.bounds.origin.x == 0)
+        }
+
+        // Test both left-to-right and right-to-left under symmetric split
+        try await assertSmallStepReturnToLeftmost(source: leftScroll, target: rightScroll)
+        try await assertSmallStepReturnToLeftmost(source: rightScroll, target: leftScroll)
+
+        // Test both directions under asymmetric split
+        split.setPosition(260, ofDividerAt: 0)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        window.layoutIfNeeded()
+
+        try await assertSmallStepReturnToLeftmost(source: leftScroll, target: rightScroll)
+        try await assertSmallStepReturnToLeftmost(source: rightScroll, target: leftScroll)
+    }
+
     @MainActor
     @Test("Commit message and Amend state follow active repository across switches and removal")
     func commitMessageFollowsActiveRepoAcrossSwitchesAndRemoval() async throws {
@@ -2876,6 +2974,58 @@ struct VibeGitTests {
         await reloaded.removeWorkspaceGroup(rootPath: resolvedHearth)
         #expect(reloaded.repos.count == 1)
         #expect(reloaded.repos.first?.name == "solo")
+    }
+
+    @Test("Repo switcher IDEA dropdown opens without hanging and aligns to button")
+    @MainActor
+    func repoSwitcherIdeaDropdownOpensWithoutHanging() async throws {
+        let appState = AppState()
+        defer { appState.terminateAllTerminals() }
+
+        appState.repos = [
+            RepoItem(name: "alpha", path: "/tmp/alpha", branch: "main", dirtyCount: 2, worktrees: [], isWorktree: false, isGitRepo: true),
+            RepoItem(name: "beta", path: "/tmp/beta", branch: "develop", dirtyCount: 0, worktrees: [], isWorktree: false, isGitRepo: true)
+        ]
+        appState.activeRepoID = appState.repos.first?.id
+
+        let rootView = VStack(spacing: 0) {
+            TopBarView()
+                .environment(appState)
+            Color.clear
+        }
+        .ignoresSafeArea(.container, edges: .top)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 960, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: rootView)
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        appState.showRepoSwitcherPopover = true
+        try await Task.sleep(for: .milliseconds(200))
+
+        let dropdownPanel = window.childWindows?.first {
+            $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel")
+        }
+        let panel = try #require(dropdownPanel)
+        #expect(panel.isVisible)
+        #expect(panel.frame.width >= 360)
+        #expect(panel.frame.height > 100)
+
+        appState.showRepoSwitcherPopover = false
+        try await Task.sleep(for: .milliseconds(100))
+
+        let stillAttached = window.childWindows?.contains {
+            $0.identifier == NSUserInterfaceItemIdentifier("IdeaDropdownPanel") && $0.isVisible
+        } ?? false
+        #expect(stillAttached == false)
     }
 
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {

@@ -1098,17 +1098,31 @@ struct SideBySideDiffView: NSViewRepresentable {
             let targetMaxX = max(0, targetTV.bounds.width - targetClip.bounds.width)
             let clampedSourceX = min(max(0, origin.x), sourceMaxX)
 
+            let axisEpsilon: CGFloat = 0.01
             let lastSourceX = fromLeft ? lastSyncedLeftX : lastSyncedRightX
             let lastSourceY = fromLeft ? lastSyncedLeftY : lastSyncedRightY
-            let horizontalChanged = lastSourceX.map { abs($0 - clampedSourceX) >= 0.5 } ?? true
-            let verticalChanged = lastSourceY.map { abs($0 - clampedSourceY) >= 0.5 } ?? true
+            let horizontalBoundaryReached = lastSourceX.map {
+                (clampedSourceX == 0 && $0 > 0) || (sourceMaxX > 0 && clampedSourceX >= sourceMaxX && $0 < sourceMaxX)
+            } ?? false
+            let verticalBoundaryReached = lastSourceY.map {
+                (clampedSourceY == 0 && $0 > 0) || (sourceMaxY > 0 && clampedSourceY >= sourceMaxY && $0 < sourceMaxY)
+            } ?? false
+            let horizontalChanged = (lastSourceX.map { abs($0 - clampedSourceX) >= axisEpsilon } ?? true) || horizontalBoundaryReached
+            let verticalChanged = (lastSourceY.map { abs($0 - clampedSourceY) >= axisEpsilon } ?? true) || verticalBoundaryReached
 
-            if fromLeft {
-                lastSyncedLeftX = clampedSourceX
-                lastSyncedLeftY = clampedSourceY
-            } else {
-                lastSyncedRightX = clampedSourceX
-                lastSyncedRightY = clampedSourceY
+            if horizontalChanged {
+                if fromLeft {
+                    lastSyncedLeftX = clampedSourceX
+                } else {
+                    lastSyncedRightX = clampedSourceX
+                }
+            }
+            if verticalChanged {
+                if fromLeft {
+                    lastSyncedLeftY = clampedSourceY
+                } else {
+                    lastSyncedRightY = clampedSourceY
+                }
             }
 
             let currentTargetOrigin = targetClip.bounds.origin
@@ -1171,7 +1185,13 @@ struct SideBySideDiffView: NSViewRepresentable {
                 }
             }
 
-            guard abs(currentTargetOrigin.x - clampedX) >= 0.5 || abs(currentTargetOrigin.y - clampedY) >= 0.5 else {
+            let targetXNeedsUpdate = abs(currentTargetOrigin.x - clampedX) >= axisEpsilon
+                || (horizontalChanged && clampedX == 0 && currentTargetOrigin.x != 0)
+                || (horizontalChanged && targetMaxX > 0 && clampedX >= targetMaxX && currentTargetOrigin.x < targetMaxX)
+            let targetYNeedsUpdate = abs(currentTargetOrigin.y - clampedY) >= axisEpsilon
+                || (verticalChanged && clampedY == 0 && currentTargetOrigin.y != 0)
+                || (verticalChanged && targetMaxY > 0 && clampedY >= targetMaxY && currentTargetOrigin.y < targetMaxY)
+            guard targetXNeedsUpdate || targetYNeedsUpdate else {
                 return
             }
 
@@ -1179,11 +1199,11 @@ struct SideBySideDiffView: NSViewRepresentable {
             defer { isSyncingScroll = false }
 
             if fromLeft {
-                lastSyncedRightX = clampedX
-                lastSyncedRightY = clampedY
+                if horizontalChanged || lastSyncedRightX == nil { lastSyncedRightX = clampedX }
+                if verticalChanged || lastSyncedRightY == nil { lastSyncedRightY = clampedY }
             } else {
-                lastSyncedLeftX = clampedX
-                lastSyncedLeftY = clampedY
+                if horizontalChanged || lastSyncedLeftX == nil { lastSyncedLeftX = clampedX }
+                if verticalChanged || lastSyncedLeftY == nil { lastSyncedLeftY = clampedY }
             }
 
             targetClip.scroll(to: NSPoint(x: clampedX, y: clampedY))

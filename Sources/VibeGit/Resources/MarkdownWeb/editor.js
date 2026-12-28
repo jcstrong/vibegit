@@ -1,0 +1,1292 @@
+(() => {
+  "use strict";
+
+  const root = document.getElementById("doc-root");
+  const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibegitMarkdown;
+
+  function postToSwift(payload) {
+    if (bridge && typeof bridge.postMessage === "function") {
+      bridge.postMessage(payload);
+    }
+  }
+
+  // ---- Application State ----
+  const state = {
+    version: 0,
+    blocks: [],
+    isEditable: false,
+    repoToken: "",
+    markdownDir: "",
+    allowRemoteImages: true,
+    pointerDown: null,
+    activeEdit: null, // { blockIndex, blockID, startLine, endLine, kind, initialText, prefersTabIndent, shellEl, textareaEl, isComposing, lastCompositionEnd }
+    pendingOpenRequests: new Map(),
+    pendingPasteRequests: new Map(),
+    requestSeq: 0,
+    findQuery: null
+  };
+
+  // ---- Lazy Code Highlighting (IntersectionObserver) ----
+  const highlightObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const pre = entry.target;
+      highlightObserver.unobserve(pre);
+      highlightPreElement(pre);
+    }
+  }, { rootMargin: "300px 0px" });
+
+  function highlightPreElement(pre) {
+    if (!window.hljs || pre.dataset.vgHighlighted === "1") return;
+    const code = pre.querySelector("code");
+    if (!code) return;
+    const langAttr = (pre.getAttribute("lang") || "").trim().toLowerCase();
+    if (langAttr && !code.className.includes("language-")) {
+      code.classList.add("language-" + langAttr);
+    }
+    try {
+      window.hljs.highlightElement(code);
+      pre.dataset.vgHighlighted = "1";
+    } catch (_) {
+      // Unknown language: keep plain code styling
+    }
+  }
+
+  function observeCodeBlocks(container) {
+    const pres = container.querySelectorAll("pre");
+    for (const pre of pres) {
+      if (pre.dataset.vgHighlighted !== "1") {
+        highlightObserver.observe(pre);
+      }
+    }
+  }
+
+  // ---- Relative Path Resolution & GitHub-Strict DOMPurify Configuration ----
+  function resolveRepoRelativePath(rawUrl) {
+    if (!rawUrl) return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.startsWith("#")) return null;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) {
+      return null;
+    }
+
+    // Preserve `#hash` (e.g. #gh-dark-mode-only) and `?query`
+    let pathPart = trimmed;
+    let suffix = "";
+    const hashIdx = pathPart.indexOf("#");
+    if (hashIdx >= 0) {
+      suffix = pathPart.slice(hashIdx);
+      pathPart = pathPart.slice(0, hashIdx);
+    }
+    const queryIdx = pathPart.indexOf("?");
+    if (queryIdx >= 0) {
+      suffix = pathPart.slice(queryIdx) + suffix;
+      pathPart = pathPart.slice(0, queryIdx);
+    }
+
+    const baseParts = pathPart.startsWith("/")
+      ? []
+      : (state.markdownDir ? state.markdownDir.split("/").filter(Boolean) : []);
+    const relParts = pathPart.split("/").filter(Boolean);
+    const out = baseParts.slice();
+
+    for (const seg of relParts) {
+      if (seg === ".") continue;
+      if (seg === "..") {
+        if (out.length === 0) return null;
+        out.pop();
+      } else {
+        out.push(seg);
+      }
+    }
+
+    if (out.length === 0) return null;
+    return {
+      relPath: out.join("/"),
+      suffix
+    };
+  }
+
+  function rewriteImageURL(rawUrl) {
+    if (!rawUrl) return null;
+    const trimmed = rawUrl.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+      return state.allowRemoteImages ? trimmed : "";
+    }
+    if (/^data:image\//i.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith("vibegit-repo://") || trimmed.startsWith("vibegit-app://")) {
+      return trimmed;
+    }
+    const resolved = resolveRepoRelativePath(trimmed);
+    if (!resolved || !state.repoToken) return "";
+    const encoded = resolved.relPath.split("/").map(encodeURIComponent).join("/");
+    return `vibegit-repo://${state.repoToken}/${encoded}${resolved.suffix}`;
+  }
+
+  function rewriteSrcset(rawSrcset) {
+    if (!rawSrcset) return "";
+    return rawSrcset
+      .split(",")
+      .map((entry) => {
+        const parts = entry.trim().split(/\s+/);
+        if (parts.length === 0 || !parts[0]) return "";
+        const rewritten = rewriteImageURL(parts[0]);
+        if (!rewritten) return "";
+        parts[0] = rewritten;
+        return parts.join(" ");
+      })
+      .filter(Boolean)
+      .join(", ");
+  }
+
+  function setupDOMPurify() {
+    if (!window.DOMPurify || window.DOMPurify.__vgConfigured) return;
+    window.DOMPurify.__vgConfigured = true;
+
+    window.DOMPurify.addHook("uponSanitizeElement", (node, data) => {
+      if (!node || node.nodeType !== 1) return;
+      const tag = (data.tagName || "").toLowerCase();
+      if (tag === "input") {
+        const isTaskCheckbox =
+          node.getAttribute("type") === "checkbox" &&
+          node.classList.contains("task-list-item-checkbox");
+        if (!isTaskCheckbox) {
+          node.remove();
+        }
+      }
+    });
+
+    window.DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+      const attr = (data.attrName || "").toLowerCase();
+      const tag = (node.tagName || "").toLowerCase();
+
+      if (attr === "style") {
+        data.keepAttr = false;
+        return;
+      }
+
+      if (attr === "id" || attr === "name") {
+        const val = (data.attrValue || "").trim();
+        if (val && !val.startsWith("user-content-")) {
+          data.attrValue = "user-content-" + val;
+        }
+      }
+
+      if (attr === "src" && (tag === "img" || tag === "source")) {
+        const rewritten = rewriteImageURL(data.attrValue);
+        if (rewritten) {
+          data.attrValue = rewritten;
+        } else {
+          data.keepAttr = false;
+        }
+      }
+
+      if (attr === "srcset" && (tag === "img" || tag === "source")) {
+        const rewritten = rewriteSrcset(data.attrValue);
+        if (rewritten) {
+          data.attrValue = rewritten;
+        } else {
+          data.keepAttr = false;
+        }
+      }
+
+      if (attr === "href" && tag === "a") {
+        const val = (data.attrValue || "").trim();
+        if (/^(javascript|vbscript|data):/i.test(val)) {
+          data.keepAttr = false;
+        }
+      }
+    });
+  }
+
+  function sanitizeBlockHTML(rawHTML) {
+    setupDOMPurify();
+    if (!window.DOMPurify) return rawHTML;
+    return window.DOMPurify.sanitize(rawHTML, {
+      USE_PROFILES: { html: true, svg: true, svgFilters: false },
+      ADD_TAGS: ["details", "summary", "picture", "source", "kbd", "sub", "sup", "section", "input", "svg", "path"],
+      ADD_ATTR: [
+        "align", "width", "height", "open", "colspan", "rowspan", "dir",
+        "data-sourcepos", "data-footnotes", "lang", "media", "srcset",
+        "type", "checked", "disabled", "viewBox", "aria-hidden", "d", "target"
+      ],
+      FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "base", "meta", "link", "textarea", "select", "button"],
+      FORBID_ATTR: ["style", "srcdoc", "formaction"]
+    });
+  }
+
+  // ---- Block Reconciliation (Keyed DOM Patch) ----
+  function captureDetailsOpenStates(container) {
+    const states = [];
+    const details = container.querySelectorAll("details");
+    for (const d of details) {
+      states.push(d.hasAttribute("open"));
+    }
+    return states;
+  }
+
+  function restoreDetailsOpenStates(container, states) {
+    if (!states || states.length === 0) return;
+    const details = container.querySelectorAll("details");
+    for (let i = 0; i < Math.min(details.length, states.length); i++) {
+      if (states[i]) details[i].setAttribute("open", "");
+      else details[i].removeAttribute("open");
+    }
+  }
+
+  function configureCheckboxes(container, editable) {
+    const boxes = container.querySelectorAll("input.task-list-item-checkbox");
+    for (const box of boxes) {
+      if (editable) {
+        box.removeAttribute("disabled");
+      } else {
+        box.setAttribute("disabled", "");
+      }
+    }
+  }
+
+  function createBlockWrapper(block, index) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "vg-block";
+    wrapper.dataset.blockIndex = String(index);
+    wrapper.dataset.blockId = block.blockID;
+    wrapper.dataset.startLine = String(block.startLine);
+    wrapper.dataset.endLine = String(block.endLine);
+    wrapper.dataset.kind = block.kind;
+    wrapper.dataset.htmlHash = block.htmlHash;
+
+    if (state.isEditable) {
+      wrapper.classList.add("vg-editable");
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "vg-edit-trigger";
+      editBtn.title = "点击编辑此块源码";
+      editBtn.textContent = "✎";
+      editBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const curIdx = Number(wrapper.dataset.blockIndex);
+        requestOpenBlockEdit(curIdx, null, null);
+      });
+      wrapper.appendChild(editBtn);
+    }
+
+    applyGitChangeClass(wrapper, block.gitChange);
+
+    const content = document.createElement("div");
+    content.className = "vg-block-content";
+    content.innerHTML = sanitizeBlockHTML(block.html);
+    configureCheckboxes(content, state.isEditable);
+    wrapper.appendChild(content);
+    observeCodeBlocks(content);
+    return wrapper;
+  }
+
+  function applyGitChangeClass(wrapper, gitChange) {
+    wrapper.classList.remove("vg-git-added", "vg-git-modified", "vg-git-deleted");
+    if (gitChange === "added") wrapper.classList.add("vg-git-added");
+    else if (gitChange === "modified") wrapper.classList.add("vg-git-modified");
+    else if (gitChange === "deleted") wrapper.classList.add("vg-git-deleted");
+  }
+
+  function renderEmptyDocumentHint() {
+    root.innerHTML = "";
+    const hint = document.createElement("div");
+    hint.className = "vg-empty-doc-hint";
+    hint.textContent = state.isEditable
+      ? "空白 Markdown 文档 — 点击此处开始写作"
+      : "空白 Markdown 文档";
+    if (state.isEditable) {
+      hint.addEventListener("click", () => {
+        openInlineEditorAtEmptyDoc();
+      });
+    }
+    root.appendChild(hint);
+  }
+
+  window.vgApplyDocument = function (envelope) {
+    state.version = envelope.version;
+    state.isEditable = !!envelope.isEditable;
+    state.repoToken = envelope.repoToken || "";
+    state.markdownDir = envelope.markdownDir || "";
+    state.allowRemoteImages = envelope.allowRemoteImages !== false;
+    applyAppearance(envelope.isDark, envelope.fontSize);
+
+    const newBlocks = Array.isArray(envelope.blocks) ? envelope.blocks : [];
+    const changedSet = new Set(Array.isArray(envelope.changedBlockIDs) ? envelope.changedBlockIDs : []);
+    state.blocks = newBlocks;
+
+    // If user is currently editing a block inside <textarea>, keep the active editor alive
+    // while reconciling all surrounding blocks without disturbing caret or IME composition.
+    const active = state.activeEdit;
+
+    if (newBlocks.length === 0 && !active) {
+      renderEmptyDocumentHint();
+      return;
+    }
+
+    // Remove empty hint if present
+    const emptyHint = root.querySelector(".vg-empty-doc-hint");
+    if (emptyHint) emptyHint.remove();
+
+    const existingNodes = Array.from(root.children).filter((el) => el.classList.contains("vg-block"));
+
+    // Preserve active block's viewport anchor if present
+    let anchorEl = active ? active.wrapperEl : null;
+    let oldAnchorTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
+
+    for (let i = 0; i < newBlocks.length; i++) {
+      const block = newBlocks[i];
+      const existing = existingNodes[i];
+
+      if (active && existing && existing === active.wrapperEl) {
+        // Keep active editor wrapper intact; just sync metadata line numbers
+        existing.dataset.blockIndex = String(i);
+        existing.dataset.blockId = block.blockID;
+        existing.dataset.startLine = String(block.startLine);
+        existing.dataset.endLine = String(block.endLine);
+        active.blockIndex = i;
+        active.startLine = block.startLine;
+        active.endLine = block.endLine;
+        applyGitChangeClass(existing, block.gitChange);
+        continue;
+      }
+
+      if (existing) {
+        existing.dataset.blockIndex = String(i);
+        existing.dataset.blockId = block.blockID;
+        existing.dataset.startLine = String(block.startLine);
+        existing.dataset.endLine = String(block.endLine);
+        existing.dataset.kind = block.kind;
+        applyGitChangeClass(existing, block.gitChange);
+
+        const wantsEditable = state.isEditable;
+        existing.classList.toggle("vg-editable", wantsEditable);
+        const existingBtn = existing.querySelector(":scope > .vg-edit-trigger");
+        if (wantsEditable && !existingBtn) {
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "vg-edit-trigger";
+          editBtn.title = "点击编辑此块源码";
+          editBtn.textContent = "✎";
+          editBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            requestOpenBlockEdit(Number(existing.dataset.blockIndex), null, null);
+          });
+          existing.insertBefore(editBtn, existing.firstChild);
+        } else if (!wantsEditable && existingBtn) {
+          existingBtn.remove();
+        }
+
+        const prevHash = existing.dataset.htmlHash;
+        if (prevHash !== block.htmlHash) {
+          existing.dataset.htmlHash = block.htmlHash;
+          let content = existing.querySelector(":scope > .vg-block-content");
+          if (!content) {
+            content = document.createElement("div");
+            content.className = "vg-block-content";
+            existing.appendChild(content);
+          }
+          const detailStates = captureDetailsOpenStates(content);
+          content.innerHTML = sanitizeBlockHTML(block.html);
+          restoreDetailsOpenStates(content, detailStates);
+          configureCheckboxes(content, wantsEditable);
+          observeCodeBlocks(content);
+        } else {
+          const content = existing.querySelector(":scope > .vg-block-content");
+          if (content) configureCheckboxes(content, wantsEditable);
+        }
+
+        if (changedSet.has(block.blockID)) {
+          existing.classList.remove("vg-ai-changed");
+          void existing.offsetWidth;
+          existing.classList.add("vg-ai-changed");
+        }
+      } else {
+        const created = createBlockWrapper(block, i);
+        if (changedSet.has(block.blockID)) {
+          created.classList.add("vg-ai-changed");
+        }
+        root.appendChild(created);
+      }
+    }
+
+    // Remove excess trailing block wrappers
+    for (let i = existingNodes.length - 1; i >= newBlocks.length; i--) {
+      const node = existingNodes[i];
+      if (active && node === active.wrapperEl) continue;
+      node.remove();
+    }
+
+    if (anchorEl && oldAnchorTop !== null) {
+      const newTop = anchorEl.getBoundingClientRect().top;
+      if (Math.abs(newTop - oldAnchorTop) > 1) {
+        window.scrollBy(0, newTop - oldAnchorTop);
+      }
+    }
+
+    if (state.findQuery && state.findQuery.query) {
+      applyFindHighlights(state.findQuery);
+    }
+  };
+
+  function applyAppearance(isDark, fontSize) {
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+    if (typeof fontSize === "number" && fontSize >= 10 && fontSize <= 28) {
+      document.documentElement.style.setProperty("--vg-doc-font-size", Math.round(fontSize + 2) + "px");
+    }
+  }
+
+  window.vgUpdateAppearance = function (payload) {
+    applyAppearance(payload.isDark, payload.fontSize);
+  };
+
+  window.vgScrollToAnchor = function (payload) {
+    const rawId = payload && payload.anchorID;
+    if (!rawId) return;
+    const target =
+      document.getElementById(rawId) ||
+      document.getElementById("user-content-" + rawId);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
+  window.vgScrollToLine = function (payload) {
+    const line = payload && payload.line;
+    if (!line) return;
+    const blockWrappers = root.querySelectorAll(":scope > .vg-block");
+    for (const w of blockWrappers) {
+      const s = Number(w.dataset.startLine || "0");
+      const e = Number(w.dataset.endLine || "0");
+      if (line >= s && line <= e) {
+        w.scrollIntoView({ behavior: "smooth", block: "center" });
+        w.classList.remove("vg-ai-changed");
+        void w.offsetWidth;
+        w.classList.add("vg-ai-changed");
+        return;
+      }
+    }
+  };
+
+  window.vgRefreshImages = function (payload) {
+    const paths = (payload && payload.paths) || [];
+    if (!paths.length) return;
+    const stamp = Date.now();
+    const imgs = root.querySelectorAll("img");
+    for (const img of imgs) {
+      const src = img.getAttribute("src") || "";
+      if (!src.startsWith("vibegit-repo://")) continue;
+      for (const rel of paths) {
+        const encoded = rel.split("/").map(encodeURIComponent).join("/");
+        if (src.includes("/" + encoded)) {
+          const hashIdx = src.indexOf("#");
+          const hash = hashIdx >= 0 ? src.slice(hashIdx) : "";
+          const base = (hashIdx >= 0 ? src.slice(0, hashIdx) : src).split("?")[0];
+          img.setAttribute("src", `${base}?v=${stamp}${hash}`);
+          break;
+        }
+      }
+    }
+  };
+
+  // ---- Block-Level In-Place <textarea> Editor ----
+  function requestOpenBlockEdit(blockIndex, clickHint, edgeFocus) {
+    if (!state.isEditable) return;
+    if (blockIndex < 0 || blockIndex >= state.blocks.length) return;
+
+    // Commit any currently active block before opening the next one
+    if (state.activeEdit) {
+      if (state.activeEdit.blockIndex === blockIndex) {
+        state.activeEdit.textareaEl.focus();
+        return;
+      }
+      commitActiveBlock(false);
+    }
+
+    const block = state.blocks[blockIndex];
+    const reqID = "open-" + (++state.requestSeq);
+    state.pendingOpenRequests.set(reqID, {
+      blockIndex,
+      blockID: block.blockID,
+      startLine: block.startLine,
+      endLine: block.endLine,
+      kind: block.kind,
+      clickHint,
+      edgeFocus
+    });
+
+    postToSwift({
+      type: "openBlock",
+      requestID: reqID,
+      blockID: block.blockID,
+      startLine: block.startLine,
+      endLine: block.endLine
+    });
+  }
+
+  window.vgResolveOpenBlock = function (payload) {
+    const meta = state.pendingOpenRequests.get(payload.requestID);
+    if (!meta) return;
+    state.pendingOpenRequests.delete(payload.requestID);
+
+    const wrappers = Array.from(root.children).filter((el) => el.classList.contains("vg-block"));
+    const wrapperEl = wrappers[meta.blockIndex];
+    if (!wrapperEl) return;
+
+    mountTextareaEditor(
+      wrapperEl,
+      meta,
+      payload.rawText || "",
+      !!payload.prefersTabIndent
+    );
+  };
+
+  function openInlineEditorAtEmptyDoc() {
+    if (!state.isEditable) return;
+    root.innerHTML = "";
+    const wrapperEl = document.createElement("div");
+    wrapperEl.className = "vg-block vg-editable";
+    wrapperEl.dataset.blockIndex = "0";
+    wrapperEl.dataset.blockId = "b-0-paragraph";
+    wrapperEl.dataset.startLine = "1";
+    wrapperEl.dataset.endLine = "1";
+    wrapperEl.dataset.kind = "paragraph";
+    root.appendChild(wrapperEl);
+
+    mountTextareaEditor(
+      wrapperEl,
+      {
+        blockIndex: 0,
+        blockID: "b-0-paragraph",
+        startLine: 1,
+        endLine: 1,
+        kind: "paragraph",
+        clickHint: null,
+        edgeFocus: "start"
+      },
+      "",
+      false
+    );
+  }
+
+  function autoSizeTextarea(textarea) {
+    textarea.style.height = "auto";
+    textarea.style.height = Math.max(28, textarea.scrollHeight) + "px";
+  }
+
+  function resolveInitialCaretOffset(rawText, startLine, clickHint, edgeFocus) {
+    if (edgeFocus === "start") return 0;
+    if (edgeFocus === "end") return rawText.length;
+    if (!clickHint) return rawText.length;
+
+    const lines = rawText.split("\n");
+    const relLineIdx = Math.max(
+      0,
+      Math.min(lines.length - 1, (clickHint.clickedLine || startLine) - startLine)
+    );
+
+    let lineStartOffset = 0;
+    for (let i = 0; i < relLineIdx; i++) {
+      lineStartOffset += lines[i].length + 1;
+    }
+
+    const lineText = lines[relLineIdx] || "";
+    const snippet = (clickHint.snippet || "").trim();
+    if (snippet.length >= 2) {
+      const idx = lineText.indexOf(snippet);
+      if (idx >= 0) {
+        return lineStartOffset + idx + Math.min(clickHint.snippetAnchorOffset || 0, snippet.length);
+      }
+      // Search nearby lines if cmark sourcepos was slightly broader
+      const globalIdx = rawText.indexOf(snippet, Math.max(0, lineStartOffset - 40));
+      if (globalIdx >= 0) {
+        return globalIdx + Math.min(clickHint.snippetAnchorOffset || 0, snippet.length);
+      }
+    }
+    return lineStartOffset;
+  }
+
+  function mountTextareaEditor(wrapperEl, meta, rawText, prefersTabIndent) {
+    const oldTop = wrapperEl.getBoundingClientRect().top;
+
+    const contentEl = wrapperEl.querySelector(":scope > .vg-block-content");
+    if (contentEl) contentEl.style.display = "none";
+    const triggerEl = wrapperEl.querySelector(":scope > .vg-edit-trigger");
+    if (triggerEl) triggerEl.style.display = "none";
+
+    const shell = document.createElement("div");
+    shell.className = "vg-editor-shell";
+
+    const textarea = document.createElement("textarea");
+    textarea.className = "vg-block-textarea";
+    textarea.spellcheck = false;
+    textarea.autocomplete = "off";
+    textarea.autocapitalize = "off";
+    textarea.value = rawText;
+
+    if (meta.kind.startsWith("heading")) {
+      textarea.classList.add("vg-kind-" + meta.kind);
+    } else if (
+      meta.kind === "codeBlock" ||
+      meta.kind === "table" ||
+      meta.kind === "htmlBlock" ||
+      meta.kind === "htmlGroup" ||
+      meta.kind === "meta"
+    ) {
+      textarea.classList.add("vg-kind-code");
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "vg-editor-footer";
+    const hintSpan = document.createElement("span");
+    hintSpan.textContent = `L${meta.startLine}${meta.endLine > meta.startLine ? "–L" + meta.endLine : ""} · Esc / ⌘↩ 完成 · ⌘S 保存`;
+    const actions = document.createElement("span");
+    actions.className = "vg-editor-footer-actions";
+
+    const sourceBtn = document.createElement("button");
+    sourceBtn.type = "button";
+    sourceBtn.className = "vg-editor-btn";
+    sourceBtn.textContent = "在源码中编辑";
+    sourceBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    sourceBtn.addEventListener("click", () => {
+      const targetLine = state.activeEdit ? state.activeEdit.startLine : meta.startLine;
+      commitActiveBlock(false);
+      postToSwift({ type: "requestSourceMode", line: targetLine });
+    });
+
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "vg-editor-btn";
+    doneBtn.textContent = "完成";
+    doneBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    doneBtn.addEventListener("click", () => {
+      commitActiveBlock(true);
+    });
+
+    actions.appendChild(sourceBtn);
+    actions.appendChild(doneBtn);
+    footer.appendChild(hintSpan);
+    footer.appendChild(actions);
+
+    shell.appendChild(textarea);
+    shell.appendChild(footer);
+    wrapperEl.appendChild(shell);
+
+    autoSizeTextarea(textarea);
+
+    // Anchor viewport top so block swap never jumps vertically
+    const newTop = wrapperEl.getBoundingClientRect().top;
+    if (Math.abs(newTop - oldTop) > 1) {
+      window.scrollBy(0, newTop - oldTop);
+    }
+
+    const editCtx = {
+      blockIndex: meta.blockIndex,
+      blockID: meta.blockID,
+      startLine: meta.startLine,
+      endLine: meta.endLine,
+      kind: meta.kind,
+      initialText: rawText,
+      prefersTabIndent,
+      wrapperEl,
+      contentEl,
+      triggerEl,
+      shellEl: shell,
+      textareaEl: textarea,
+      isComposing: false,
+      lastCompositionEnd: 0,
+      draftTimer: null
+    };
+    state.activeEdit = editCtx;
+
+    // IME composition tracking (protects macOS Pinyin / Sogou / WeChat / Japanese Kana)
+    textarea.addEventListener("compositionstart", () => {
+      editCtx.isComposing = true;
+    });
+    textarea.addEventListener("compositionend", () => {
+      editCtx.isComposing = false;
+      editCtx.lastCompositionEnd = performance.now();
+    });
+
+    textarea.addEventListener("input", () => {
+      autoSizeTextarea(textarea);
+      scheduleDraftSync(editCtx);
+    });
+
+    textarea.addEventListener("keydown", (e) => handleTextareaKeydown(e, editCtx));
+    textarea.addEventListener("paste", (e) => handleTextareaPaste(e, editCtx));
+
+    // Place caret accurately and focus without scrolling
+    const caretOffset = resolveInitialCaretOffset(
+      rawText,
+      meta.startLine,
+      meta.clickHint,
+      meta.edgeFocus
+    );
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(caretOffset, caretOffset);
+  }
+
+  function scheduleDraftSync(editCtx) {
+    if (editCtx.draftTimer) clearTimeout(editCtx.draftTimer);
+    editCtx.draftTimer = setTimeout(() => {
+      editCtx.draftTimer = null;
+      if (state.activeEdit !== editCtx) return;
+      postToSwift({
+        type: "draftChanged",
+        startLine: editCtx.startLine,
+        endLine: editCtx.endLine,
+        text: editCtx.textareaEl.value
+      });
+    }, 150);
+  }
+
+  function isIMEActive(e, editCtx) {
+    if (editCtx.isComposing || e.isComposing || e.keyCode === 229) return true;
+    if (performance.now() - editCtx.lastCompositionEnd < 50) return true;
+    return false;
+  }
+
+  function insertTextAtCaret(textarea, text, replaceStart, replaceEnd) {
+    const start = replaceStart !== undefined ? replaceStart : textarea.selectionStart;
+    const end = replaceEnd !== undefined ? replaceEnd : textarea.selectionEnd;
+    textarea.setSelectionRange(start, end);
+    // Use execCommand('insertText') when supported so native browser Undo stack tracks the edit!
+    const ok = document.execCommand && document.execCommand("insertText", false, text);
+    if (!ok) {
+      const val = textarea.value;
+      textarea.value = val.slice(0, start) + text + val.slice(end);
+      const pos = start + text.length;
+      textarea.setSelectionRange(pos, pos);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    autoSizeTextarea(textarea);
+  }
+
+  function handleTextareaKeydown(e, editCtx) {
+    const ta = editCtx.textareaEl;
+
+    // 1. Always yield to active IME composition!
+    if (isIMEActive(e, editCtx)) return;
+
+    // 2. Cmd+S -> commit draft and save in Swift
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      commitActiveBlock(false);
+      postToSwift({ type: "requestSave" });
+      return;
+    }
+
+    // 3. Cmd+F -> open VibeGit floating find bar
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      postToSwift({ type: "requestFind" });
+      return;
+    }
+
+    // 4. Two-level Cmd+Z / Cmd+Shift+Z:
+    //    If textarea has no local edits yet, escalate to Swift document-level undo/redo stack.
+    if (e.metaKey && e.key.toLowerCase() === "z") {
+      if (ta.value === editCtx.initialText) {
+        e.preventDefault();
+        commitActiveBlock(false);
+        postToSwift({ type: e.shiftKey ? "requestDocRedo" : "requestDocUndo" });
+      }
+      return;
+    }
+
+    // 5. Esc or Cmd+Enter -> commit & return to rendered view
+    if (e.key === "Escape" || ((e.metaKey || e.ctrlKey) && e.key === "Enter")) {
+      e.preventDefault();
+      commitActiveBlock(true);
+      return;
+    }
+
+    // 6. Boundary ArrowUp / ArrowDown -> seamless cross-block keyboard navigation
+    if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.altKey) {
+      const beforeCaret = ta.value.slice(0, ta.selectionStart);
+      if (!beforeCaret.includes("\n") && editCtx.blockIndex > 0) {
+        e.preventDefault();
+        const prevIndex = editCtx.blockIndex - 1;
+        commitActiveBlock(false);
+        requestOpenBlockEdit(prevIndex, null, "end");
+        return;
+      }
+    }
+
+    if (e.key === "ArrowDown" && !e.shiftKey && !e.metaKey && !e.altKey) {
+      const afterCaret = ta.value.slice(ta.selectionEnd);
+      if (!afterCaret.includes("\n") && editCtx.blockIndex + 1 < state.blocks.length) {
+        e.preventDefault();
+        const nextIndex = editCtx.blockIndex + 1;
+        commitActiveBlock(false);
+        requestOpenBlockEdit(nextIndex, null, "start");
+        return;
+      }
+    }
+
+    // 7. Faithful Tab / Shift+Tab
+    if (e.key === "Tab") {
+      e.preventDefault();
+      handleFaithfulTab(e.shiftKey, editCtx);
+      return;
+    }
+
+    // 8. Faithful Enter (verbatim leading whitespace copy + GFM list/blockquote continuation)
+    if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (handleFaithfulEnter(editCtx)) {
+        e.preventDefault();
+      }
+    }
+  }
+
+  function handleFaithfulTab(isShift, editCtx) {
+    const ta = editCtx.textareaEl;
+    const val = ta.value;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+
+    // Inside GFM table block: Tab jumps to next pipe cell without reformatting any spaces!
+    if (editCtx.kind === "table" && selStart === selEnd) {
+      if (!isShift) {
+        const nextPipe = val.indexOf("|", selStart);
+        if (nextPipe >= 0 && nextPipe + 1 < val.length) {
+          let target = nextPipe + 1;
+          while (target < val.length && val[target] === " ") target++;
+          ta.setSelectionRange(target, target);
+          return;
+        }
+      } else {
+        const prevPipe = val.lastIndexOf("|", Math.max(0, selStart - 2));
+        if (prevPipe >= 0) {
+          let target = prevPipe + 1;
+          while (target < val.length && val[target] === " ") target++;
+          ta.setSelectionRange(target, target);
+          return;
+        }
+      }
+    }
+
+    const indentToken = (editCtx.kind === "codeBlock" || editCtx.prefersTabIndent) ? "\t" : "  ";
+
+    if (!isShift && selStart === selEnd) {
+      // Check if cursor is on a list line -> indent line start cleanly
+      const lineStart = val.lastIndexOf("\n", selStart - 1) + 1;
+      const linePrefix = val.slice(lineStart, selStart);
+      if (editCtx.kind === "list" && /^[ \t]*([-*+]|\d+[.)])\s/.test(val.slice(lineStart))) {
+        insertTextAtCaret(ta, indentToken, lineStart, lineStart);
+        const newPos = selStart + indentToken.length;
+        ta.setSelectionRange(newPos, newPos);
+        return;
+      }
+      if (editCtx.kind === "codeBlock" || editCtx.prefersTabIndent || linePrefix.includes("\t")) {
+        insertTextAtCaret(ta, "\t");
+      } else {
+        insertTextAtCaret(ta, indentToken);
+      }
+      return;
+    }
+
+    // Shift+Tab: remove one leading tab or up to 2 spaces on current line
+    if (isShift) {
+      const lineStart = val.lastIndexOf("\n", selStart - 1) + 1;
+      if (val[lineStart] === "\t") {
+        insertTextAtCaret(ta, "", lineStart, lineStart + 1);
+      } else if (val.slice(lineStart, lineStart + 2) === "  ") {
+        insertTextAtCaret(ta, "", lineStart, lineStart + 2);
+      } else if (val[lineStart] === " ") {
+        insertTextAtCaret(ta, "", lineStart, lineStart + 1);
+      }
+    }
+  }
+
+  function handleFaithfulEnter(editCtx) {
+    const ta = editCtx.textareaEl;
+    const val = ta.value;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+    if (selStart !== selEnd) return false;
+
+    const lineStart = val.lastIndexOf("\n", selStart - 1) + 1;
+    const currentLine = val.slice(lineStart, selStart);
+    const leadingMatch = currentLine.match(/^([ \t]*)/);
+    const leadingWS = leadingMatch ? leadingMatch[1] : "";
+
+    // Inside fenced code block, table, HTML, or meta: ONLY copy verbatim leading whitespace (never convert \t!)
+    if (
+      editCtx.kind === "codeBlock" ||
+      editCtx.kind === "table" ||
+      editCtx.kind === "htmlBlock" ||
+      editCtx.kind === "htmlGroup" ||
+      editCtx.kind === "meta"
+    ) {
+      if (leadingWS.length > 0) {
+        insertTextAtCaret(ta, "\n" + leadingWS);
+        return true;
+      }
+      return false;
+    }
+
+    // Task list continuation: `- [ ] ` / `- [x] `
+    const taskMatch = currentLine.match(/^([ \t]*)([-*+]|(\d+)([.)]))([ \t]+)\[[ xX]\]([ \t]+)(.*)$/);
+    if (taskMatch) {
+      const [, ws, marker, numStr, numDelim, sp1, sp2, rest] = taskMatch;
+      if (rest.trim() === "") {
+        // Empty task item -> clear marker to exit list cleanly
+        insertTextAtCaret(ta, "", lineStart, selStart);
+        return true;
+      }
+      const nextMarker = numStr ? `${Number(numStr) + 1}${numDelim}` : marker;
+      insertTextAtCaret(ta, `\n${ws}${nextMarker}${sp1}[ ]${sp2}`);
+      return true;
+    }
+
+    // Bullet / ordered list continuation
+    const listMatch = currentLine.match(/^([ \t]*)([-*+]|(\d+)([.)]))([ \t]+)(.*)$/);
+    if (listMatch) {
+      const [, ws, marker, numStr, numDelim, sp, rest] = listMatch;
+      if (rest.trim() === "") {
+        insertTextAtCaret(ta, "", lineStart, selStart);
+        return true;
+      }
+      const nextMarker = numStr ? `${Number(numStr) + 1}${numDelim}` : marker;
+      insertTextAtCaret(ta, `\n${ws}${nextMarker}${sp}`);
+      return true;
+    }
+
+    // Blockquote continuation
+    const quoteMatch = currentLine.match(/^([ \t]*(?:>[ \t]*)+)(.*)$/);
+    if (quoteMatch) {
+      const [, prefix, rest] = quoteMatch;
+      if (rest.trim() === "") {
+        insertTextAtCaret(ta, "", lineStart, selStart);
+        return true;
+      }
+      insertTextAtCaret(ta, "\n" + prefix);
+      return true;
+    }
+
+    if (leadingWS.length > 0) {
+      insertTextAtCaret(ta, "\n" + leadingWS);
+      return true;
+    }
+    return false;
+  }
+
+  function handleTextareaPaste(e, editCtx) {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (!file) continue;
+        e.preventDefault();
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || "");
+          const commaIdx = dataUrl.indexOf(",");
+          if (commaIdx < 0) return;
+          const base64 = dataUrl.slice(commaIdx + 1);
+          const reqID = "paste-" + (++state.requestSeq);
+          state.pendingPasteRequests.set(reqID, editCtx);
+          postToSwift({
+            type: "pasteImage",
+            requestID: reqID,
+            base64,
+            mimeType: item.type
+          });
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+    }
+  }
+
+  window.vgResolvePasteImage = function (payload) {
+    const editCtx = state.pendingPasteRequests.get(payload.requestID);
+    state.pendingPasteRequests.delete(payload.requestID);
+    if (!editCtx || state.activeEdit !== editCtx) return;
+    if (payload.markdownPath) {
+      insertTextAtCaret(editCtx.textareaEl, `![](${payload.markdownPath})`);
+      scheduleDraftSync(editCtx);
+    }
+  };
+
+  function commitActiveBlock(restoreViewportAnchor) {
+    const editCtx = state.activeEdit;
+    if (!editCtx) return;
+    if (editCtx.draftTimer) {
+      clearTimeout(editCtx.draftTimer);
+      editCtx.draftTimer = null;
+    }
+
+    const oldTop = restoreViewportAnchor ? editCtx.wrapperEl.getBoundingClientRect().top : null;
+    const newText = editCtx.textareaEl.value;
+    const changed = newText !== editCtx.initialText;
+
+    // Tear down editor UI first
+    editCtx.shellEl.remove();
+    if (editCtx.contentEl) editCtx.contentEl.style.display = "";
+    if (editCtx.triggerEl) editCtx.triggerEl.style.display = "";
+    state.activeEdit = null;
+
+    if (changed) {
+      postToSwift({
+        type: "commitBlock",
+        blockID: editCtx.blockID,
+        startLine: editCtx.startLine,
+        endLine: editCtx.endLine,
+        text: newText
+      });
+    } else if (oldTop !== null) {
+      const newTop = editCtx.wrapperEl.getBoundingClientRect().top;
+      if (Math.abs(newTop - oldTop) > 1) {
+        window.scrollBy(0, newTop - oldTop);
+      }
+    }
+  }
+
+  window.vgCommitActiveBlock = function () {
+    commitActiveBlock(false);
+  };
+
+  // ---- Click Routing (Drag-Safe, Interactive Elements Safe) ----
+  function extractClickHint(ev, fallbackLine) {
+    let clickedLine = fallbackLine;
+    const posNode = ev.target && ev.target.closest ? ev.target.closest("[data-sourcepos]") : null;
+    if (posNode) {
+      const sp = posNode.getAttribute("data-sourcepos") || "";
+      const m = sp.match(/^(\d+):/);
+      if (m) clickedLine = Number(m[1]);
+    }
+
+    let snippet = "";
+    let snippetAnchorOffset = 0;
+    if (document.caretRangeFromPoint) {
+      const range = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+      if (range && range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
+        const text = range.startContainer.textContent || "";
+        const off = range.startOffset;
+        const start = Math.max(0, off - 4);
+        const end = Math.min(text.length, off + 6);
+        snippet = text.slice(start, end);
+        snippetAnchorOffset = off - start;
+      }
+    }
+    return { clickedLine, snippet, snippetAnchorOffset };
+  }
+
+  root.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    state.pointerDown = { x: ev.clientX, y: ev.clientY };
+  });
+
+  root.addEventListener("mouseup", (ev) => {
+    if (ev.button !== 0 || !state.pointerDown) return;
+    const dx = Math.abs(ev.clientX - state.pointerDown.x);
+    const dy = Math.abs(ev.clientY - state.pointerDown.y);
+    state.pointerDown = null;
+
+    // Ignore drag-selections completely (zero flicker!)
+    if (dx >= 4 || dy >= 4) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+
+    // Ignore clicks inside active editor shell
+    if (ev.target.closest && ev.target.closest(".vg-editor-shell")) return;
+
+    // Clicking outside active editor commits it
+    if (state.activeEdit && (!ev.target.closest || ev.target.closest(".vg-block") !== state.activeEdit.wrapperEl)) {
+      commitActiveBlock(true);
+    }
+
+    // Check task checkbox toggle
+    const checkbox = ev.target.closest && ev.target.closest("input.task-list-item-checkbox");
+    if (checkbox) {
+      return; // handled by `change` event below
+    }
+
+    // Check interactive elements that must NOT trigger raw source editing
+    if (ev.target.closest && ev.target.closest("a, summary, img, .vg-edit-trigger")) {
+      return;
+    }
+
+    if (!state.isEditable) return;
+    const wrapper = ev.target.closest && ev.target.closest(".vg-block");
+    if (!wrapper) return;
+
+    const blockIndex = Number(wrapper.dataset.blockIndex);
+    const startLine = Number(wrapper.dataset.startLine || "1");
+    const hint = extractClickHint(ev, startLine);
+    requestOpenBlockEdit(blockIndex, hint, null);
+  });
+
+  // Task checkbox click -> byte-faithful toggle on exact source line
+  root.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (!target || !target.classList || !target.classList.contains("task-list-item-checkbox")) return;
+    if (!state.isEditable) {
+      ev.preventDefault();
+      return;
+    }
+    const li = target.closest("[data-sourcepos]");
+    const wrapper = target.closest(".vg-block");
+    let line = wrapper ? Number(wrapper.dataset.startLine || "0") : 0;
+    if (li) {
+      const m = (li.getAttribute("data-sourcepos") || "").match(/^(\d+):/);
+      if (m) line = Number(m[1]);
+    }
+    if (line > 0) {
+      postToSwift({ type: "toggleTask", line });
+    }
+  });
+
+  // Link routing: #anchor, relative repo files, external http(s)/mailto
+  root.addEventListener("click", (ev) => {
+    const link = ev.target.closest && ev.target.closest("a[href]");
+    if (!link) return;
+    const href = (link.getAttribute("href") || "").trim();
+    if (!href) return;
+    ev.preventDefault();
+
+    if (href.startsWith("#")) {
+      const targetId = decodeURIComponent(href.slice(1));
+      window.vgScrollToAnchor({ anchorID: targetId });
+      return;
+    }
+
+    if (/^(https?:|mailto:)/i.test(href)) {
+      postToSwift({ type: "openExternalLink", url: href });
+      return;
+    }
+
+    const resolved = resolveRepoRelativePath(href);
+    if (resolved) {
+      const hashIdx = resolved.suffix.indexOf("#");
+      const anchor = hashIdx >= 0 ? decodeURIComponent(resolved.suffix.slice(hashIdx + 1)) : null;
+      postToSwift({
+        type: "openRepoLink",
+        relativePath: resolved.relPath,
+        anchor
+      });
+    }
+  });
+
+  // Global document-level keyboard shortcuts when previewing (no active textarea)
+  document.addEventListener("keydown", (e) => {
+    if (state.activeEdit) return;
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      postToSwift({ type: "requestSave" });
+    } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      postToSwift({ type: "requestFind" });
+    } else if (e.metaKey && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      postToSwift({ type: e.shiftKey ? "requestDocRedo" : "requestDocUndo" });
+    }
+  });
+
+  // ---- In-File Find Highlighting (Integrated with VibeGit InFileFindBarView) ----
+  function clearFindHighlights() {
+    const marks = root.querySelectorAll("mark.vg-find-hit");
+    for (const mark of marks) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+      parent.normalize();
+    }
+  }
+
+  function buildFindRegex(q) {
+    if (!q || !q.query) return null;
+    try {
+      let pattern = q.isRegex
+        ? q.query
+        : q.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (q.wholeWord) {
+        pattern = `\\b(?:${pattern})\\b`;
+      }
+      return new RegExp(pattern, q.caseSensitive ? "g" : "gi");
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function applyFindHighlights(q) {
+    clearFindHighlights();
+    state.findQuery = q;
+    const regex = buildFindRegex(q);
+    if (!regex) {
+      postToSwift({ type: "findMatches", total: 0, activeIndex: 0 });
+      return;
+    }
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (!p || p.closest(".vg-editor-shell, .vg-edit-trigger")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+
+    const textNodes = [];
+    while (walker.nextNode()) {
+      textNodes.push(walker.currentNode);
+    }
+
+    const allMarks = [];
+    for (const textNode of textNodes) {
+      const text = textNode.nodeValue;
+      regex.lastIndex = 0;
+      let match;
+      let lastIdx = 0;
+      let frag = null;
+
+      while ((match = regex.exec(text)) !== null) {
+        if (match[0].length === 0) {
+          regex.lastIndex++;
+          continue;
+        }
+        if (!frag) frag = document.createDocumentFragment();
+        if (match.index > lastIdx) {
+          frag.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+        }
+        const mark = document.createElement("mark");
+        mark.className = "vg-find-hit";
+        mark.textContent = match[0];
+        frag.appendChild(mark);
+        allMarks.push(mark);
+        lastIdx = match.index + match[0].length;
+      }
+
+      if (frag) {
+        if (lastIdx < text.length) {
+          frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+        }
+        textNode.parentNode.replaceChild(frag, textNode);
+      }
+    }
+
+    const total = allMarks.length;
+    const activeIndex = total > 0 ? ((q.activeIndex % total) + total) % total : 0;
+    if (total > 0) {
+      const activeEl = allMarks[activeIndex];
+      activeEl.classList.add("vg-find-active");
+      activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    postToSwift({ type: "findMatches", total, activeIndex });
+  }
+
+  window.vgApplyFind = function (payload) {
+    applyFindHighlights(payload);
+  };
+
+  // Signal readiness to Swift host
+  postToSwift({ type: "ready" });
+})();

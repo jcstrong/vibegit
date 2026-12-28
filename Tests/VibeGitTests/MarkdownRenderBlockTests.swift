@@ -1,0 +1,270 @@
+import Foundation
+import Testing
+@testable import VibeGit
+@testable import VibeGitCore
+
+@Suite("MarkdownRenderService GFM & Block Partitioning Tests")
+struct MarkdownRenderBlockTests {
+    @Test("Guarantees full-line coverage invariant across complex GitHub README constructs")
+    func fullCoverageInvariantOnComplexReadme() {
+        let readme = """
+        <div align="center">
+
+        # :rocket: VibeGit
+
+        ![Build][build-badge]
+
+        </div>
+
+        > [!IMPORTANT]
+        > Keep every byte **intact**!
+
+        ## Features
+
+        - [x] 中文已完成任务
+        - [ ] 未完成任务
+
+        | Feature | Status | Link |
+        | :---: | :---: | --- |
+        | GFM Tables | :white_check_mark: | [Docs](docs/guide.md) |
+
+        ```makefile
+        build:
+        \tswift build
+        ```
+
+        <details>
+        <summary>Details</summary>
+
+        Inside details block.
+
+        </details>
+
+        <!-- standalone comment -->
+
+        [build-badge]: https://img.shields.io/badge/build-passing-brightgreen
+        """
+
+        let file = FaithfulTextFile.parseUTF8(data: Data(readme.utf8))!
+        let doc = MarkdownRenderService.render(file: file, version: 1)
+
+        // Verify non-overlapping, sorted blocks AND every non-blank line is covered by exactly one block!
+        var coveredLines = Set<Int>()
+        var prevEnd = 0
+        for block in doc.blocks {
+            #expect(block.startLine >= 1)
+            #expect(block.endLine >= block.startLine)
+            #expect(block.endLine <= file.lines.count)
+            #expect(block.startLine > prevEnd)
+            prevEnd = block.endLine
+            for l in block.startLine...block.endLine {
+                #expect(!coveredLines.contains(l))
+                coveredLines.insert(l)
+            }
+        }
+
+        for lineNum in 1...file.lines.count {
+            let trimmed = file.lines[lineNum - 1].text.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                #expect(coveredLines.contains(lineNum), "Non-blank line \(lineNum) must be covered: \(trimmed)")
+            }
+        }
+
+        // Verify specific GitHub constructs rendered accurately
+        #expect(doc.blocks.first?.kind == .htmlGroup)
+        #expect(doc.blocks.first?.html.contains("🚀") == true)
+        #expect(doc.blocks.first?.html.contains("https://img.shields.io/badge/build-passing-brightgreen") == true)
+
+        #expect(doc.blocks.contains { $0.kind == .alert && $0.html.contains("markdown-alert-important") })
+        #expect(doc.blocks.contains { $0.kind == .table && $0.html.contains("docs/guide.md") })
+        #expect(doc.blocks.contains { $0.kind == .meta && $0.html.contains("引用链接定义") })
+        #expect(doc.headings.contains { $0.text == "Features" && $0.anchorID == "user-content-features" })
+    }
+
+    @Test("EOF safety valve prevents unclosed HTML tag from swallowing the rest of the document")
+    func unclosedHTMLSafetyValve() {
+        let md = """
+        <div class="broken-unclosed">
+
+        Paragraph 1 after unclosed div.
+
+        ## Heading 2
+        """
+        let file = FaithfulTextFile.parseUTF8(data: Data(md.utf8))!
+        let doc = MarkdownRenderService.render(file: file)
+
+        // Must NOT merge everything into 1 giant htmlGroup block
+        #expect(doc.blocks.count >= 3)
+        #expect(doc.blocks.contains { $0.kind == .heading2 })
+    }
+
+    @Test("Rendered htmlHash invalidates referencing paragraph when bottom link definition changes")
+    func htmlHashDetectsCrossBlockReferenceUpdate() {
+        let v1 = """
+        See [project][ref] here.
+
+        [ref]: https://example.com/v1
+        """
+        let v2 = """
+        See [project][ref] here.
+
+        [ref]: https://example.com/v2
+        """
+
+        let doc1 = MarkdownRenderService.render(file: FaithfulTextFile.parseUTF8(data: Data(v1.utf8))!)
+        let doc2 = MarkdownRenderService.render(file: FaithfulTextFile.parseUTF8(data: Data(v2.utf8))!)
+
+        // Paragraph source lines are identical, yet rendered HTML changed -> htmlHash MUST differ!
+        #expect(doc1.blocks[0].html.contains("https://example.com/v1"))
+        #expect(doc2.blocks[0].html.contains("https://example.com/v2"))
+        #expect(doc1.blocks[0].htmlHash != doc2.blocks[0].htmlHash)
+    }
+
+    @Test("Emoji shortcodes inside code spans and fenced code blocks are never replaced")
+    func emojiSkipsCodeNodes() {
+        let md = """
+        Hello :rocket: and `:rocket:`!
+
+        ```swift
+        let icon = ":rocket:"
+        ```
+        """
+        let doc = MarkdownRenderService.render(file: FaithfulTextFile.parseUTF8(data: Data(md.utf8))!)
+        #expect(doc.blocks[0].html.contains("Hello 🚀"))
+        #expect(doc.blocks[0].html.contains("<code>:rocket:</code>"))
+        #expect(doc.blocks[1].html.contains("&quot;:rocket:&quot;"))
+    }
+
+    @Test("MarkdownRepoSchemeHandler blocks path traversal, .git access, non-images, and outside symlinks")
+    @MainActor
+    func repoSchemePathJailSecurity() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-md-jail-\(UUID().uuidString)", isDirectory: true)
+        let repoDir = tmpRoot.appendingPathComponent("repo", isDirectory: true)
+        let docsDir = repoDir.appendingPathComponent("docs", isDirectory: true)
+        let gitDir = repoDir.appendingPathComponent(".git", isDirectory: true)
+        let outsideImg = tmpRoot.appendingPathComponent("secret.png")
+
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let validImg = docsDir.appendingPathComponent("logo.png")
+        let nonImage = docsDir.appendingPathComponent("evil.html")
+        let gitImg = gitDir.appendingPathComponent("leak.png")
+        let escapeSymlink = docsDir.appendingPathComponent("escape.png")
+
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: validImg)
+        try Data("<script>alert(1)</script>".utf8).write(to: nonImage)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: gitImg)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: outsideImg)
+        try FileManager.default.createSymbolicLink(at: escapeSymlink, withDestinationURL: outsideImg)
+
+        // Valid image inside repo
+        let ok = MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: "docs/logo.png")
+        #expect(ok != nil)
+        #expect(ok?.mimeType == "image/png")
+
+        // Blocked: traversal, .git/, non-image, symlink escaping repo root
+        #expect(MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: "../secret.png") == nil)
+        #expect(MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: "docs/../../secret.png") == nil)
+        #expect(MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: ".git/leak.png") == nil)
+        #expect(MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: "docs/evil.html") == nil)
+        #expect(MarkdownRepoSchemeHandler.safeLocalImageURL(repoRoot: repoDir.path, relativePath: "docs/escape.png") == nil)
+    }
+
+    @Test("MarkdownResourceLocator resolves all bundled static MarkdownWeb assets")
+    func locatesAllBundledStaticWebAssets() {
+        let required = [
+            "index.html",
+            "github-markdown.css",
+            "editor.css",
+            "purify.min.js",
+            "highlight.min.js",
+            "editor.js"
+        ]
+        for fileName in required {
+            let loaded = MarkdownResourceLocator.loadAppAsset(named: fileName)
+            #expect(loaded != nil, "Missing MarkdownWeb asset: \(fileName)")
+            #expect((loaded?.data.count ?? 0) > 0)
+        }
+        // Reject non-allowlisted arbitrary file
+        #expect(MarkdownResourceLocator.loadAppAsset(named: "../Info.plist") == nil)
+    }
+
+    @Test("Non-overlapping external AI Agent edits rebase cleanly while overlapping edits signal conflict")
+    func nonOverlappingRebaseAndConflictDetection() {
+        let baseData = Data("# Title\r\n\r\nIntro paragraph.\r\n\r\n## Section 2\r\n\r\nFooter text.\r\n".utf8)
+        let base = FaithfulTextFile.parseUTF8(data: baseData)!
+
+        // User edits Intro (line 3); AI Agent concurrently edits Footer (line 7) -> MUST merge cleanly!
+        let localEdited = base.applyingBlockPatch(startLine: 3, endLine: 3, newLines: ["Intro edited by human."]).normalizedText
+        let agentEdited = base.applyingBlockPatch(startLine: 7, endLine: 7, newLines: ["Footer updated by AI Agent."])
+
+        let rebased = AppState.tryNonOverlappingRebase(
+            base: base,
+            localNormalizedText: localEdited,
+            theirs: agentEdited
+        )
+        #expect(rebased != nil)
+        #expect(rebased?.lines[2].text == "Intro edited by human.")
+        #expect(rebased?.lines[6].text == "Footer updated by AI Agent.")
+        #expect(rebased?.lines[2].eol == .crlf)
+        #expect(rebased?.lines[6].eol == .crlf)
+
+        // Both human and AI edit line 3 -> MUST return nil to trigger conflict banner!
+        let agentConflict = base.applyingBlockPatch(startLine: 3, endLine: 3, newLines: ["Intro rewritten by AI."])
+        let conflictResult = AppState.tryNonOverlappingRebase(
+            base: base,
+            localNormalizedText: localEdited,
+            theirs: agentConflict
+        )
+        #expect(conflictResult == nil)
+    }
+
+    @Test("MarkdownDocumentSession commits block edits, detects Makefile/Go tab indentation, and supports undo/redo")
+    @MainActor
+    func documentSessionBlockCommitTabDetectionAndUndoRedo() {
+        let md = """
+        # Demo
+
+        ```makefile
+        all:
+        \tswift test
+        ```
+
+        - [ ] Todo item
+        """
+        let base = FaithfulTextFile.parseUTF8(data: Data(md.utf8))!
+        let session = MarkdownDocumentSession()
+        let (doc, _) = session.synchronize(
+            relativePath: "README.md",
+            normalizedText: base.normalizedText,
+            baseFaithfulFile: base,
+            gitChangedLines: [:],
+            resetHistory: true
+        )
+
+        #expect(doc.blocks.count == 3)
+        let codePayload = session.rawBlockPayload(startLine: doc.blocks[1].startLine, endLine: doc.blocks[1].endLine)
+        #expect(codePayload.prefersTabIndent == true)
+        #expect(codePayload.rawText.contains("\tswift test"))
+
+        let (afterEdit, _) = session.commitBlockPatch(startLine: 1, endLine: 1, newText: "# Demo Updated")
+        #expect(afterEdit.lines[0].text == "# Demo Updated")
+        #expect(session.canUndo == true)
+
+        let toggled = session.toggleTaskCheckbox(atLine: 8)
+        #expect(toggled?.faithful.lines[7].text == "- [x] Todo item")
+
+        let undone1 = session.undo()
+        #expect(undone1?.faithful.lines[7].text == "- [ ] Todo item")
+
+        let undone2 = session.undo()
+        #expect(undone2?.faithful.lines[0].text == "# Demo")
+        #expect(session.canRedo == true)
+
+        let redone = session.redo()
+        #expect(redone?.faithful.lines[0].text == "# Demo Updated")
+    }
+}

@@ -324,6 +324,7 @@ struct CommitDetail: Identifiable, Hashable, Sendable {
 }
 
 enum DiffDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    case rendered
     case sideBySide
     case unified
     case sourceOnly
@@ -332,6 +333,7 @@ enum DiffDisplayMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .rendered: return "预览"
         case .sideBySide: return "双排"
         case .unified: return "单栏"
         case .sourceOnly: return "源码"
@@ -340,10 +342,23 @@ enum DiffDisplayMode: String, CaseIterable, Identifiable, Sendable {
 
     var systemImage: String {
         switch self {
+        case .rendered: return "doc.richtext"
         case .sideBySide: return "rectangle.split.2x1"
         case .unified: return "text.alignleft"
         case .sourceOnly: return "doc.plaintext"
         }
+    }
+
+    static var standardModes: [DiffDisplayMode] {
+        [.sideBySide, .unified, .sourceOnly]
+    }
+
+    static func availableModes(for filePath: String, isSourceTab: Bool) -> [DiffDisplayMode] {
+        let isMarkdown = FileTypeIcon.descriptor(for: filePath).language == .markdown
+        if isSourceTab {
+            return isMarkdown ? [.rendered, .sourceOnly] : [.sourceOnly]
+        }
+        return isMarkdown ? [.rendered, .sideBySide, .unified, .sourceOnly] : standardModes
     }
 }
 
@@ -462,6 +477,8 @@ struct DiffSideResult: Sendable, Equatable {
     let isTruncatedPreview: Bool
     let fileSizeBytes: Int
     let detectedEncodingName: String?
+    /// Byte-faithful UTF-8 snapshot of the working tree file (BOM + per-line EOLs + disk SHA-256).
+    let workingFaithfulFile: FaithfulTextFile?
 
     var isNonUTF8: Bool {
         detectedEncodingName != nil
@@ -501,7 +518,8 @@ struct DiffSideResult: Sendable, Equatable {
         guardReason: DiffGuardReason? = nil,
         isTruncatedPreview: Bool = false,
         fileSizeBytes: Int = 0,
-        detectedEncodingName: String? = nil
+        detectedEncodingName: String? = nil,
+        workingFaithfulFile: FaithfulTextFile? = nil
     ) {
         self.leftContent = leftContent
         self.rightContent = rightContent
@@ -516,6 +534,26 @@ struct DiffSideResult: Sendable, Equatable {
         self.isTruncatedPreview = isTruncatedPreview
         self.fileSizeBytes = fileSizeBytes
         self.detectedEncodingName = detectedEncodingName
+        self.workingFaithfulFile = workingFaithfulFile
+    }
+
+    func updatingWorkingFile(_ faithful: FaithfulTextFile) -> DiffSideResult {
+        DiffSideResult(
+            leftContent: leftContent,
+            rightContent: faithful.normalizedText,
+            leftHighlights: leftHighlights,
+            rightHighlights: rightHighlights,
+            leftInlineRanges: leftInlineRanges,
+            rightInlineRanges: rightInlineRanges,
+            sideLines: sideLines,
+            hunks: hunks,
+            unifiedDiff: unifiedDiff,
+            guardReason: guardReason,
+            isTruncatedPreview: isTruncatedPreview,
+            fileSizeBytes: faithful.serialize().count,
+            detectedEncodingName: detectedEncodingName,
+            workingFaithfulFile: faithful
+        )
     }
 
     static func largeOrBinary(reason: DiffGuardReason, fileSizeBytes: Int) -> DiffSideResult {

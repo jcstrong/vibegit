@@ -21,6 +21,7 @@ struct AppSettingsView: View {
     @State private var doubleClickExternal: Bool = false
     @State private var editorFontSize: Double = Double(XcodeTheme.defaultCodeFontSize)
     @State private var showPerfMetrics: Bool = true
+    @State private var markdownAllowRemoteImages: Bool = true
 
     // Agent Sessions states
     @State private var sessionSettings: AgentSessionSettings = AgentSessionSettings()
@@ -166,6 +167,13 @@ struct AppSettingsView: View {
                 .foregroundStyle(.secondary)
 
                 Toggle("顶栏显示性能探针（内存 / Status / Log）", isOn: $showPerfMetrics)
+            }
+
+            Section("Markdown 预览与编辑") {
+                Toggle("允许加载远程 HTTPS 图片（GitHub 徽章与外链插图）", isOn: $markdownAllowRemoteImages)
+                Text("关闭后仅加载仓库内相对路径图片，可防止 README 外链追踪像素。")
+                    .font(XcodeTheme.sidebarSecondary)
+                    .foregroundStyle(.secondary)
             }
 
             Section("外部编辑器") {
@@ -638,6 +646,7 @@ struct AppSettingsView: View {
         doubleClickExternal = appState.doubleClickOpensExternal
         editorFontSize = Double(appState.editorFontSize)
         showPerfMetrics = appState.showPerfMetrics
+        markdownAllowRemoteImages = appState.markdownAllowRemoteImages
         sessionSettings = appState.agentSessionSettings
     }
 
@@ -658,6 +667,7 @@ struct AppSettingsView: View {
         )
         appState.setEditorFontSize(CGFloat(editorFontSize))
         appState.setShowPerfMetrics(showPerfMetrics)
+        appState.setMarkdownAllowRemoteImages(markdownAllowRemoteImages)
         dismiss()
     }
 }

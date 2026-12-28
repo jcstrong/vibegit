@@ -14,28 +14,38 @@ final class FileWatcherService {
 
     nonisolated(unsafe) private var stream: FSEventStreamRef?
     private var watchedPath: String?
+    private var resolvedWatchedPath: String?
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
     nonisolated(unsafe) private var remotePollTask: Task<Void, Never>?
     private var pendingGitMetaChange = false
     private var pendingChangedPaths = Set<String>()
+    private var pendingDidOverflowPaths = false
     private var onChange: ((ChangeScope) -> Void)?
     private var onPathsChanged: (([String]) -> Void)?
+    private var onPathsBatchChanged: (([String], Bool) -> Void)?
     private let queue = DispatchQueue(label: "com.vibegit.fsevents", qos: .utility)
 
     func watch(
         path: String,
         onChange: @escaping (ChangeScope) -> Void,
-        onPathsChanged: (([String]) -> Void)? = nil
+        onPathsChanged: (([String]) -> Void)? = nil,
+        onPathsBatchChanged: (([String], Bool) -> Void)? = nil
     ) {
         if watchedPath == path && stream != nil {
             self.onChange = onChange
             self.onPathsChanged = onPathsChanged
+            self.onPathsBatchChanged = onPathsBatchChanged
             return
         }
         stop()
         self.watchedPath = path
+        self.resolvedWatchedPath = URL(fileURLWithPath: path)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
         self.onChange = onChange
         self.onPathsChanged = onPathsChanged
+        self.onPathsBatchChanged = onPathsBatchChanged
 
         let pathsToWatch = [path] as CFArray
         var context = FSEventStreamContext(
@@ -52,15 +62,26 @@ final class FileWatcherService {
             kFSEventStreamCreateFlagNoDefer
         )
 
-        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, _, _ in
+        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
             guard let info = clientCallBackInfo else { return }
             let watcher = Unmanaged<FileWatcherService>.fromOpaque(info).takeUnretainedValue()
             let cfArray = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
             var relevant = false
             var gitMetaChanged = false
+            var didOverflow = false
             var changedAbsPaths: [String] = []
 
+            let overflowMask = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs |
+                kFSEventStreamEventFlagUserDropped |
+                kFSEventStreamEventFlagKernelDropped
+            )
+
             for i in 0..<numEvents {
+                if (eventFlags[i] & overflowMask) != 0 {
+                    didOverflow = true
+                    relevant = true
+                }
                 guard let rawPtr = CFArrayGetValueAtIndex(cfArray, i) else { continue }
                 let pathStr = Unmanaged<CFString>.fromOpaque(rawPtr).takeUnretainedValue() as String
 
@@ -89,17 +110,24 @@ final class FileWatcherService {
                         continue
                     }
                     relevant = true
-                    if changedAbsPaths.count < 64 {
+                    if changedAbsPaths.count < 128 {
                         changedAbsPaths.append(pathStr)
+                    } else {
+                        didOverflow = true
                     }
                 }
             }
 
             guard relevant else { return }
             let isMeta = gitMetaChanged
+            let overflowed = didOverflow
             let capturedPaths = changedAbsPaths
             Task { @MainActor [weak watcher] in
-                watcher?.scheduleDebounce(gitMetaChanged: isMeta, absolutePaths: capturedPaths)
+                watcher?.scheduleDebounce(
+                    gitMetaChanged: isMeta,
+                    absolutePaths: capturedPaths,
+                    didOverflow: overflowed
+                )
             }
         }
 
@@ -154,9 +182,12 @@ final class FileWatcherService {
         remotePollTask = nil
         pendingGitMetaChange = false
         pendingChangedPaths.removeAll()
+        pendingDidOverflowPaths = false
         watchedPath = nil
+        resolvedWatchedPath = nil
         onChange = nil
         onPathsChanged = nil
+        onPathsBatchChanged = nil
 
         if let stream {
             FSEventStreamStop(stream)
@@ -166,32 +197,57 @@ final class FileWatcherService {
         }
     }
 
-    private func scheduleDebounce(gitMetaChanged: Bool, absolutePaths: [String] = []) {
+    private func scheduleDebounce(
+        gitMetaChanged: Bool,
+        absolutePaths: [String] = [],
+        didOverflow: Bool = false
+    ) {
         if gitMetaChanged {
             pendingGitMetaChange = true
         }
-        if let root = watchedPath, !absolutePaths.isEmpty {
-            let prefix = root.hasSuffix("/") ? root : root + "/"
+        if didOverflow {
+            pendingDidOverflowPaths = true
+        }
+        if !absolutePaths.isEmpty {
+            let prefixes: [String] = [watchedPath, resolvedWatchedPath]
+                .compactMap { $0 }
+                .map { $0.hasSuffix("/") ? $0 : $0 + "/" }
             for abs in absolutePaths {
-                if abs.hasPrefix(prefix) {
-                    let rel = String(abs.dropFirst(prefix.count))
-                    if !rel.isEmpty {
-                        pendingChangedPaths.insert(rel)
+                let candidates = [
+                    abs,
+                    URL(fileURLWithPath: abs).standardizedFileURL.path
+                ]
+                var matchedRel: String?
+                outer: for candidate in candidates {
+                    for prefix in prefixes where candidate.hasPrefix(prefix) {
+                        let rel = String(candidate.dropFirst(prefix.count))
+                        if !rel.isEmpty {
+                            matchedRel = rel
+                            break outer
+                        }
                     }
+                }
+                if let matchedRel {
+                    pendingChangedPaths.insert(matchedRel)
                 }
             }
         }
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let self else { return }
             let scope: ChangeScope = self.pendingGitMetaChange ? .gitMetadataChanged : .workingTreeOnly
             let paths = Array(self.pendingChangedPaths)
+            let overflow = self.pendingDidOverflowPaths
             self.pendingGitMetaChange = false
             self.pendingChangedPaths.removeAll()
+            self.pendingDidOverflowPaths = false
             self.onChange?(scope)
             if !paths.isEmpty {
                 self.onPathsChanged?(paths)
+            }
+            if !paths.isEmpty || overflow {
+                self.onPathsBatchChanged?(paths, overflow)
             }
         }
     }

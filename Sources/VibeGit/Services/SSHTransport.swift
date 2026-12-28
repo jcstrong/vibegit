@@ -384,20 +384,68 @@ struct SSHTransport: Sendable {
         return output.stdout
     }
 
+    @discardableResult
     func writeRemoteFile(
         host: SSHHostConfig,
         remoteFilePath: String,
-        data: Data
-    ) async throws {
+        data: Data,
+        expectedSHA256: String? = nil
+    ) async throws -> String {
         let escaped = Self.shellEscape(remoteFilePath)
+        let expectedEscaped = Self.shellEscape(expectedSHA256 ?? "")
+        // Resolve symlink target, optionally verify CAS SHA-256 (exit 42 on mismatch),
+        // preserve POSIX mode via `cp -p` for single-link files, and fall back to in-place write for hard links.
         let cmd = """
-        __vg_dst=\(escaped); __vg_tmp="${__vg_dst}.vibegit.tmp.$$"; cat > "$__vg_tmp" && mv -f "$__vg_tmp" "$__vg_dst" || { rm -f "$__vg_tmp"; exit 1; }
+        __vg_dst=\(escaped)
+        __vg_exp=\(expectedEscaped)
+        __vg_real="$__vg_dst"
+        if [ -L "$__vg_dst" ]; then
+            if command -v python3 >/dev/null 2>&1; then
+                __vg_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$__vg_dst")"
+            elif command -v realpath >/dev/null 2>&1; then
+                __vg_real="$(realpath "$__vg_dst")"
+            fi
+        fi
+        if [ -n "$__vg_exp" ] && [ -f "$__vg_real" ]; then
+            __vg_cur=""
+            if command -v shasum >/dev/null 2>&1; then
+                __vg_cur="$(shasum -a 256 "$__vg_real" | awk '{print $1}')"
+            elif command -v sha256sum >/dev/null 2>&1; then
+                __vg_cur="$(sha256sum "$__vg_real" | awk '{print $1}')"
+            fi
+            if [ -n "$__vg_cur" ] && [ "$__vg_cur" != "$__vg_exp" ]; then
+                echo "__VG_CAS_CONFLICT__:$__vg_cur" >&2
+                exit 42
+            fi
+        fi
+        __vg_nlink=1
+        if [ -f "$__vg_real" ]; then
+            __vg_nlink="$(ls -ld "$__vg_real" 2>/dev/null | awk '{print $2}' || echo 1)"
+        fi
+        if [ "$__vg_nlink" -gt 1 ] 2>/dev/null; then
+            cat > "$__vg_real" || exit 1
+        else
+            __vg_tmp="${__vg_real}.vibegit.tmp.$$"
+            if [ -f "$__vg_real" ]; then
+                cp -p "$__vg_real" "$__vg_tmp" 2>/dev/null || : > "$__vg_tmp"
+            fi
+            cat > "$__vg_tmp" && mv -f "$__vg_tmp" "$__vg_real" || { rm -f "$__vg_tmp"; exit 1; }
+        fi
         """
         let output = try await runRemoteShell(host: host, command: cmd, stdinData: data)
+        if output.exitCode == 42 {
+            let err = output.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actual = err.replacingOccurrences(of: "__VG_CAS_CONFLICT__:", with: "")
+            throw FaithfulWriteError.diskConflict(
+                expectedSHA256: expectedSHA256 ?? "",
+                actualSHA256: actual
+            )
+        }
         guard output.exitCode == 0 else {
             let err = output.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
             throw GitError.fileIOFailed(err.isEmpty ? "写入远端文件失败：\(remoteFilePath)" : err)
         }
+        return FaithfulTextFile.sha256Hex(of: data)
     }
 
     func deleteRemoteFile(host: SSHHostConfig, remoteFilePath: String) async throws {

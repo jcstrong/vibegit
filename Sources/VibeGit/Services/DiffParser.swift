@@ -119,7 +119,8 @@ enum DiffParser {
         unifiedDiff: String,
         isTruncatedPreview: Bool = false,
         fileSizeBytes: Int = 0,
-        detectedEncodingName: String? = nil
+        detectedEncodingName: String? = nil,
+        workingFaithfulFile: FaithfulTextFile? = nil
     ) -> DiffSideResult {
         let hunks = parseHunks(from: unifiedDiff)
         var leftHighlights: [Int: SideLineHighlight] = [:]
@@ -219,7 +220,8 @@ enum DiffParser {
             guardReason: nil,
             isTruncatedPreview: isTruncatedPreview,
             fileSizeBytes: fileSizeBytes,
-            detectedEncodingName: detectedEncodingName
+            detectedEncodingName: detectedEncodingName,
+            workingFaithfulFile: workingFaithfulFile
         )
     }
 

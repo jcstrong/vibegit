@@ -87,6 +87,15 @@ final class AppState {
         _ config: AgentConfig
     ) async throws -> String
 
+    let windowID: UUID = UUID()
+    weak var hostWindow: NSWindow?
+    var onNewWindowRequested: (() -> Void)?
+    var onOpenRepoInNewWindowRequested: ((String) -> Void)?
+    var onCloseWindowRequested: (() -> Void)?
+    var onRepoListDidChange: ((AppState) -> Void)?
+    var onSharedPreferencesDidChange: ((AppState) -> Void)?
+    var onRunConfigurationsDidChange: ((AppState, String) -> Void)?
+
     private let git = GitRunner()
     private let sshTransport = SSHTransport()
     private let agentBridge = AgentBridge()
@@ -95,6 +104,8 @@ final class AppState {
     private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaults: UserDefaults
+    private let preferredInitialRepoID: String?
+    private let ipcSocketPathProvider: (@Sendable () -> String?)?
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let savedSSHReposDefaultsKey = "vibegit.savedSSHRepos"
     private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
@@ -106,6 +117,7 @@ final class AppState {
     private let bottomRowHeightDefaultsKey = "vibegit.layout.bottomRowHeight"
     private let b2WidthFractionDefaultsKey = "vibegit.layout.b2WidthFraction"
     private let agentSessionSidebarCollapsedDefaultsKey = "vibegit.terminal.agentSessionsSidebarCollapsed"
+    private let markdownAllowRemoteImagesDefaultsKey = "vibegit.markdown.allowRemoteImages"
 
     static let logPageSize = 300
 
@@ -214,6 +226,12 @@ final class AppState {
     var showSettingsSheet: Bool = false
     private var generateMessageTask: Task<String, Error>?
 
+    // On-demand session-based working-file filter
+    var sessionFilterMatches: [SessionFileMatch] = []
+    var isScanningSessionFilter: Bool = false
+    var activeSessionFilterTitle: String? = nil
+    private var sessionFilterScanTask: Task<Void, Never>?
+
     // External Editor Settings
     var installedEditors: [ExternalEditor] = ExternalEditorService.installedEditors()
     var defaultExternalEditorID: String = ExternalEditorService.defaultEditorID
@@ -238,6 +256,16 @@ final class AppState {
     var diffAutoJumpToken: Int = 0
     var diffAutoJumpLeftLine: Int = 1
     var diffAutoJumpRightLine: Int = 1
+
+    // Markdown Render-First Hybrid Editor (window-scoped lazy WebView host & document session)
+    let markdownWebHost = MarkdownWebHost()
+    let markdownSession = MarkdownDocumentSession()
+    var markdownAllowRemoteImages: Bool = true
+    var markdownHeadings: [MarkdownHeadingItem] = []
+    var markdownDocumentSyncToken: Int = 0
+    var markdownPendingAnchorToken: Int = 0
+    private var pendingMarkdownAnchorID: String? = nil
+    private var pendingMarkdownExternalChangedBlockIDs: [String]? = nil
 
     var activeWorkspaceTab: WorkspaceTab? {
         guard let activeWorkspaceTabID else { return nil }
@@ -279,9 +307,36 @@ final class AppState {
     private var analyzeErrorTask: Task<Void, Never>?
     var statusBanner: String?
 
+    // CLI / IPC Integration State
+    struct PendingRunConfigProposal: Identifiable, Equatable {
+        let id: UUID
+        let repoPath: String
+        let repoName: String
+        let summary: String?
+        let configurations: [RunConfiguration]
+        let warningsByConfigID: [UUID: [RunCommandRiskWarning]]
+    }
+
+    var pendingRunConfigProposal: PendingRunConfigProposal? = nil
+    var cliInstallStatus: CLIInstaller.InstallStatus? = nil
+    var isInstallingCLI: Bool = false
+    var cliInstallMessage: String? = nil
+    private var ipcServer: IPCServer?
+    private final class LockedSocketPathBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var path: String?
+        func set(_ newValue: String?) { lock.lock(); path = newValue; lock.unlock() }
+        func get() -> String? { lock.lock(); defer { lock.unlock() }; return path }
+    }
+    private let ipcSocketPathBox = LockedSocketPathBox()
+
     private var memoryTimer: Timer?
     private var lastAutoRefreshTime: Date = .distantPast
-    private var suppressFileWatcherUntil: Date = .distantPast
+    /// Maps repo-relative file path -> SHA-256 hex digest of our most recent write,
+    /// replacing the racy global time-window watcher suppression.
+    private var lastSelfWriteHashByPath: [String: String] = [:]
+    /// Non-nil when a CAS save or FSEvents reload detects overlapping external disk edits.
+    var externalDiskConflictPath: String? = nil
     private var lastKnownHeadHash: String?
     private var isLoadingSavedRepos: Bool = false
     private var diffLoadTask: Task<Void, Never>?
@@ -314,11 +369,17 @@ final class AppState {
         shortcutManager: ShortcutManager = ShortcutManager(),
         repoDefaults: UserDefaults = .standard,
         autoLoadSavedRepos: Bool = true,
+        enableIPCServer: Bool? = nil,
         agentSessionStore: AgentSessionStore? = nil,
+        seedRepos: [RepoItem]? = nil,
+        preferredInitialRepoID: String? = nil,
+        ipcSocketPathProvider: (@Sendable () -> String?)? = nil,
         commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil,
         errorAnalysisHandler: ErrorAnalysisHandler? = nil
     ) {
         self.repoDefaults = repoDefaults
+        self.preferredInitialRepoID = preferredInitialRepoID
+        self.ipcSocketPathProvider = ipcSocketPathProvider
         let loadedAgentSessionSettings = AgentSessionSettings.load(from: repoDefaults)
         self.agentSessionSettings = loadedAgentSessionSettings
         self.agentSessionStore = agentSessionStore ?? AgentSessionStore(settings: loadedAgentSessionSettings)
@@ -328,24 +389,42 @@ final class AppState {
             self.excludedVersionPathsByRepoID = decoded.mapValues { Set($0) }
         }
         let bridge = self.agentBridge
+        let socketBox = self.ipcSocketPathBox
+        let externalSocketProvider = ipcSocketPathProvider
         self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, workingDirectory, config, amendMessage in
             let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
                 diffContext: diffContext,
                 amendMessage: amendMessage,
                 config: config
             )
+            var extraEnv: [String: String] = [
+                IPCProtocol.envRepoKey: workingDirectory,
+                IPCProtocol.envRequestIDKey: UUID().uuidString
+            ]
+            if let socketPath = externalSocketProvider?() ?? socketBox.get() {
+                extraEnv[IPCProtocol.envSocketKey] = socketPath
+            }
             let raw = try await bridge.runHeadless(
                 prompt: prompt,
                 workingDirectory: workingDirectory,
-                config: config
+                config: config,
+                extraEnv: extraEnv
             )
             return AgentPromptBuilder.sanitizeCommitMessage(raw)
         }
         self.errorAnalysisHandler = errorAnalysisHandler ?? { prompt, workingDirectory, config in
-            try await bridge.runHeadless(
+            var extraEnv: [String: String] = [
+                IPCProtocol.envRepoKey: workingDirectory,
+                IPCProtocol.envRequestIDKey: UUID().uuidString
+            ]
+            if let socketPath = externalSocketProvider?() ?? socketBox.get() {
+                extraEnv[IPCProtocol.envSocketKey] = socketPath
+            }
+            return try await bridge.runHeadless(
                 prompt: prompt,
                 workingDirectory: workingDirectory,
-                config: config
+                config: config,
+                extraEnv: extraEnv
             )
         }
         self.runConfigStore = runConfigStore
@@ -398,12 +477,131 @@ final class AppState {
         if showPerfMetrics {
             startMemoryMonitor()
         }
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+        if enableIPCServer ?? !isRunningTests {
+            startIPCServer()
+        }
+        if let saved = UserDefaults.standard.object(forKey: markdownAllowRemoteImagesDefaultsKey) as? Bool {
+            markdownAllowRemoteImages = saved
+        }
+        if let seedRepos, !seedRepos.isEmpty {
+            self.repos = seedRepos
+        }
         Task {
             await refreshAgentAvailability(autoSelectIfUnset: true)
-            if autoLoadSavedRepos {
+            if let saved = UserDefaults.standard.object(forKey: markdownAllowRemoteImagesDefaultsKey) as? Bool {
+            markdownAllowRemoteImages = saved
+        }
+        if let seedRepos, !seedRepos.isEmpty {
+                if activeRepoID == nil {
+                    let targetID = preferredInitialRepoID.flatMap { id in
+                        repos.contains(where: { $0.id == id }) ? id : nil
+                    } ?? repos.first?.id
+                    if let targetID {
+                        await selectRepo(id: targetID)
+                    }
+                }
+            } else if autoLoadSavedRepos {
                 await loadSavedRepos()
             }
         }
+    }
+
+    func cleanupForWindowClose() {
+        fileWatcher.stop()
+        stopMemoryMonitor()
+        cancelAnalyzeError()
+        markdownWebHost.teardownImmediately()
+        clearActiveCaches()
+        agentSessionStore.cancelAndReleaseCache()
+        terminateAllTerminals()
+        hostWindow = nil
+    }
+
+    func syncRepoList(from sourceRepos: [RepoItem]) async {
+        let oldActiveID = activeRepoID
+        let sourceIDs = Set(sourceRepos.map(\.id))
+        let existingByID = Dictionary(uniqueKeysWithValues: repos.map { ($0.id, $0) })
+
+        var merged: [RepoItem] = []
+        merged.reserveCapacity(sourceRepos.count)
+        for item in sourceRepos {
+            if item.id == oldActiveID, var localActive = existingByID[item.id] {
+                // Keep live status metrics for this window's active repo while updating hierarchy metadata.
+                localActive.workspaceRootPath = item.workspaceRootPath
+                merged.append(localActive)
+            } else {
+                merged.append(item)
+            }
+        }
+
+        let removedIDs = existingByID.keys.filter { !sourceIDs.contains($0) }
+        for removedID in removedIDs {
+            terminalManager.closeAllTabs(for: removedID)
+            commitDraftsByRepoID.removeValue(forKey: removedID)
+            runConfigurationsByRepo.removeValue(forKey: removedID)
+            selectedRunConfigIDByRepo.removeValue(forKey: removedID)
+        }
+
+        repos = merged
+
+        if let oldActiveID, !sourceIDs.contains(oldActiveID) {
+            fileWatcher.stop()
+            clearActiveCaches()
+            commitMessage = ""
+            isAmend = false
+            activeRepoID = nil
+            if let nextID = repos.first?.id {
+                await selectRepo(id: nextID)
+            }
+        }
+    }
+
+    func syncSharedPreferences(from source: AppState) {
+        if agentConfig != source.agentConfig {
+            agentConfig = source.agentConfig
+        }
+        if agentSessionSettings != source.agentSessionSettings {
+            agentSessionSettings = source.agentSessionSettings
+            agentSessionStore.updateSettings(source.agentSessionSettings)
+            if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+                refreshAgentSessions(force: true)
+            }
+        }
+        installedEditors = source.installedEditors
+        defaultExternalEditorID = source.defaultExternalEditorID
+        doubleClickOpensExternal = source.doubleClickOpensExternal
+
+        if showPerfMetrics != source.showPerfMetrics {
+            showPerfMetrics = source.showPerfMetrics
+            if showPerfMetrics {
+                startMemoryMonitor()
+            } else {
+                stopMemoryMonitor()
+            }
+        }
+        if markdownAllowRemoteImages != source.markdownAllowRemoteImages {
+            markdownAllowRemoteImages = source.markdownAllowRemoteImages
+            markdownDocumentSyncToken += 1
+        }
+        if editorFontSize != source.editorFontSize {
+            editorFontSize = source.editorFontSize
+            terminalManager.updateFontSize(source.editorFontSize)
+        }
+        if excludedVersionPathsByRepoID != source.excludedVersionPathsByRepoID {
+            excludedVersionPathsByRepoID = source.excludedVersionPathsByRepoID
+        }
+    }
+
+    func syncRunConfigurations(configs: [RunConfiguration], selectedID: UUID?, for repoPath: String) {
+        runConfigurationsByRepo[repoPath] = configs
+        selectedRunConfigIDByRepo[repoPath] = selectedID
+    }
+
+    func matchesActiveLocalRepoPath(_ normalizedPath: String) -> Bool {
+        guard let active = activeRepo, !active.isRemote else { return false }
+        return normalizedRepoPath(active.path) == normalizedPath
     }
 
     func setShowPerfMetrics(_ enabled: Bool) {
@@ -414,6 +612,7 @@ final class AppState {
         } else {
             stopMemoryMonitor()
         }
+        onSharedPreferencesDidChange?(self)
     }
 
     func handleAppDidResignActive() {
@@ -427,13 +626,29 @@ final class AppState {
         refreshActiveRepoOnActivate()
     }
 
+    func setMarkdownAllowRemoteImages(_ allow: Bool) {
+        guard markdownAllowRemoteImages != allow else { return }
+        markdownAllowRemoteImages = allow
+        UserDefaults.standard.set(allow, forKey: markdownAllowRemoteImagesDefaultsKey)
+        // Rebuild WebView CSP header cleanly on next render
+        markdownWebHost.teardownImmediately()
+        markdownDocumentSyncToken += 1
+        onSharedPreferencesDidChange?(self)
+    }
+
     func setUserDiffDisplayMode(_ mode: DiffDisplayMode) {
-        preferredDiffDisplayMode = mode
+        if diffDisplayMode == .rendered && mode != .rendered {
+            markdownWebHost.commitActiveBlockIfEditing()
+        }
+        if mode != .rendered {
+            preferredDiffDisplayMode = mode
+        }
         diffDisplayMode = mode
         if let activeID = activeWorkspaceTabID,
            let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
             workspaceTabs[idx].displayMode = mode
         }
+        evaluateMarkdownWebHostIdleState()
     }
 
     func triggerHunkJump(offset: Int) {
@@ -451,7 +666,10 @@ final class AppState {
 
     func openSettings(tab: AppSettingsTab = .general) {
         refreshInstalledEditors()
-        Task { await refreshAgentAvailability(autoSelectIfUnset: false) }
+        Task {
+            await refreshAgentAvailability(autoSelectIfUnset: false)
+            await refreshCLIInstallStatus()
+        }
         settingsInitialTab = tab
         showSettingsSheet = true
     }
@@ -482,7 +700,8 @@ final class AppState {
 
     func selectedSingleLineTextFromActiveEditor() -> String? {
         guard let app = NSApp as NSApplication?,
-              let textView = app.keyWindow?.firstResponder as? NSTextView,
+              let targetWindow = hostWindow ?? app.keyWindow,
+              let textView = targetWindow.firstResponder as? NSTextView,
               !textView.isFieldEditor else {
             return nil
         }
@@ -709,6 +928,7 @@ final class AppState {
         if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
             refreshAgentSessions(force: true)
         }
+        onSharedPreferencesDidChange?(self)
     }
 
     @discardableResult
@@ -849,6 +1069,7 @@ final class AppState {
         }
         return showCommandPalette
             || showSettingsSheet
+            || pendingRunConfigProposal != nil
             || showRunConfigEditorSheet
             || showCherryPickSheet
             || showErrorDetailSheet
@@ -862,7 +1083,8 @@ final class AppState {
 
     func focusedTerminalPane() -> TerminalPane? {
         guard let app = NSApp as NSApplication?,
-              let responder = app.keyWindow?.firstResponder as? NSView else {
+              let targetWindow = hostWindow ?? app.keyWindow,
+              let responder = targetWindow.firstResponder as? NSView else {
             return nil
         }
         if isRunTerminalVisible,
@@ -888,6 +1110,10 @@ final class AppState {
         }
         if showSettingsSheet {
             showSettingsSheet = false
+            return
+        }
+        if pendingRunConfigProposal != nil {
+            pendingRunConfigProposal = nil
             return
         }
         if showRunConfigEditorSheet {
@@ -983,8 +1209,17 @@ final class AppState {
         relativePath: String,
         line: Int? = nil,
         column: Int? = nil,
-        matchLength: Int? = nil
+        matchLength: Int? = nil,
+        anchor: String? = nil
     ) {
+        let isMarkdown = FileTypeIcon.descriptor(for: relativePath).language == .markdown
+        let targetMode: DiffDisplayMode = (isMarkdown && line == nil) ? .rendered : .sourceOnly
+
+        if let anchor, !anchor.isEmpty {
+            pendingMarkdownAnchorID = anchor
+            markdownPendingAnchorToken += 1
+        }
+
         if let existingTab = workspaceTabs.first(where: { $0.kind == .sourceFile && $0.target.filePath == relativePath }),
            existingTab.diffResult != nil {
             if activeWorkspaceTabID != existingTab.id {
@@ -992,7 +1227,14 @@ final class AppState {
             }
             showTerminalOverlay = false
             if let line {
+                if diffDisplayMode != .sourceOnly {
+                    setUserDiffDisplayMode(.sourceOnly)
+                }
                 requestLineJump(line: line, column: column, matchLength: matchLength)
+            } else if isMarkdown && anchor != nil {
+                if diffDisplayMode != .rendered {
+                    setUserDiffDisplayMode(.rendered)
+                }
             }
             return
         }
@@ -1001,7 +1243,12 @@ final class AppState {
             ?? FileChange(path: relativePath, status: .modified, isChecked: false)
         Task { [weak self] in
             guard let self else { return }
-            await self.openWorkingDiff(for: file, preferredMode: .sourceOnly, autoScrollToDiff: false)
+            await self.openWorkingDiff(
+                for: file,
+                preferredMode: targetMode,
+                openAsSourceTab: true,
+                autoScrollToDiff: false
+            )
             if let line {
                 self.requestLineJump(line: line, column: column, matchLength: matchLength)
             }
@@ -1048,16 +1295,19 @@ final class AppState {
     }
 
     func cycleDiffDisplayMode() {
-        let nextMode: DiffDisplayMode
-        switch diffDisplayMode {
-        case .sideBySide:
-            nextMode = .unified
-        case .unified:
-            nextMode = .sourceOnly
-        case .sourceOnly:
-            nextMode = .sideBySide
+        let modes: [DiffDisplayMode]
+        if let target = diffTarget {
+            let isSource = activeWorkspaceTab?.kind == .sourceFile
+            modes = DiffDisplayMode.availableModes(for: target.filePath, isSourceTab: isSource)
+        } else {
+            modes = DiffDisplayMode.standardModes
         }
-        setUserDiffDisplayMode(nextMode)
+        guard !modes.isEmpty else { return }
+        if let currentIdx = modes.firstIndex(of: diffDisplayMode) {
+            setUserDiffDisplayMode(modes[(currentIdx + 1) % modes.count])
+        } else {
+            setUserDiffDisplayMode(modes[0])
+        }
     }
 
     func openCurrentDiffInExternalEditor() {
@@ -1078,10 +1328,12 @@ final class AppState {
     func canExecute(_ action: ShortcutAction) -> Bool {
         switch action {
         case .findAction, .switchRepo, .searchFiles, .searchLog, .openRepo, .openSettings, .openKeymap,
-             .toggleGitLog, .toggleTerminal,
+             .newWindow, .toggleGitLog, .toggleTerminal,
              .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout,
              .newTerminalTab:
             return true
+        case .closeWindow:
+            return hostWindow != nil || onCloseWindowRequested != nil
         case .focusCommit, .toggleAmend:
             return activeRepo?.isGitRepo == true
         case .commit:
@@ -1179,6 +1431,10 @@ final class AppState {
             openCurrentDiffInExternalEditor()
         case .revealInFinder:
             revealCurrentDiffInFinder()
+        case .newWindow:
+            onNewWindowRequested?()
+        case .closeWindow:
+            requestCloseCurrentWindow()
         case .closeActivePanel:
             closeActivePanel()
         case .toggleGitLog:
@@ -1201,6 +1457,24 @@ final class AppState {
             showRunConfigEditorSheet = true
         case .newTerminalTab:
             createNewTerminalTab()
+        }
+    }
+
+    func requestCloseCurrentWindow() {
+        let closeAction: () -> Void = { [weak self] in
+            guard let self else { return }
+            if let onCloseWindowRequested = self.onCloseWindowRequested {
+                onCloseWindowRequested()
+            } else {
+                self.hostWindow?.performClose(nil)
+            }
+        }
+        if hasUnsavedDiffEdits {
+            requestNavigationWithUnsavedGuard {
+                closeAction()
+            }
+        } else {
+            closeAction()
         }
     }
 
@@ -1431,6 +1705,7 @@ final class AppState {
                 for: repoPath
             )
         }
+        onRunConfigurationsDidChange?(self, repoPath)
     }
 
     func redetectRunConfigurationsForActiveRepo() {
@@ -1530,6 +1805,7 @@ final class AppState {
         editorFontSize = clamped
         UserDefaults.standard.set(Double(clamped), forKey: editorFontSizeDefaultsKey)
         terminalManager.updateFontSize(clamped)
+        onSharedPreferencesDidChange?(self)
     }
 
     func increaseEditorFontSize() {
@@ -1650,6 +1926,7 @@ final class AppState {
         ExternalEditorService.defaultEditorID = editorID
         ExternalEditorService.doubleClickOpensExternal = doubleClickExternal
         statusBanner = "已保存外部编辑器设置"
+        onSharedPreferencesDidChange?(self)
     }
 
     func refreshInstalledEditors() {
@@ -1779,8 +2056,13 @@ final class AppState {
         if saved.isEmpty && savedSSHRecords.isEmpty && !repos.isEmpty {
             persistRepoPaths()
         }
-        if activeRepoID == nil, let first = repos.first {
-            await selectRepo(id: first.id)
+        if activeRepoID == nil {
+            let targetID = preferredInitialRepoID.flatMap { id in
+                repos.contains(where: { $0.id == id }) ? id : nil
+            } ?? repos.first?.id
+            if let targetID {
+                await selectRepo(id: targetID)
+            }
         }
     }
 
@@ -1819,6 +2101,7 @@ final class AppState {
         } else {
             repoDefaults.set(workspaceMap, forKey: repoWorkspaceMapDefaultsKey)
         }
+        onRepoListDidChange?(self)
     }
 
     func openRepoPicker() {
@@ -2329,9 +2612,6 @@ final class AppState {
         if repo.isRemote {
             fileWatcher.watchRemotePolling(key: repoID, intervalSeconds: 5.0) { [weak self] _ in
                 guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
-                if Date() < self.suppressFileWatcherUntil {
-                    return
-                }
                 Task { @MainActor in
                     await self.smartRefreshActiveRepo()
                 }
@@ -2342,9 +2622,6 @@ final class AppState {
             path: repo.path,
             onChange: { [weak self] scope in
                 guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
-                if scope == .workingTreeOnly && Date() < self.suppressFileWatcherUntil {
-                    return
-                }
                 Task { @MainActor in
                     switch scope {
                     case .workingTreeOnly:
@@ -2357,6 +2634,16 @@ final class AppState {
             onPathsChanged: { [weak self] relativePaths in
                 guard let self, self.activeRepoID == repoID else { return }
                 self.handleWatchPathsChanged(relativePaths, for: repoID)
+            },
+            onPathsBatchChanged: { [weak self] relativePaths, didOverflow in
+                guard let self, self.activeRepoID == repoID else { return }
+                Task { @MainActor in
+                    await self.handleExternalFileChanges(
+                        relativePaths: relativePaths,
+                        didOverflow: didOverflow,
+                        repoID: repoID
+                    )
+                }
             }
         )
     }
@@ -2383,6 +2670,11 @@ final class AppState {
     private func clearActiveCaches() {
         generateMessageTask?.cancel()
         generateMessageTask = nil
+        sessionFilterScanTask?.cancel()
+        sessionFilterScanTask = nil
+        sessionFilterMatches = []
+        isScanningSessionFilter = false
+        activeSessionFilterTitle = nil
         diffLoadTask?.cancel()
         diffLoadTask = nil
         commitDetailTask?.cancel()
@@ -2406,6 +2698,12 @@ final class AppState {
         commitFiles = []
         branches = []
         lastKnownHeadHash = nil
+        lastSelfWriteHashByPath.removeAll()
+        externalDiskConflictPath = nil
+        markdownHeadings = []
+        pendingMarkdownAnchorID = nil
+        pendingMarkdownExternalChangedBlockIDs = nil
+        markdownWebHost.teardownImmediately()
         isCherryPickInProgress = false
         pendingCherryPick = nil
         workspaceTabs = []
@@ -2877,6 +3175,7 @@ final class AppState {
         } else if let data = try? JSONEncoder().encode(encodedDict) {
             repoDefaults.set(data, forKey: excludedVersionPathsDefaultsKey)
         }
+        onSharedPreferencesDidChange?(self)
     }
 
     private func isPureUnversioned(_ file: FileChange, excluded: Set<String>) -> Bool {
@@ -2901,9 +3200,75 @@ final class AppState {
     }
 
     func setAllChecked(_ checked: Bool) {
+        activeSessionFilterTitle = nil
         let excluded = excludedVersionPaths
         for idx in workingChanges.indices {
             workingChanges[idx].isChecked = isPureUnversioned(workingChanges[idx], excluded: excluded) ? false : checked
+        }
+    }
+
+    func scanSessionsForWorkingChanges() async {
+        sessionFilterScanTask?.cancel()
+        sessionFilterScanTask = nil
+
+        guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
+            sessionFilterMatches = []
+            isScanningSessionFilter = false
+            return
+        }
+
+        let dirtyPaths = Set(committableWorkingChanges.map(\.path))
+        guard !dirtyPaths.isEmpty else {
+            sessionFilterMatches = []
+            isScanningSessionFilter = false
+            return
+        }
+
+        let repoID = repo.id
+        let repoPath = repo.path
+        let runner = gitRunner(for: repo)
+        let store = agentSessionStore
+        isScanningSessionFilter = true
+
+        let task = Task { [weak self] in
+            let since = await runner.headCommitDate(at: repoPath)
+            guard !Task.isCancelled else { return }
+            let matches = await store.scanMatchingSessions(
+                directory: repoPath,
+                dirtyRelativePaths: dirtyPaths,
+                since: since
+            )
+            guard !Task.isCancelled else { return }
+            guard let self, self.activeRepoID == repoID else { return }
+            self.sessionFilterMatches = matches
+            self.isScanningSessionFilter = false
+            self.sessionFilterScanTask = nil
+        }
+        sessionFilterScanTask = task
+        await task.value
+    }
+
+    func applySessionFilter(_ match: SessionFileMatch) {
+        let excluded = excludedVersionPaths
+        var checkedCount = 0
+        for idx in workingChanges.indices {
+            let file = workingChanges[idx]
+            if isPureUnversioned(file, excluded: excluded) {
+                workingChanges[idx].isChecked = false
+            } else {
+                let shouldCheck = match.matchedPaths.contains(file.path)
+                workingChanges[idx].isChecked = shouldCheck
+                if shouldCheck {
+                    checkedCount += 1
+                }
+            }
+        }
+
+        activeSessionFilterTitle = match.session.title
+        if !match.overlappingPaths.isEmpty {
+            statusBanner = "已按会话「\(match.session.title)」勾选 \(checkedCount) 个文件（含 \(match.overlappingCount) 个多会话重叠文件，请注意复核）"
+        } else {
+            statusBanner = "已按会话「\(match.session.title)」勾选 \(checkedCount) 个文件"
         }
     }
 
@@ -3077,6 +3442,7 @@ final class AppState {
         agentConfig = config
         config.save()
         statusBanner = "已保存 Agent 配置"
+        onSharedPreferencesDidChange?(self)
     }
 
     func refreshAgentAvailability(autoSelectIfUnset: Bool = false) async {
@@ -3196,6 +3562,7 @@ final class AppState {
         let sshHost = repos.first(where: { $0.id == repoID })?.sshHost
         let git = self.git.scoped(to: sshHost)
         let generateHandler = self.commitMessageGenerateHandler
+        let sessionTitleContext = self.activeSessionFilterTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let task = Task<String, Error> {
             let context = try await git.commitDiffContext(
                 at: repoPath,
@@ -3203,8 +3570,14 @@ final class AppState {
                 amend: amend
             )
             try Task.checkCancellation()
+            let diffWithContext: String
+            if let sessionTitleContext, !sessionTitleContext.isEmpty {
+                diffWithContext = "[Session Context] Changes filtered from agent session: \(sessionTitleContext)\n\n\(context.diffText)"
+            } else {
+                diffWithContext = context.diffText
+            }
             let generated = try await generateHandler(
-                context.diffText,
+                diffWithContext,
                 repoPath,
                 config,
                 context.previousMessage
@@ -3234,6 +3607,7 @@ final class AppState {
         let checkedFiles = workingChanges.filter(\.isChecked)
         let amend = isAmend
         let config = agentConfig
+        let sessionTitle = activeSessionFilterTitle
         guard !checkedFiles.isEmpty || amend else {
             errorMessage = "请先勾选要提交的文件"
             return
@@ -3250,6 +3624,7 @@ final class AppState {
                 let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
                     diffContext: context.diffText,
                     amendMessage: context.previousMessage,
+                    sessionTitle: sessionTitle,
                     config: config
                 )
                 self.copyTextToPasteboard(prompt)
@@ -3272,6 +3647,7 @@ final class AppState {
         let checkedFiles = workingChanges.filter(\.isChecked)
         let amend = isAmend
         let config = agentConfig
+        let sessionTitle = activeSessionFilterTitle
 
         guard !checkedFiles.isEmpty || amend else {
             errorMessage = "请先勾选要提交的文件"
@@ -3291,6 +3667,7 @@ final class AppState {
                     let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
                         diffContext: context.diffText,
                         amendMessage: context.previousMessage,
+                        sessionTitle: sessionTitle,
                         config: config
                     )
                     guard self.activeRepoID == repoID else { return }
@@ -3401,6 +3778,8 @@ final class AppState {
             )
             commitMessage = ""
             isAmend = false
+            activeSessionFilterTitle = nil
+            sessionFilterMatches = []
             commitDraftsByRepoID.removeValue(forKey: repoID)
             statusBanner = "提交成功"
             await refreshActiveRepo(forceReloadLog: true)
@@ -3746,6 +4125,7 @@ final class AppState {
                 applyActiveTabState(workspaceTabs[nextIdx], activateFileView: !showTerminalOverlay)
             }
         }
+        evaluateMarkdownWebHostIdleState()
     }
 
     func closeOtherWorkspaceTabs(keeping id: UUID) {
@@ -3804,6 +4184,7 @@ final class AppState {
     func openWorkingDiff(
         for file: FileChange,
         preferredMode: DiffDisplayMode? = nil,
+        openAsSourceTab: Bool? = nil,
         forcePreview: Bool = false,
         autoScrollToDiff: Bool = true,
         activateTab: Bool = true
@@ -3812,6 +4193,9 @@ final class AppState {
         let repoID = repo.id
         let repoPath = repo.path
         let runner = gitRunner(for: repo)
+        if diffDisplayMode == .rendered {
+            markdownWebHost.commitActiveBlockIfEditing()
+        }
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         if activateTab {
@@ -3819,12 +4203,13 @@ final class AppState {
             agentSessionStore.cancelAndReleaseCache()
         }
 
-        let isSourceTabRequest = (preferredMode == .sourceOnly && file.status != .deleted)
+        let isSourceTabRequest = (openAsSourceTab ?? (preferredMode == .sourceOnly)) && file.status != .deleted
         let initialMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
         let target: DiffTarget = .workingFile(file)
         let tabID: UUID
 
         if isSourceTabRequest {
+            let sourceMode: DiffDisplayMode = (preferredMode == .rendered) ? .rendered : .sourceOnly
             if let existingIdx = workspaceTabs.firstIndex(where: {
                 $0.kind == .sourceFile && $0.target.filePath == file.path
             }) {
@@ -3833,14 +4218,14 @@ final class AppState {
                 workspaceTabs.removeAll { $0.kind == .diffPreview && $0.target.filePath == file.path }
                 if let refreshedIdx = workspaceTabs.firstIndex(where: { $0.id == existingID }) {
                     workspaceTabs[refreshedIdx].target = target
-                    workspaceTabs[refreshedIdx].displayMode = .sourceOnly
+                    workspaceTabs[refreshedIdx].displayMode = sourceMode
                     applyActiveTabState(workspaceTabs[refreshedIdx], activateFileView: activateTab)
                     if workspaceTabs[refreshedIdx].hasUnsavedEdits && workspaceTabs[refreshedIdx].diffResult != nil {
                         return
                     }
                     tabID = existingID
                 } else {
-                    let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
+                    let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: sourceMode)
                     workspaceTabs.append(newTab)
                     applyActiveTabState(newTab, activateFileView: activateTab)
                     tabID = newTab.id
@@ -3857,14 +4242,14 @@ final class AppState {
                 }
                 workspaceTabs[previewIdx].kind = .sourceFile
                 workspaceTabs[previewIdx].target = target
-                workspaceTabs[previewIdx].displayMode = .sourceOnly
+                workspaceTabs[previewIdx].displayMode = sourceMode
                 applyActiveTabState(workspaceTabs[previewIdx], activateFileView: activateTab)
                 if wasWorkingFile && workspaceTabs[previewIdx].hasUnsavedEdits && workspaceTabs[previewIdx].diffResult != nil {
                     return
                 }
                 tabID = workspaceTabs[previewIdx].id
             } else {
-                let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
+                let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: sourceMode)
                 workspaceTabs.append(newTab)
                 applyActiveTabState(newTab, activateFileView: activateTab)
                 tabID = newTab.id
@@ -4096,7 +4481,7 @@ final class AppState {
     }
 
     @discardableResult
-    func saveEditedRightContent() async -> Bool {
+    func saveEditedRightContent(forceOverwrite: Bool = false) async -> Bool {
         guard let repo = activeRepo,
               case let .workingFile(file) = diffTarget,
               let result = diffResult,
@@ -4104,25 +4489,379 @@ final class AppState {
               !result.isTruncatedPreview,
               !result.isNonUTF8 else { return false }
         do {
-            // Suppress self-triggered FSEvents working-tree refresh for 800ms
-            suppressFileWatcherUntil = Date().addingTimeInterval(0.8)
-            try await gitRunner(for: repo).writeWorkingFile(
+            var updatedFaithful = result.workingFaithfulFile?.applyingNormalizedText(editedRightContent)
+            let payloadData: Data
+            if let faithful = updatedFaithful {
+                payloadData = faithful.serialize()
+            } else {
+                guard let utf8 = editedRightContent.data(using: .utf8) else {
+                    throw GitError.invalidInput("无效的 UTF-8 内容")
+                }
+                payloadData = utf8
+            }
+
+            let expectedSHA: String? = (!forceOverwrite && result.workingFaithfulFile?.diskSHA256.isEmpty == false)
+                ? result.workingFaithfulFile?.diskSHA256
+                : nil
+
+            let writtenHash = try await gitRunner(for: repo).writeWorkingFileData(
                 in: repo.path,
                 relativePath: file.path,
-                content: editedRightContent
+                data: payloadData,
+                expectedSHA256: expectedSHA
             )
-            hasUnsavedDiffEdits = false
-            if let activeID = activeWorkspaceTabID,
-               let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
-                workspaceTabs[idx].hasUnsavedEdits = false
+            lastSelfWriteHashByPath[file.path] = writtenHash
+            if externalDiskConflictPath == file.path {
+                externalDiskConflictPath = nil
             }
+
+            if var faithful = updatedFaithful {
+                faithful.diskSHA256 = writtenHash
+                updatedFaithful = faithful
+                let refreshedResult = result.updatingWorkingFile(faithful)
+                diffResult = refreshedResult
+                editedRightContent = refreshedResult.rightContent
+                if let activeID = activeWorkspaceTabID,
+                   let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                    workspaceTabs[idx].diffResult = refreshedResult
+                    workspaceTabs[idx].editedRightContent = refreshedResult.rightContent
+                    workspaceTabs[idx].hasUnsavedEdits = false
+                }
+            } else {
+                if let activeID = activeWorkspaceTabID,
+                   let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                    workspaceTabs[idx].hasUnsavedEdits = false
+                }
+            }
+
+            hasUnsavedDiffEdits = false
             statusBanner = "已保存 \(file.path)"
             await refreshWorkingStatusOnly()
             return true
+        } catch let writeError as FaithfulWriteError {
+            if case .diskConflict = writeError {
+                externalDiskConflictPath = file.path
+                statusBanner = "保存已暂停：\(file.path) 在磁盘上已被外部进程修改，请选择保留本地或重新加载"
+                return false
+            }
+            reportError(writeError, title: "保存文件失败")
+            return false
         } catch {
             reportError(error, title: "保存文件失败")
             return false
         }
+    }
+
+    /// Checks whether a local file write echo matches our own most recent SHA-256.
+    func isSelfWriteEcho(relativePath: String, diskData: Data) -> Bool {
+        guard let lastHash = lastSelfWriteHashByPath[relativePath] else { return false }
+        return FaithfulTextFile.sha256Hex(of: diskData) == lastHash
+    }
+
+    /// Handles external file-system changes for currently open workspace tabs (clean hot-reload,
+    /// non-overlapping rebase, or conflict flagging).
+    func handleExternalFileChanges(
+        relativePaths: [String],
+        didOverflow: Bool,
+        repoID: String
+    ) async {
+        guard let repo = activeRepo, repo.id == repoID, !repo.isRemote else { return }
+        let candidatePaths: Set<String>
+        if didOverflow {
+            candidatePaths = Set(workspaceTabs.map { $0.target.filePath })
+        } else {
+            let changedSet = Set(relativePaths)
+            candidatePaths = Set(workspaceTabs.map { $0.target.filePath }.filter { changedSet.contains($0) })
+        }
+        guard !candidatePaths.isEmpty else { return }
+
+        for relPath in candidatePaths {
+            guard let tabIdx = workspaceTabs.firstIndex(where: { $0.target.filePath == relPath }),
+                  case .workingFile = workspaceTabs[tabIdx].target,
+                  let currentResult = workspaceTabs[tabIdx].diffResult,
+                  currentResult.guardReason == nil,
+                  !currentResult.isTruncatedPreview,
+                  !currentResult.isNonUTF8 else {
+                continue
+            }
+
+            // Read disk bytes with brief retry against half-written non-atomic external writes.
+            var diskData: Data?
+            for attempt in 0..<3 {
+                if let data = try? await gitRunner(for: repo).readWorkingFileRawData(in: repo.path, relativePath: relPath) {
+                    if FaithfulTextFile.parseUTF8(data: data) != nil {
+                        diskData = data
+                        break
+                    }
+                }
+                if attempt < 2 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+            guard let data = diskData,
+                  let diskFaithful = FaithfulTextFile.parseUTF8(data: data) else {
+                continue
+            }
+
+            // Ignore self-write echo or unchanged disk contents.
+            if isSelfWriteEcho(relativePath: relPath, diskData: data) ||
+               diskFaithful.diskSHA256 == currentResult.workingFaithfulFile?.diskSHA256 {
+                continue
+            }
+
+            let isActive = (workspaceTabs[tabIdx].id == activeWorkspaceTabID)
+            let tabHasUnsaved = isActive ? hasUnsavedDiffEdits : workspaceTabs[tabIdx].hasUnsavedEdits
+
+            if !tabHasUnsaved {
+                let updatedResult = currentResult.updatingWorkingFile(diskFaithful)
+                workspaceTabs[tabIdx].diffResult = updatedResult
+                workspaceTabs[tabIdx].editedRightContent = updatedResult.rightContent
+                workspaceTabs[tabIdx].hasUnsavedEdits = false
+                if isActive {
+                    diffResult = updatedResult
+                    editedRightContent = updatedResult.rightContent
+                    hasUnsavedDiffEdits = false
+                    if externalDiskConflictPath == relPath {
+                        externalDiskConflictPath = nil
+                    }
+                    markdownDocumentSyncToken += 1
+                }
+            } else {
+                // Attempt clean non-overlapping line-range rebase against previous disk base.
+                let localText = isActive ? editedRightContent : workspaceTabs[tabIdx].editedRightContent
+                if let baseFaithful = currentResult.workingFaithfulFile,
+                   let rebased = Self.tryNonOverlappingRebase(
+                       base: baseFaithful,
+                       localNormalizedText: localText,
+                       theirs: diskFaithful
+                   ) {
+                    let updatedResult = currentResult.updatingWorkingFile(diskFaithful)
+                    workspaceTabs[tabIdx].diffResult = updatedResult
+                    workspaceTabs[tabIdx].editedRightContent = rebased.normalizedText
+                    workspaceTabs[tabIdx].hasUnsavedEdits = (rebased.normalizedText != diskFaithful.normalizedText)
+                    if isActive {
+                        diffResult = updatedResult
+                        editedRightContent = rebased.normalizedText
+                        hasUnsavedDiffEdits = workspaceTabs[tabIdx].hasUnsavedEdits
+                        markdownDocumentSyncToken += 1
+                    }
+                } else if isActive {
+                    externalDiskConflictPath = relPath
+                }
+            }
+        }
+
+        // Refresh repository images in rendered Markdown preview when image files change on disk.
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif", "heic"]
+        let changedImages = relativePaths.filter {
+            imageExts.contains(($0 as NSString).pathExtension.lowercased())
+        }
+        if !changedImages.isEmpty && diffDisplayMode == .rendered {
+            markdownWebHost.refreshRepoImages(matching: changedImages)
+        }
+    }
+
+    // MARK: - Markdown Render-First Hybrid Editor Actions
+
+    func updateMarkdownBlockDraft(startLine: Int, endLine: Int, draftText: String) {
+        let previewText = markdownSession.previewNormalizedText(
+            startLine: startLine,
+            endLine: endLine,
+            draftText: draftText
+        )
+        updateEditedRightContent(previewText)
+    }
+
+    func commitMarkdownBlockEdit(startLine: Int, endLine: Int, newText: String) {
+        let (updatedFaithful, doc) = markdownSession.commitBlockPatch(
+            startLine: startLine,
+            endLine: endLine,
+            newText: newText
+        )
+        markdownHeadings = doc.headings
+        updateEditedRightContent(updatedFaithful.normalizedText)
+        markdownDocumentSyncToken += 1
+    }
+
+    func toggleMarkdownTaskCheckbox(atLine line: Int) {
+        guard let (updatedFaithful, doc) = markdownSession.toggleTaskCheckbox(atLine: line) else { return }
+        markdownHeadings = doc.headings
+        updateEditedRightContent(updatedFaithful.normalizedText)
+        markdownDocumentSyncToken += 1
+    }
+
+    func performMarkdownUndo() {
+        guard let (restored, doc) = markdownSession.undo() else { return }
+        markdownHeadings = doc.headings
+        updateEditedRightContent(restored.normalizedText)
+        markdownDocumentSyncToken += 1
+    }
+
+    func performMarkdownRedo() {
+        guard let (restored, doc) = markdownSession.redo() else { return }
+        markdownHeadings = doc.headings
+        updateEditedRightContent(restored.normalizedText)
+        markdownDocumentSyncToken += 1
+    }
+
+    func scrollMarkdownToHeading(_ heading: MarkdownHeadingItem) {
+        markdownWebHost.scrollToAnchor(heading.anchorID)
+    }
+
+    func openMarkdownRepoLink(relativePath: String, anchor: String?) {
+        openProjectFile(relativePath: relativePath, anchor: anchor)
+    }
+
+    func consumePendingMarkdownAnchor() -> String? {
+        defer { pendingMarkdownAnchorID = nil }
+        return pendingMarkdownAnchorID
+    }
+
+    func consumeMarkdownExternalChangedBlockIDs() -> [String]? {
+        defer { pendingMarkdownExternalChangedBlockIDs = nil }
+        return pendingMarkdownExternalChangedBlockIDs
+    }
+
+    func handleMarkdownPastedImage(requestID: String, base64Data: String, mimeType: String) async {
+        guard let repo = activeRepo,
+              let target = diffTarget else {
+            markdownWebHost.respondPasteImage(requestID: requestID, markdownPath: nil, error: "无活动仓库")
+            return
+        }
+        do {
+            let linkPath = try await MarkdownDocumentSession.savePastedImage(
+                base64Data: base64Data,
+                mimeType: mimeType,
+                repo: repo,
+                markdownRelativePath: target.filePath,
+                gitRunner: gitRunner(for: repo)
+            )
+            markdownWebHost.respondPasteImage(requestID: requestID, markdownPath: linkPath, error: nil)
+            statusBanner = "已保存粘贴图片至 \(linkPath)"
+            await refreshWorkingStatusOnly()
+        } catch {
+            markdownWebHost.respondPasteImage(
+                requestID: requestID,
+                markdownPath: nil,
+                error: error.localizedDescription
+            )
+            reportError(error, title: "保存剪贴板图片失败")
+        }
+    }
+
+    func reloadCurrentFileFromDisk() async {
+        guard case let .workingFile(file) = diffTarget else { return }
+        externalDiskConflictPath = nil
+        hasUnsavedDiffEdits = false
+        if let activeID = activeWorkspaceTabID,
+           let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+            workspaceTabs[idx].hasUnsavedEdits = false
+        }
+        await openWorkingDiff(
+            for: file,
+            preferredMode: diffDisplayMode,
+            openAsSourceTab: activeWorkspaceTab?.kind == .sourceFile,
+            autoScrollToDiff: false
+        )
+        markdownDocumentSyncToken += 1
+        statusBanner = "已重新加载 \(file.path)"
+    }
+
+    private func evaluateMarkdownWebHostIdleState() {
+        let hasRenderedMarkdownTab = workspaceTabs.contains { tab in
+            tab.displayMode == .rendered &&
+                FileTypeIcon.descriptor(for: tab.target.filePath).language == .markdown
+        }
+        if hasRenderedMarkdownTab {
+            markdownWebHost.cancelIdleTeardown()
+        } else {
+            markdownWebHost.scheduleIdleTeardown()
+        }
+    }
+
+    /// Merges non-overlapping line edits from `base -> theirs` with `base -> local`.
+    /// Returns `nil` if any edited line ranges touch or overlap (requiring user conflict resolution).
+    nonisolated static func tryNonOverlappingRebase(
+        base: FaithfulTextFile,
+        localNormalizedText: String,
+        theirs: FaithfulTextFile
+    ) -> FaithfulTextFile? {
+        let baseLines = base.lines.map(\.text)
+        let localFile = base.applyingNormalizedText(localNormalizedText)
+        let localLines = localFile.lines.map(\.text)
+        let theirLines = theirs.lines.map(\.text)
+
+        let localHunks = computeLineEditHunks(from: baseLines, to: localLines)
+        let theirHunks = computeLineEditHunks(from: baseLines, to: theirLines)
+
+        if localHunks.isEmpty { return theirs }
+        if theirHunks.isEmpty { return localFile }
+
+        for lh in localHunks {
+            for th in theirHunks {
+                if lh.overlapsOrTouches(th) {
+                    return nil
+                }
+            }
+        }
+
+        // Apply all non-overlapping hunks in reverse base-index order onto `baseLines`.
+        let mergedHunks = (localHunks + theirHunks).sorted { $0.baseStart > $1.baseStart }
+        var merged = baseLines
+        for hunk in mergedHunks {
+            merged.replaceSubrange(hunk.baseStart..<hunk.baseEnd, with: hunk.replacement)
+        }
+        let trailingLF = (theirs.lines.last?.eol != TextEOL.none)
+        let joined = merged.joined(separator: "\n") + (trailingLF && !merged.isEmpty ? "\n" : "")
+        return theirs.applyingNormalizedText(joined)
+    }
+
+    private struct LineEditHunk {
+        let baseStart: Int
+        let baseEnd: Int
+        let replacement: [String]
+
+        func overlapsOrTouches(_ other: LineEditHunk) -> Bool {
+            // Pure insertions at the exact same position conflict; otherwise check range overlap.
+            if baseStart == baseEnd && other.baseStart == other.baseEnd {
+                return baseStart == other.baseStart
+            }
+            return baseStart < other.baseEnd && other.baseStart < baseEnd
+        }
+    }
+
+    private nonisolated static func computeLineEditHunks(from base: [String], to target: [String]) -> [LineEditHunk] {
+        let diff = target.difference(from: base)
+        var removed = Set<Int>()
+        var inserted = Set<Int>()
+        for change in diff {
+            switch change {
+            case let .remove(offset, _, _): removed.insert(offset)
+            case let .insert(offset, _, _): inserted.insert(offset)
+            }
+        }
+
+        var hunks: [LineEditHunk] = []
+        var bIdx = 0
+        var tIdx = 0
+        while bIdx < base.count || tIdx < target.count {
+            let bStart = bIdx
+            while bIdx < base.count && removed.contains(bIdx) { bIdx += 1 }
+            let tStart = tIdx
+            while tIdx < target.count && inserted.contains(tIdx) { tIdx += 1 }
+            if bIdx > bStart || tIdx > tStart {
+                hunks.append(LineEditHunk(
+                    baseStart: bStart,
+                    baseEnd: bIdx,
+                    replacement: Array(target[tStart..<tIdx])
+                ))
+            }
+            if bIdx < base.count && tIdx < target.count {
+                bIdx += 1
+                tIdx += 1
+            }
+        }
+        return hunks
     }
 
     // MARK: - Local Agent CLI Interactive Actions
@@ -4248,6 +4987,7 @@ final class AppState {
                 workingDirectory: repo.path,
                 title: title,
                 shellCommand: cmd,
+                extraEnv: makeAgentBridgeEnv(for: repo.path),
                 fontSize: editorFontSize
             )
             if !isAgentSessionSidebarCollapsed {
@@ -4264,6 +5004,364 @@ final class AppState {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+    }
+
+    // MARK: - CLI Installer & Agent Guide
+
+    func refreshCLIInstallStatus() async {
+        cliInstallStatus = await CLIInstaller.checkStatus()
+    }
+
+    func installCLITool() async {
+        isInstallingCLI = true
+        cliInstallMessage = nil
+        defer { isInstallingCLI = false }
+
+        do {
+            let installedURL = try CLIInstaller.install()
+            await refreshCLIInstallStatus()
+            if cliInstallStatus?.isInstallDirInShellPATH == false {
+                cliInstallMessage = "已安装到 \(installedURL.path)，但 ~/.local/bin 不在当前 shell PATH 中"
+            } else {
+                cliInstallMessage = "已安装到 \(installedURL.path)"
+            }
+            statusBanner = "已安装 vibegit CLI"
+        } catch {
+            cliInstallMessage = "安装失败：\(error.localizedDescription)"
+        }
+    }
+
+    func copyAgentGuideToPasteboard() {
+        copyTextToPasteboard(AgentPromptBuilder.agentGuideMarkdown)
+        statusBanner = "已复制 vibegit Agent 使用指南"
+    }
+
+    func copyCLIPathExportLine() {
+        copyTextToPasteboard(CLIInstaller.pathExportLine)
+        statusBanner = "已复制 PATH 配置命令"
+    }
+
+    // MARK: - IPC Server (Unix Domain Socket for vibegit CLI)
+
+    func makeAgentBridgeEnv(for repoPath: String) -> [String: String] {
+        var env: [String: String] = [
+            IPCProtocol.envRepoKey: repoPath,
+            IPCProtocol.envRequestIDKey: UUID().uuidString
+        ]
+        if let socketPath = ipcSocketPathProvider?() ?? ipcSocketPathBox.get() {
+            env[IPCProtocol.envSocketKey] = socketPath
+        }
+        return env
+    }
+
+    func startIPCServer(at socketURL: URL = IPCProtocol.defaultSocketURL()) {
+        stopIPCServer()
+        let server = IPCServer(socketURL: socketURL)
+        do {
+            try server.start { [weak self] request in
+                guard let self else {
+                    return .failure(id: request.id, error: "VibeGit GUI 已关闭")
+                }
+                return await self.handleIPCRequest(request)
+            }
+            self.ipcServer = server
+            self.ipcSocketPathBox.set(socketURL.path)
+        } catch {
+            self.ipcServer = nil
+            self.ipcSocketPathBox.set(nil)
+        }
+    }
+
+    func stopIPCServer() {
+        ipcServer?.stop()
+        ipcServer = nil
+        ipcSocketPathBox.set(nil)
+    }
+
+    func confirmPendingRunConfigProposal(selectedIDs: Set<UUID>) {
+        guard let proposal = pendingRunConfigProposal else { return }
+        let selected = proposal.configurations.filter { selectedIDs.contains($0.id) }
+        guard !selected.isEmpty else {
+            pendingRunConfigProposal = nil
+            return
+        }
+
+        ensureRunConfigurationsLoaded(for: proposal.repoPath)
+        var configs = runConfigurationsByRepo[proposal.repoPath] ?? []
+        for var incoming in selected {
+            incoming.source = .agent
+            let lowerName = incoming.displayName.lowercased()
+            if let existingIdx = configs.firstIndex(where: { $0.displayName.lowercased() == lowerName }) {
+                configs[existingIdx] = incoming
+            } else {
+                configs.append(incoming)
+            }
+        }
+        saveRunConfigurations(configs, selectedID: selected.first?.id, for: proposal.repoPath)
+        pendingRunConfigProposal = nil
+        statusBanner = "已保存 \(selected.count) 个运行配置"
+    }
+
+    func dismissPendingRunConfigProposal() {
+        pendingRunConfigProposal = nil
+    }
+
+    private func normalizedRepoPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func resolveIPCTargetRepo(requestedPath: String?) -> (repo: RepoItem?, resolvedPath: String)? {
+        if let requestedPath, !requestedPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normReq = normalizedRepoPath(requestedPath)
+            if let matched = repos.first(where: { !$0.isRemote && normalizedRepoPath($0.path) == normReq }) {
+                return (matched, matched.path)
+            }
+            if let root = try? StandaloneGitHelper.resolveRepoRoot(from: normReq) {
+                if let matched = repos.first(where: { !$0.isRemote && normalizedRepoPath($0.path) == root }) {
+                    return (matched, matched.path)
+                }
+                return (nil, root)
+            }
+            return (nil, normReq)
+        }
+        if let active = activeRepo, !active.isRemote {
+            return (active, active.path)
+        }
+        return nil
+    }
+
+    private func isSameActiveRepo(_ repoPath: String) -> Bool {
+        guard let active = activeRepo, !active.isRemote else { return false }
+        return normalizedRepoPath(active.path) == normalizedRepoPath(repoPath)
+    }
+
+    func handleIPCRequest(_ request: IPCRequest) async -> IPCResponse {
+        do {
+            switch request.command {
+            case .ping:
+                return .success(id: request.id, payload: .message(IPCMessageResult(message: "pong")))
+
+            case let .status(repoPath):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                if isSameActiveRepo(target.resolvedPath), let active = target.repo {
+                    let flags = StandaloneGitHelper.operationFlags(at: active.path)
+                    let changes = workingChanges.map { change in
+                        IPCFileChange(
+                            path: change.path,
+                            status: change.status.label,
+                            checked: change.isChecked,
+                            isConflicted: change.status == .unmerged
+                        )
+                    }
+                    let result = IPCStatusResult(
+                        repoPath: active.path,
+                        repoName: active.name,
+                        branch: active.branch,
+                        isMerging: flags.isMerging,
+                        isRebasing: flags.isRebasing,
+                        isCherryPicking: flags.isCherryPicking || isCherryPickInProgress,
+                        hasConflicts: hasMergeConflicts,
+                        changes: changes,
+                        source: "gui"
+                    )
+                    return .success(id: request.id, payload: .status(result))
+                } else {
+                    let result = try StandaloneGitHelper.status(at: target.resolvedPath)
+                    return .success(id: request.id, payload: .status(result))
+                }
+
+            case let .commitContext(repoPath, amend, paths):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                if isSameActiveRepo(target.resolvedPath), let active = target.repo {
+                    let useAmend = amend ?? isAmend
+                    let selectedFiles: [FileChange]
+                    if let paths, !paths.isEmpty {
+                        let pathSet = Set(paths)
+                        selectedFiles = workingChanges.filter { pathSet.contains($0.path) }
+                    } else {
+                        selectedFiles = workingChanges.filter(\.isChecked)
+                    }
+                    let context = try await gitRunner(for: active).commitDiffContext(
+                        at: active.path,
+                        files: selectedFiles,
+                        amend: useAmend
+                    )
+                    let result = IPCCommitContextResult(
+                        repoPath: active.path,
+                        branch: active.branch,
+                        amend: useAmend,
+                        checkedPaths: selectedFiles.map(\.path),
+                        diffText: context.diffText,
+                        previousMessage: context.previousMessage,
+                        language: agentConfig.language,
+                        useConventionalCommits: agentConfig.useConventionalCommits,
+                        source: "gui"
+                    )
+                    return .success(id: request.id, payload: .commitContext(result))
+                } else {
+                    let result = try StandaloneGitHelper.commitContext(
+                        at: target.resolvedPath,
+                        amend: amend ?? false,
+                        paths: paths,
+                        config: agentConfig
+                    )
+                    return .success(id: request.id, payload: .commitContext(result))
+                }
+
+            case let .setCommitMessage(repoPath, message):
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    return .failure(id: request.id, error: "提交信息不能为空")
+                }
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                if isSameActiveRepo(target.resolvedPath) {
+                    commitMessage = trimmed
+                    statusBanner = "Agent 已填入提交信息"
+                } else if let repo = target.repo {
+                    var draft = commitDraftsByRepoID[repo.id] ?? RepoCommitDraft(message: "", isAmend: false)
+                    draft.message = trimmed
+                    commitDraftsByRepoID[repo.id] = draft
+                } else {
+                    return .failure(id: request.id, error: "仓库未在 VibeGit GUI 中打开：\(target.resolvedPath)")
+                }
+                return .success(id: request.id, payload: .message(IPCMessageResult(message: "已填入提交信息（未自动提交）")))
+
+            case let .conflictsList(repoPath):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                let result = try StandaloneGitHelper.listConflicts(at: target.resolvedPath)
+                return .success(id: request.id, payload: .conflictsList(result))
+
+            case let .conflictsShow(repoPath, filePath):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                let result = try StandaloneGitHelper.showConflict(at: target.resolvedPath, relativePath: filePath)
+                return .success(id: request.id, payload: .conflictShow(result))
+
+            case let .conflictsMarkResolved(repoPath, filePath):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                let result = try StandaloneGitHelper.markResolved(at: target.resolvedPath, relativePath: filePath)
+                if isSameActiveRepo(target.resolvedPath) {
+                    await refreshWorkingStatusOnly()
+                    if result.remainingConflicts == 0 {
+                        statusBanner = "所有冲突已解决，请检查后继续合并/变基"
+                    } else {
+                        statusBanner = "已标记解决 \(filePath)（剩余 \(result.remainingConflicts) 个冲突）"
+                    }
+                }
+                return .success(id: request.id, payload: .conflictMarkResolved(result))
+
+            case .errorLast:
+                let result = IPCErrorLastResult(
+                    repoPath: activeRepo?.path,
+                    hasError: errorInfo != nil,
+                    title: errorInfo?.title,
+                    detail: errorInfo?.detail,
+                    branch: activeRepo?.branch,
+                    hasRemotes: branches.contains { $0.isRemote }
+                )
+                return .success(id: request.id, payload: .errorLast(result))
+
+            case let .setErrorExplanation(_, markdown):
+                let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    return .failure(id: request.id, error: "报错解释内容不能为空")
+                }
+                errorAnalysisFailure = nil
+                errorAnalysisResult = trimmed
+                statusBanner = "Agent 已写入报错解释"
+                if errorInfo != nil {
+                    showErrorDetailSheet = true
+                }
+                return .success(id: request.id, payload: .message(IPCMessageResult(message: "已写入报错解释")))
+
+            case let .runConfigList(repoPath):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                ensureRunConfigurationsLoaded(for: target.resolvedPath)
+                let configs = runConfigurationsByRepo[target.resolvedPath] ?? []
+                return .success(id: request.id, payload: .runConfigList(IPCRunConfigListResult(repoPath: target.resolvedPath, configurations: configs)))
+
+            case let .runConfigPropose(repoPath, proposal):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                let configs = proposal.configurations.map { $0.toRunConfiguration() }.filter(\.hasExecutableSteps)
+                guard !configs.isEmpty else {
+                    return .failure(id: request.id, error: "提案中没有有效的运行配置命令")
+                }
+                var warningsByID: [UUID: [RunCommandRiskWarning]] = [:]
+                var flatWarnings: [String] = []
+                for cfg in configs {
+                    let warnings = RunCommandSafetyChecker.inspect(cfg, workspaceRoot: target.resolvedPath)
+                    if !warnings.isEmpty {
+                        warningsByID[cfg.id] = warnings
+                        flatWarnings.append(contentsOf: warnings.map { "[\(cfg.displayName)] \($0.reason)" })
+                    }
+                }
+                pendingRunConfigProposal = PendingRunConfigProposal(
+                    id: UUID(),
+                    repoPath: target.resolvedPath,
+                    repoName: (target.resolvedPath as NSString).lastPathComponent,
+                    summary: proposal.summary,
+                    configurations: configs,
+                    warningsByConfigID: warningsByID
+                )
+                statusBanner = "收到 Agent 提交的 \(configs.count) 个运行配置提案，请确认"
+                (NSApp as NSApplication?)?.activate(ignoringOtherApps: true)
+                return .success(id: request.id, payload: .runConfigAction(IPCRunConfigActionResult(
+                    repoPath: target.resolvedPath,
+                    status: "proposed",
+                    count: configs.count,
+                    names: configs.map(\.displayName),
+                    warnings: flatWarnings
+                )))
+
+            case let .runConfigAdd(repoPath, input, replaceExisting):
+                guard let target = resolveIPCTargetRepo(requestedPath: repoPath) else {
+                    return .failure(id: request.id, error: "当前没有打开本地 Git 仓库，请传入 --repo <path>")
+                }
+                var cfg = input.toRunConfiguration()
+                cfg.source = .agent
+                guard cfg.hasExecutableSteps else {
+                    return .failure(id: request.id, error: "运行配置缺少有效命令")
+                }
+                let warnings = RunCommandSafetyChecker.inspect(cfg, workspaceRoot: target.resolvedPath)
+                ensureRunConfigurationsLoaded(for: target.resolvedPath)
+                var configs = runConfigurationsByRepo[target.resolvedPath] ?? []
+                let lowerName = cfg.displayName.lowercased()
+                let status: String
+                if replaceExisting, let idx = configs.firstIndex(where: { $0.displayName.lowercased() == lowerName }) {
+                    configs[idx] = cfg
+                    status = "updated"
+                } else {
+                    configs.append(cfg)
+                    status = "added"
+                }
+                saveRunConfigurations(configs, selectedID: cfg.id, for: target.resolvedPath)
+                statusBanner = "Agent 已\(status == "updated" ? "更新" : "添加")运行配置「\(cfg.displayName)」"
+                return .success(id: request.id, payload: .runConfigAction(IPCRunConfigActionResult(
+                    repoPath: target.resolvedPath,
+                    status: status,
+                    count: 1,
+                    names: [cfg.displayName],
+                    warnings: warnings.map(\.reason)
+                )))
+            }
+        } catch {
+            return .failure(id: request.id, error: error.localizedDescription)
+        }
     }
 
     // MARK: - Lightweight Run Configuration Triggers

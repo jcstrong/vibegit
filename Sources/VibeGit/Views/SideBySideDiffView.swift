@@ -372,7 +372,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             rightContainer.isHidden = false
             splitView.needsEqualSplit = true
             splitView.scheduleEqualSplitIfNeeded()
-        case .sourceOnly:
+        case .rendered, .sourceOnly:
             unifiedContainer.isHidden = true
             coordinator.clearUnifiedBuffer()
             splitView.isHidden = false
@@ -961,6 +961,8 @@ struct SideBySideDiffView: NSViewRepresentable {
                     rightHeaderLabel?.stringValue = "工作区版本"
                 case .unified:
                     rightHeaderLabel?.stringValue = "单栏 Diff"
+                case .rendered:
+                    rightHeaderLabel?.stringValue = "Markdown 预览"
                 case .sourceOnly:
                     rightHeaderLabel?.stringValue = "源码编辑"
                 }
@@ -992,7 +994,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                 let sharedWidth = max(leftWidth, rightWidth)
                 leftScroll?.applyContentWidth(sharedWidth, allowShrink: allowShrink)
                 rightScroll?.applyContentWidth(sharedWidth, allowShrink: allowShrink)
-            case .sourceOnly:
+            case .rendered, .sourceOnly:
                 let leftWidth = leftTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
                 let rightWidth = rightTextView.map { requiredContentWidth(for: $0, fontSize: fontSize, isDark: isDark) } ?? 0
                 leftScroll?.applyContentWidth(leftWidth, allowShrink: allowShrink)

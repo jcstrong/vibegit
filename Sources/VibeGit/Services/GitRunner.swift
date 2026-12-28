@@ -309,17 +309,61 @@ struct GitRunner: Sendable {
         }
     }
 
+    func readWorkingFileRawData(
+        in directory: String,
+        relativePath: String,
+        maxBytes: Int? = nil
+    ) async throws -> Data {
+        if let sshHost {
+            let remoteFilePath = Self.joinPath(directory, relativePath)
+            return try await sshTransport.readRemoteFile(
+                host: sshHost,
+                remoteFilePath: remoteFilePath,
+                maxBytes: maxBytes
+            )
+        }
+        let fileURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
+        if let maxBytes {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            return try handle.read(upToCount: maxBytes) ?? Data()
+        }
+        return try Data(contentsOf: fileURL)
+    }
+
+    @discardableResult
+    func writeWorkingFileData(
+        in directory: String,
+        relativePath: String,
+        data: Data,
+        expectedSHA256: String? = nil
+    ) async throws -> String {
+        if let sshHost {
+            let remoteFilePath = Self.joinPath(directory, relativePath)
+            return try await sshTransport.writeRemoteFile(
+                host: sshHost,
+                remoteFilePath: remoteFilePath,
+                data: data,
+                expectedSHA256: expectedSHA256
+            )
+        }
+        let fileURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
+        return try FaithfulTextFile.writeDataSafely(
+            data,
+            to: fileURL,
+            expectedSHA256: expectedSHA256
+        )
+    }
+
     func writeWorkingFile(in directory: String, relativePath: String, content: String) async throws {
         guard let data = content.data(using: .utf8) else {
             throw GitError.invalidInput("无效的 UTF-8 内容")
         }
-        if let sshHost {
-            let remoteFilePath = Self.joinPath(directory, relativePath)
-            try await sshTransport.writeRemoteFile(host: sshHost, remoteFilePath: remoteFilePath, data: data)
-            return
-        }
-        let fileURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
-        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+        _ = try await writeWorkingFileData(
+            in: directory,
+            relativePath: relativePath,
+            data: data
+        )
     }
 
     func workingFileExists(in directory: String, relativePath: String) async -> Bool {
@@ -423,6 +467,18 @@ struct GitRunner: Sendable {
         }
         let trimmed = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func headCommitDate(at path: String) async -> Date? {
+        guard let output = try? await run(in: path, arguments: ["log", "-1", "--format=%ct", "HEAD"]),
+              output.exitCode == 0 else {
+            return nil
+        }
+        let trimmed = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let seconds = TimeInterval(trimmed), seconds > 0 else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     func currentBranch(at path: String) async -> String {
@@ -870,8 +926,11 @@ struct GitRunner: Sendable {
         if let reason = decodedWorking.guardReason {
             return .largeOrBinary(reason: reason, fileSizeBytes: workingRead.sizeBytes)
         }
-        let workingContent = decodedWorking.text ?? ""
         let isTruncated = forcePreview && workingRead.sizeBytes > Self.forcePreviewMaxBytes
+        let workingFaithfulFile: FaithfulTextFile? = (!isTruncated && decodedWorking.encodingName == nil)
+            ? FaithfulTextFile.parseUTF8(data: workingRead.data ?? Data())
+            : nil
+        let workingContent = workingFaithfulFile?.normalizedText ?? (decodedWorking.text ?? "")
 
         // Untracked or newly added (including unborn HEAD): left is empty, all right lines are added
         if status == .untracked || status == .added {
@@ -881,7 +940,8 @@ struct GitRunner: Sendable {
                 unifiedDiff: "",
                 isTruncatedPreview: isTruncated,
                 fileSizeBytes: workingRead.sizeBytes,
-                detectedEncodingName: decodedWorking.encodingName
+                detectedEncodingName: decodedWorking.encodingName,
+                workingFaithfulFile: workingFaithfulFile
             )
         }
 
@@ -932,7 +992,8 @@ struct GitRunner: Sendable {
             unifiedDiff: unifiedDiff,
             isTruncatedPreview: isTruncated || (forcePreview && headBlob.sizeBytes > Self.forcePreviewMaxBytes),
             fileSizeBytes: workingRead.sizeBytes,
-            detectedEncodingName: decodedWorking.encodingName
+            detectedEncodingName: decodedWorking.encodingName,
+            workingFaithfulFile: workingFaithfulFile
         )
     }
 

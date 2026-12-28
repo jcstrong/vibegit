@@ -22,6 +22,15 @@ struct DiffWorkspaceView: View {
         !isActiveTerminalTab && appState.activeWorkspaceTab?.kind == .sourceFile
     }
 
+    private var isActiveMarkdownDocument: Bool {
+        guard let path = appState.diffTarget?.filePath else { return false }
+        return FileTypeIcon.descriptor(for: path).language == .markdown
+    }
+
+    private var isShowingRenderedMarkdown: Bool {
+        isActiveMarkdownDocument && appState.diffDisplayMode == .rendered
+    }
+
     var body: some View {
         @Bindable var state = appState
 
@@ -111,11 +120,12 @@ struct DiffWorkspaceView: View {
 
                 if let target = appState.diffTarget {
                     // Display Mode Picker: Side-by-Side / Unified / Source
+                    let modes = DiffDisplayMode.availableModes(for: target.filePath, isSourceTab: false)
                     Picker("", selection: Binding(
                         get: { appState.diffDisplayMode },
                         set: { appState.setUserDiffDisplayMode($0) }
                     )) {
-                        ForEach(DiffDisplayMode.allCases) { mode in
+                        ForEach(modes) { mode in
                             Label(mode.title, systemImage: mode.systemImage)
                                 .tag(mode)
                         }
@@ -123,11 +133,15 @@ struct DiffWorkspaceView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(width: 176)
+                    .frame(width: modes.count >= 4 ? 228 : 176)
                     .fixedSize()
-                    .help(appState.shortcutManager.tooltip("切换 双排并排 / 单栏统一 / 仅源码编辑 模式", for: .cycleDiffMode))
+                    .help(appState.shortcutManager.tooltip("切换显示模式", for: .cycleDiffMode))
 
                     // In-file Find, External Editor & Finder buttons
+                    if isShowingRenderedMarkdown && !appState.markdownHeadings.isEmpty {
+                        markdownTOCMenu
+                    }
+
                     IslandIconButton(
                         systemImage: "magnifyingglass",
                         helpText: appState.shortcutManager.tooltip("文件内搜索", for: .findInFile)
@@ -311,30 +325,63 @@ struct DiffWorkspaceView: View {
                             Divider()
                         }
 
-                        ZStack(alignment: .topTrailing) {
-                            SideBySideDiffView(
-                                diffResult: result,
-                                filePath: target.filePath,
-                                isEditable: target.isEditable,
-                                displayMode: appState.diffDisplayMode,
-                                fontSize: appState.editorFontSize,
-                                clearToken: appState.diffClearToken,
-                                rightContentOverride: appState.hasUnsavedDiffEdits ? appState.editedRightContent : nil,
-                                scrollTarget: scrollTarget,
-                                findHighlights: appState.inFileFindState.highlightPayload(),
-                                onCaretChanged: { offset in
-                                    appState.inFileFindState.lastEditorCaretOffset = offset
-                                },
-                                onRevertHunk: target.isEditable ? { hunk in
-                                    Task { await appState.revertHunk(hunk) }
-                                } : nil
-                            ) { updatedText in
-                                appState.updateEditedRightContent(updatedText)
-                                if appState.inFileFindState.isPresented {
-                                    appState.refreshInFileFind(preserveCurrentLocation: true, scrollToActive: false)
+                        if !isShowingRenderedMarkdown && appState.externalDiskConflictPath == target.filePath {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("外部进程修改了此文件，与本地未保存修改重叠。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Button("保留本地并保存") {
+                                    Task { await appState.saveEditedRightContent(forceOverwrite: true) }
                                 }
+                                .controlSize(.small)
+                                Button("重新加载磁盘") {
+                                    Task { await appState.reloadCurrentFileFromDisk() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.orange.opacity(0.14))
+                            Divider()
+                        }
+
+                        ZStack(alignment: .topTrailing) {
+                            if isShowingRenderedMarkdown {
+                                MarkdownWorkspacePaneView(
+                                    filePath: target.filePath,
+                                    isEditable: target.isEditable
+                                )
+                                .environment(appState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                SideBySideDiffView(
+                                    diffResult: result,
+                                    filePath: target.filePath,
+                                    isEditable: target.isEditable,
+                                    displayMode: appState.diffDisplayMode,
+                                    fontSize: appState.editorFontSize,
+                                    clearToken: appState.diffClearToken,
+                                    rightContentOverride: appState.hasUnsavedDiffEdits ? appState.editedRightContent : nil,
+                                    scrollTarget: scrollTarget,
+                                    findHighlights: appState.inFileFindState.highlightPayload(),
+                                    onCaretChanged: { offset in
+                                        appState.inFileFindState.lastEditorCaretOffset = offset
+                                    },
+                                    onRevertHunk: target.isEditable ? { hunk in
+                                        Task { await appState.revertHunk(hunk) }
+                                    } : nil
+                                ) { updatedText in
+                                    appState.updateEditedRightContent(updatedText)
+                                    if appState.inFileFindState.isPresented {
+                                        appState.refreshInFileFind(preserveCurrentLocation: true, scrollToActive: false)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
 
                             if appState.inFileFindState.isPresented {
                                 InFileFindBarView()
@@ -547,6 +594,32 @@ struct DiffWorkspaceView: View {
             } else if isActiveSourceTab || !terminalTabs.isEmpty {
                 HStack(spacing: 6) {
                     if isActiveSourceTab {
+                        if isActiveMarkdownDocument {
+                            let mdModes = DiffDisplayMode.availableModes(
+                                for: appState.diffTarget?.filePath ?? "README.md",
+                                isSourceTab: true
+                            )
+                            Picker("", selection: Binding(
+                                get: { appState.diffDisplayMode == .rendered ? .rendered : .sourceOnly },
+                                set: { appState.setUserDiffDisplayMode($0) }
+                            )) {
+                                ForEach(mdModes) { mode in
+                                    Label(mode.title, systemImage: mode.systemImage)
+                                        .tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(width: 116)
+                            .fixedSize()
+                            .help("切换 Markdown 预览 / 源码模式")
+
+                            if isShowingRenderedMarkdown && !appState.markdownHeadings.isEmpty {
+                                markdownTOCMenu
+                            }
+                        }
+
                         if appState.canOpenInFileFind {
                             IslandIconButton(
                                 systemImage: "magnifyingglass",
@@ -579,6 +652,26 @@ struct DiffWorkspaceView: View {
             }
         }
         .background(XcodeTheme.islandHeaderSurface)
+    }
+
+    @ViewBuilder
+    private var markdownTOCMenu: some View {
+        Menu {
+            ForEach(appState.markdownHeadings) { heading in
+                Button {
+                    appState.scrollMarkdownToHeading(heading)
+                } label: {
+                    let indent = String(repeating: "  ", count: max(0, heading.level - 1))
+                    Text("\(indent)\(heading.text)")
+                }
+            }
+        } label: {
+            Label("大纲", systemImage: "list.bullet.indent")
+                .font(.system(size: 11))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("文档大纲跳转")
     }
 
     @ViewBuilder

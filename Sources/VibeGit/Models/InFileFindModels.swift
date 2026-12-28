@@ -325,7 +325,7 @@ final class InFileFindState {
         let secondaryLeftText: String?
 
         switch displayMode {
-        case .sourceOnly:
+        case .rendered, .sourceOnly:
             targetPane = .right
             primaryText = rightText
             secondaryLeftText = nil

@@ -78,6 +78,43 @@ struct TerminalPanelView: View {
                     }
                 }
 
+                if pane == .runBottom,
+                   let tab = selectedTab,
+                   tab.isRunTab,
+                   !tab.isRunning,
+                   (tab.exitCode ?? 0) != 0 {
+                    Button {
+                        appState.diagnoseFailedRunTab(tab)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10))
+                            Text("AI 诊断修复")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(SwiftUI.Color.red.opacity(0.14))
+                        .foregroundStyle(SwiftUI.Color.red)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("将失败步骤与终端日志交给 AI 诊断并生成配置修复提案")
+                }
+
+                if let tab = selectedTab, appState.activeRepo != nil {
+                    Button {
+                        appState.freezeTerminalToRunConfig(tab: tab)
+                    } label: {
+                        Image(systemName: "pin.square")
+                            .font(.system(size: 11.5))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("将近期终端命令固化为运行配置（AI 去噪提炼）")
+                }
+
                 Button {
                     appState.createNewTerminalTab(in: pane)
                 } label: {

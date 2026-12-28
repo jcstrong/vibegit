@@ -5,6 +5,8 @@ enum AIDecisionResult: Equatable, Sendable {
     case autoExecute(explanation: String, operations: [AIGitOperation])
     /// Multi-branch user intent or destructive action -> ask the user once via an interactive option card.
     case askOnce(explanation: String, prompt: AIChoicePrompt)
+    /// Proposed Run Configurations (create/update/discover/freeze/diagnose) -> render inline confirmation card.
+    case proposeRunConfigs(explanation: String, proposal: AIRunConfigProposal)
     /// Pure explanation or conversational reply without pending actions.
     case messageOnly(reply: String)
 }
@@ -254,6 +256,61 @@ struct AIGitAgentService: Sendable {
         let question: String?
         let operations: [RawOperation]?
         let options: [RawOption]?
+        let runConfigProposal: RawRunConfigProposal?
+    }
+
+    private struct RawRunConfigProposal: Decodable {
+        struct RawEnv: Decodable {
+            let key: String
+            let value: String
+            let isEnabled: Bool?
+        }
+
+        struct RawStep: Decodable {
+            let name: String?
+            let command: String
+            let workingDirectory: String?
+            let onFailure: String?
+            let timeoutSeconds: Int?
+            let env: [RawEnv]?
+        }
+
+        struct RawLifecycle: Decodable {
+            let port: Int?
+            let processName: String?
+            let restartPolicy: String?
+            let gracefulTimeoutSeconds: Int?
+            let healthCheckURL: String?
+            let healthCheckTimeoutSeconds: Int?
+            let openURLOnReady: String?
+            let notifyOnComplete: Bool?
+        }
+
+        struct RawTriggers: Decodable {
+            let watchPaths: [String]?
+            let watchAction: String?
+            let onGitCommit: Bool?
+            let onBranchSwitch: Bool?
+        }
+
+        struct RawConfig: Decodable {
+            let action: String?
+            let targetConfigID: String?
+            let id: String?
+            let name: String
+            let description: String?
+            let mode: String?
+            let workingDirectory: String?
+            let steps: [RawStep]?
+            let command: String?
+            let env: [RawEnv]?
+            let lifecycle: RawLifecycle?
+            let triggers: RawTriggers?
+        }
+
+        let summary: String?
+        let warnings: [String]?
+        let configurations: [RawConfig]?
     }
 
     static func buildSystemPrompt(
@@ -286,9 +343,16 @@ struct AIGitAgentService: Sendable {
         - Local GitHub CLI (`gh`) authenticated: \(ghAuth)
         - Local GitLab CLI (`glab`) authenticated: \(glabAuth)
 
+        Run Configuration Capability (IMPORTANT):
+        When the user asks to create, modify, discover, freeze (from terminal logs or prior chat commands), or diagnose/fix a Run Configuration (运行配置 / 启动 / 重启 / 构建流程 / 端口服务), respond with `"mode": "propose_run_configs"` and populate `"runConfigProposal"`.
+        - Never pretend you already saved the configuration; the UI renders an inline confirmation card where the user clicks to save or run.
+        - Reuse `${WORKSPACE_ROOT}`, `${REPO_NAME}`, `${BRANCH}`, and `${PORT}` variables where appropriate.
+        - When updating an existing configuration from `[Project Context & Existing Run Configurations]`, set `"action": "update"` and `"targetConfigID"` to its exact UUID.
+        - When freezing terminal history, denoise exploratory commands (`ls`, `pwd`, `cd` retries, failed attempts) and keep only the clean reproducible steps.
+
         JSON Schema:
         {
-          "mode": "auto_execute" | "ask_once" | "message_only",
+          "mode": "auto_execute" | "ask_once" | "propose_run_configs" | "message_only",
           "explanation": "Concise diagnosis or response",
           "operations": [
             { "type": "git", "args": ["pull", "--rebase"] }
@@ -310,7 +374,39 @@ struct AIGitAgentService: Sendable {
                 { "type": "git", "args": ["push"] }
               ]
             }
-          ]
+          ],
+          "runConfigProposal": {
+            "summary": "Brief summary of proposed run configurations",
+            "warnings": ["Optional prerequisite or risk note"],
+            "configurations": [
+              {
+                "action": "create" | "update",
+                "targetConfigID": "exact existing UUID when action == update",
+                "name": "Build & Restart API",
+                "description": "Short purpose",
+                "mode": "oneshot" | "service",
+                "workingDirectory": ".",
+                "steps": [
+                  { "name": "Build", "command": "go build .", "workingDirectory": "", "onFailure": "abort" | "continue", "timeoutSeconds": 120 }
+                ],
+                "env": [{ "key": "PORT", "value": "8080" }],
+                "lifecycle": {
+                  "port": 8080,
+                  "processName": null,
+                  "restartPolicy": "gracefulPortKill" | "processNameKill" | "none",
+                  "healthCheckURL": "http://127.0.0.1:${PORT}/health",
+                  "openURLOnReady": null,
+                  "notifyOnComplete": false
+                },
+                "triggers": {
+                  "watchPaths": ["src/"],
+                  "watchAction": "prompt" | "autoRun",
+                  "onGitCommit": false,
+                  "onBranchSwitch": false
+                }
+              }
+            ]
+          }
         }
 
         Supported operation objects in `operations`:
@@ -326,6 +422,8 @@ struct AIGitAgentService: Sendable {
         latestSnapshot: String,
         capabilities: [RemoteHostingProvider: CLIHostingCapability],
         config: AIConfig,
+        projectContext: String? = nil,
+        existingRunConfigs: [RunConfiguration] = [],
         urlSession: URLSession = .shared
     ) async throws -> AIDecisionResult {
         let trimmedModel = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -351,6 +449,7 @@ struct AIGitAgentService: Sendable {
         ]
 
         // Build conversation history including execution outputs so follow-up turns preserve full context
+        let trimmedProjectContext = projectContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         for (idx, msg) in session.messages.enumerated() {
             switch msg.role {
             case .user:
@@ -360,6 +459,9 @@ struct AIGitAgentService: Sendable {
                 } else if idx == session.messages.count - 1 {
                     content += "\n\n[Latest Repository Snapshot]\n\(latestSnapshot)"
                 }
+                if idx == session.messages.count - 1 && !trimmedProjectContext.isEmpty {
+                    content += "\n\n[Project Context & Existing Run Configurations]\n\(trimmedProjectContext)"
+                }
                 chatMessages.append(.init(role: "user", content: content))
 
             case .assistant:
@@ -367,6 +469,10 @@ struct AIGitAgentService: Sendable {
                 if let choice = msg.choicePrompt, let selectedID = choice.selectedOptionID,
                    let selectedOpt = choice.options.first(where: { $0.id == selectedID }) {
                     parts.append("[User selected option: \(selectedOpt.title)]")
+                }
+                if let proposal = msg.runConfigProposal, !proposal.items.isEmpty {
+                    let names = proposal.items.map { "\($0.action.rawValue):\($0.configuration.displayName)" }.joined(separator: ", ")
+                    parts.append("[Proposed run configs: \(names)]")
                 }
                 if !msg.executions.isEmpty {
                     let execSummary = msg.executions.map {
@@ -389,7 +495,7 @@ struct AIGitAgentService: Sendable {
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = 45
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -409,13 +515,23 @@ struct AIGitAgentService: Sendable {
         }
 
         let rawContent = try CommitMessageGenerator.parseChatCompletionResponse(data, sanitize: false)
-        let parsed = Self.parseModelDecision(rawContent, defaultRepoName: session.repoName)
+        let parsed = Self.parseModelDecision(
+            rawContent,
+            defaultRepoName: session.repoName,
+            existingRunConfigs: existingRunConfigs,
+            workspaceRoot: session.repoPath
+        )
         return Self.enforceSafetyGuardrails(parsed)
     }
 
     // MARK: - Resilient JSON Decision Parser
 
-    static func parseModelDecision(_ rawText: String, defaultRepoName: String) -> AIDecisionResult {
+    static func parseModelDecision(
+        _ rawText: String,
+        defaultRepoName: String,
+        existingRunConfigs: [RunConfiguration] = [],
+        workspaceRoot: String? = nil
+    ) -> AIDecisionResult {
         let extractedJSON = extractJSONObjectString(from: rawText)
         guard let jsonData = extractedJSON.data(using: .utf8),
               let envelope = try? JSONDecoder().decode(RawModelEnvelope.self, from: jsonData) else {
@@ -465,9 +581,167 @@ struct AIGitAgentService: Sendable {
             )
             return .askOnce(explanation: explanation, prompt: prompt)
 
+        case "propose_run_configs":
+            guard let rawProposal = envelope.runConfigProposal,
+                  let rawConfigs = rawProposal.configurations,
+                  !rawConfigs.isEmpty else {
+                return .messageOnly(reply: explanation.isEmpty ? rawText : explanation)
+            }
+
+            let items: [AIRunConfigProposalItem] = rawConfigs.compactMap { rawCfg in
+                convertRunConfigProposalItem(
+                    rawCfg,
+                    existingRunConfigs: existingRunConfigs,
+                    workspaceRoot: workspaceRoot
+                )
+            }
+            guard !items.isEmpty else {
+                return .messageOnly(reply: explanation.isEmpty ? rawText : explanation)
+            }
+
+            let summary = rawProposal.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let proposal = AIRunConfigProposal(
+                summary: summary.isEmpty ? explanation : summary,
+                items: items,
+                warnings: (rawProposal.warnings ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            )
+            return .proposeRunConfigs(
+                explanation: explanation.isEmpty ? proposal.summary : explanation,
+                proposal: proposal
+            )
+
         default:
             return .messageOnly(reply: explanation.isEmpty ? rawText : explanation)
         }
+    }
+
+    private static func convertRunConfigProposalItem(
+        _ raw: RawRunConfigProposal.RawConfig,
+        existingRunConfigs: [RunConfiguration],
+        workspaceRoot: String?
+    ) -> AIRunConfigProposalItem? {
+        let trimmedName = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+
+        let steps: [RunStep]
+        if let rawSteps = raw.steps, !rawSteps.isEmpty {
+            steps = rawSteps.enumerated().compactMap { idx, rawStep in
+                let cmd = rawStep.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cmd.isEmpty else { return nil }
+                let stepName = rawStep.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let policy = RunStepFailurePolicy(rawValue: (rawStep.onFailure ?? "abort").lowercased()) ?? .abort
+                let stepEnv = (rawStep.env ?? []).compactMap { env -> RunEnvVar? in
+                    let k = env.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !k.isEmpty else { return nil }
+                    return RunEnvVar(key: k, value: env.value, isEnabled: env.isEnabled ?? true)
+                }
+                return RunStep(
+                    name: stepName.isEmpty ? "步骤 \(idx + 1)" : stepName,
+                    command: cmd,
+                    workingDirectory: rawStep.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                    environmentVariables: stepEnv,
+                    onFailure: policy,
+                    timeoutSeconds: (rawStep.timeoutSeconds ?? 0) > 0 ? rawStep.timeoutSeconds : nil
+                )
+            }
+        } else if let singleCmd = raw.command?.trimmingCharacters(in: .whitespacesAndNewlines), !singleCmd.isEmpty {
+            steps = [RunStep(name: trimmedName, command: singleCmd)]
+        } else {
+            return nil
+        }
+
+        guard !steps.isEmpty else { return nil }
+
+        let requestedAction = (raw.action ?? "create").lowercased()
+        let rawTargetID = (raw.targetConfigID ?? raw.id).flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+        var matchedPrevious: RunConfiguration?
+        if requestedAction == "update" || rawTargetID != nil {
+            if let rawTargetID,
+               let byID = existingRunConfigs.first(where: { $0.id == rawTargetID }) {
+                matchedPrevious = byID
+            } else if let byName = existingRunConfigs.first(where: {
+                $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmedName) == .orderedSame
+            }) {
+                matchedPrevious = byName
+            }
+        }
+
+        let resolvedAction: AIRunConfigProposalAction = matchedPrevious != nil ? .update : .create
+        let configID = matchedPrevious?.id ?? UUID()
+
+        let taskMode = RunTaskMode(rawValue: (raw.mode ?? "oneshot").lowercased()) ?? .oneshot
+        let envVars = (raw.env ?? []).compactMap { env -> RunEnvVar? in
+            let k = env.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty else { return nil }
+            return RunEnvVar(key: k, value: env.value, isEnabled: env.isEnabled ?? true)
+        }
+
+        let lifecycle: RunLifecycleConfig? = raw.lifecycle.flatMap { lc in
+            let port = (lc.port ?? 0) > 0 && (lc.port ?? 0) <= 65535 ? lc.port : nil
+            let procName = lc.processName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedProc = (procName?.isEmpty == false) ? procName : nil
+            let restartPolicy = RunRestartPolicy(rawValue: lc.restartPolicy ?? "") ?? .gracefulPortKill
+            let healthURL = lc.healthCheckURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let openURL = lc.openURLOnReady?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let notify = lc.notifyOnComplete ?? false
+            let postStart: RunPostStartAction? = (healthURL?.isEmpty == false || openURL?.isEmpty == false || notify)
+                ? RunPostStartAction(
+                    healthCheckURL: (healthURL?.isEmpty == false) ? healthURL : nil,
+                    healthCheckTimeoutSeconds: max(5, lc.healthCheckTimeoutSeconds ?? 30),
+                    openURLOnReady: (openURL?.isEmpty == false) ? openURL : nil,
+                    notifyOnComplete: notify
+                )
+                : nil
+            if port == nil && normalizedProc == nil && postStart == nil {
+                return nil
+            }
+            return RunLifecycleConfig(
+                port: port,
+                processName: normalizedProc,
+                restartPolicy: restartPolicy,
+                gracefulTimeoutSeconds: max(1, lc.gracefulTimeoutSeconds ?? 3),
+                postStart: postStart
+            )
+        }
+
+        let triggers: RunTriggerConfig? = raw.triggers.flatMap { tr in
+            let paths = (tr.watchPaths ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let action = RunWatchAction(rawValue: tr.watchAction ?? "") ?? .prompt
+            let onCommit = tr.onGitCommit ?? false
+            let onBranch = tr.onBranchSwitch ?? false
+            if paths.isEmpty && !onCommit && !onBranch {
+                return nil
+            }
+            return RunTriggerConfig(
+                watchPaths: paths,
+                watchAction: action,
+                onGitCommit: onCommit,
+                onBranchSwitch: onBranch
+            )
+        }
+
+        let config = RunConfiguration(
+            id: configID,
+            name: trimmedName,
+            description: raw.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            mode: taskMode,
+            steps: steps,
+            workingDirectory: raw.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            environmentVariables: envVars,
+            lifecycle: lifecycle,
+            triggers: triggers,
+            source: .ai
+        )
+        let warnings = RunCommandSafetyChecker.inspect(config, workspaceRoot: workspaceRoot)
+
+        return AIRunConfigProposalItem(
+            action: resolvedAction,
+            targetConfigID: matchedPrevious?.id,
+            configuration: config,
+            previousConfiguration: matchedPrevious,
+            warnings: warnings
+        )
     }
 
     private static func convertOperation(_ raw: RawModelEnvelope.RawOperation, defaultRepoName: String) -> AIGitOperation? {

@@ -17,17 +17,25 @@ final class FileWatcherService {
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
     nonisolated(unsafe) private var remotePollTask: Task<Void, Never>?
     private var pendingGitMetaChange = false
+    private var pendingChangedPaths = Set<String>()
     private var onChange: ((ChangeScope) -> Void)?
+    private var onPathsChanged: (([String]) -> Void)?
     private let queue = DispatchQueue(label: "com.vibegit.fsevents", qos: .utility)
 
-    func watch(path: String, onChange: @escaping (ChangeScope) -> Void) {
+    func watch(
+        path: String,
+        onChange: @escaping (ChangeScope) -> Void,
+        onPathsChanged: (([String]) -> Void)? = nil
+    ) {
         if watchedPath == path && stream != nil {
             self.onChange = onChange
+            self.onPathsChanged = onPathsChanged
             return
         }
         stop()
         self.watchedPath = path
         self.onChange = onChange
+        self.onPathsChanged = onPathsChanged
 
         let pathsToWatch = [path] as CFArray
         var context = FSEventStreamContext(
@@ -50,6 +58,7 @@ final class FileWatcherService {
             let cfArray = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
             var relevant = false
             var gitMetaChanged = false
+            var changedAbsPaths: [String] = []
 
             for i in 0..<numEvents {
                 guard let rawPtr = CFArrayGetValueAtIndex(cfArray, i) else { continue }
@@ -75,17 +84,22 @@ final class FileWatcherService {
                     // Ignore common build artifacts / caches that churn frequently
                     if pathStr.contains("/.build/") ||
                         pathStr.contains("/node_modules/") ||
-                        pathStr.contains("/.DS_Store") {
+                        pathStr.contains("/.DS_Store") ||
+                        pathStr.contains("/.vibegit/") {
                         continue
                     }
                     relevant = true
+                    if changedAbsPaths.count < 64 {
+                        changedAbsPaths.append(pathStr)
+                    }
                 }
             }
 
             guard relevant else { return }
             let isMeta = gitMetaChanged
+            let capturedPaths = changedAbsPaths
             Task { @MainActor [weak watcher] in
-                watcher?.scheduleDebounce(gitMetaChanged: isMeta)
+                watcher?.scheduleDebounce(gitMetaChanged: isMeta, absolutePaths: capturedPaths)
             }
         }
 
@@ -139,8 +153,10 @@ final class FileWatcherService {
         remotePollTask?.cancel()
         remotePollTask = nil
         pendingGitMetaChange = false
+        pendingChangedPaths.removeAll()
         watchedPath = nil
         onChange = nil
+        onPathsChanged = nil
 
         if let stream {
             FSEventStreamStop(stream)
@@ -150,17 +166,33 @@ final class FileWatcherService {
         }
     }
 
-    private func scheduleDebounce(gitMetaChanged: Bool) {
+    private func scheduleDebounce(gitMetaChanged: Bool, absolutePaths: [String] = []) {
         if gitMetaChanged {
             pendingGitMetaChange = true
+        }
+        if let root = watchedPath, !absolutePaths.isEmpty {
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            for abs in absolutePaths {
+                if abs.hasPrefix(prefix) {
+                    let rel = String(abs.dropFirst(prefix.count))
+                    if !rel.isEmpty {
+                        pendingChangedPaths.insert(rel)
+                    }
+                }
+            }
         }
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled, let self else { return }
             let scope: ChangeScope = self.pendingGitMetaChange ? .gitMetadataChanged : .workingTreeOnly
+            let paths = Array(self.pendingChangedPaths)
             self.pendingGitMetaChange = false
+            self.pendingChangedPaths.removeAll()
             self.onChange?(scope)
+            if !paths.isEmpty {
+                self.onPathsChanged?(paths)
+            }
         }
     }
 

@@ -665,6 +665,34 @@ final class TerminalSessionManager {
         })
     }
 
+    /// Reads recent text output directly from SwiftTerm's buffer without modifying shell HISTFILE or preexec.
+    func recentTerminalOutput(
+        for tab: TerminalTab,
+        maxLines: Int = 120,
+        maxChars: Int = 8000
+    ) -> String {
+        let data = tab.terminalView.getBufferAsData(kind: .active, encoding: .utf8)
+        guard let raw = String(data: data, encoding: .utf8), !raw.isEmpty else {
+            return ""
+        }
+        var lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+
+        while let last = lines.last, last.isEmpty {
+            lines.removeLast()
+        }
+        if lines.count > maxLines {
+            lines = Array(lines.suffix(maxLines))
+        }
+        let joined = lines.joined(separator: "\n")
+        if joined.count > maxChars {
+            return String(joined.suffix(maxChars))
+        }
+        return joined
+    }
+
     func selectTab(id: UUID, for repoKey: String) {
         guard let tab = tabs(for: repoKey).first(where: { $0.id == id }) else { return }
         selectedTabIDByRepo[repoKey] = id

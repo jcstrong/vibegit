@@ -179,6 +179,17 @@ private struct RunConfigurationPopoverView: View {
                     .font(XcodeTheme.panelHeader)
                 Spacer()
                 Button {
+                    isPresented = false
+                    appState.discoverRunConfigurationsWithAI()
+                } label: {
+                    Label("AI 扫描", systemImage: "sparkles")
+                        .font(XcodeTheme.sidebarSecondary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("在 AI 助手中扫描项目并推荐常用运行配置")
+
+                Button {
                     appState.redetectRunConfigurationsForActiveRepo()
                 } label: {
                     Label("自动检测", systemImage: "arrow.clockwise")

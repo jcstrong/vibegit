@@ -150,6 +150,8 @@ final class AppState {
     var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
     var selectedRunConfigIDByRepo: [String: UUID] = [:]
     var showRunConfigEditorSheet: Bool = false
+    var pendingTriggeredRunConfig: RunConfiguration? = nil
+    private var lastAutoTriggerAtByConfigID: [UUID: Date] = [:]
 
     var activeTerminalRepoKey: String { activeRepo?.id ?? "__home__" }
     var activeTerminalWorkingDirectory: String { activeRepo?.path ?? NSHomeDirectory() }
@@ -2123,20 +2125,27 @@ final class AppState {
             }
             return
         }
-        fileWatcher.watch(path: repo.path) { [weak self] scope in
-            guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
-            if scope == .workingTreeOnly && Date() < self.suppressFileWatcherUntil {
-                return
-            }
-            Task { @MainActor in
-                switch scope {
-                case .workingTreeOnly:
-                    await self.refreshWorkingStatusOnly()
-                case .gitMetadataChanged:
-                    await self.smartRefreshActiveRepo()
+        fileWatcher.watch(
+            path: repo.path,
+            onChange: { [weak self] scope in
+                guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
+                if scope == .workingTreeOnly && Date() < self.suppressFileWatcherUntil {
+                    return
                 }
+                Task { @MainActor in
+                    switch scope {
+                    case .workingTreeOnly:
+                        await self.refreshWorkingStatusOnly()
+                    case .gitMetadataChanged:
+                        await self.smartRefreshActiveRepo()
+                    }
+                }
+            },
+            onPathsChanged: { [weak self] relativePaths in
+                guard let self, self.activeRepoID == repoID else { return }
+                self.handleWatchPathsChanged(relativePaths, for: repoID)
             }
-        }
+        )
     }
 
     private func saveCommitDraft(for repoID: String?) {
@@ -2574,6 +2583,7 @@ final class AppState {
             statusBanner = "已切换到分支 \(branch.name)"
             await refreshActiveRepo(forceReloadLog: true)
             await loadBranches()
+            fireGitEventTriggers(isCommit: false)
         } catch {
             reportError(error, title: "切换分支失败")
         }
@@ -2911,6 +2921,7 @@ final class AppState {
             commitDraftsByRepoID.removeValue(forKey: repoID)
             statusBanner = "提交成功"
             await refreshActiveRepo(forceReloadLog: true)
+            fireGitEventTriggers(isCommit: true)
             return true
         } catch {
             reportError(error, title: "提交失败")
@@ -3759,6 +3770,7 @@ final class AppState {
             return
         }
         guard let repo = activeRepo else { return }
+        ensureRunConfigurationsLoaded(for: repo.path)
 
         isAISessionOperating = true
         let repoPath = repo.path
@@ -3835,12 +3847,19 @@ final class AppState {
             }
 
             self.statusBanner = "✨ AI 正在诊断并处理..."
+            let existingConfigs = self.runConfigurationsByRepo[repoPath] ?? []
+            let attachProjectContext = Self.shouldAttachProjectContext(for: userPromptText, source: source)
+            let projectContext = attachProjectContext && !repo.isRemote
+                ? ProjectContextCollector.collect(at: repoPath, existingConfigs: existingConfigs)
+                : nil
             do {
                 let decision = try await self.aiAgentService.evaluateSessionTurn(
                     session: session,
                     latestSnapshot: snapshot,
                     capabilities: caps,
-                    config: self.aiConfig
+                    config: self.aiConfig,
+                    projectContext: projectContext,
+                    existingRunConfigs: existingConfigs
                 )
                 try Task.checkCancellation()
                 await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: Self.isErrorSource(source))
@@ -3894,12 +3913,20 @@ final class AppState {
             await self.persistAISession(session, makeActiveIfVisible: true)
 
             let latestSnapshot = await self.git.collectAIDiagnosticSnapshot(at: session.repoPath)
+            self.ensureRunConfigurationsLoaded(for: session.repoPath)
+            let existingConfigs = self.runConfigurationsByRepo[session.repoPath] ?? []
+            let attachProjectContext = Self.shouldAttachProjectContext(for: trimmed, source: session.source)
+            let projectContext = attachProjectContext && !session.repoPath.hasPrefix("ssh://")
+                ? ProjectContextCollector.collect(at: session.repoPath, existingConfigs: existingConfigs)
+                : nil
             do {
                 let decision = try await self.aiAgentService.evaluateSessionTurn(
                     session: session,
                     latestSnapshot: latestSnapshot,
                     capabilities: self.hostingCapabilities,
-                    config: self.aiConfig
+                    config: self.aiConfig,
+                    projectContext: projectContext,
+                    existingRunConfigs: existingConfigs
                 )
                 try Task.checkCancellation()
                 await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: false)
@@ -4045,6 +4072,253 @@ final class AppState {
             return "请针对提交 `\(String(hash.prefix(8)))`（\(subject)）协助处理。\(suffix)"
         case let .diffHunk(path, summary):
             return "请针对文件 `\(path)` 的变更块 `\(summary)` 协助处理。\(suffix)"
+        case .runConfigDiscovery:
+            return extra.isEmpty
+                ? "请扫描当前项目结构与构建文件，为我推荐 2–4 个最常用的开发/构建/重启运行配置，并输出 runConfigProposal 卡片。"
+                : extra
+        case .runConfigFreeze:
+            return extra.isEmpty
+                ? "请从以下终端记录中去噪并提炼可复用的运行配置步骤，输出 runConfigProposal 卡片。"
+                : extra
+        case let .runConfigDiagnose(configName):
+            return extra.isEmpty
+                ? "运行配置「\(configName)」执行失败，请诊断原因并输出可直接应用的修复提案（action: update）。"
+                : extra
+        }
+    }
+
+    private static func shouldAttachProjectContext(for message: String, source: AIActionSource) -> Bool {
+        switch source {
+        case .runConfigDiscovery, .runConfigFreeze, .runConfigDiagnose:
+            return true
+        default:
+            break
+        }
+        let lower = message.lowercased()
+        let keywords = [
+            "运行配置", "run config", "runconfig", "workflow", "工作流", "流水线",
+            "固化", "freeze", "端口", "port", "重启", "restart", "启动", "构建",
+            "编译", "部署", "deploy", "扫描项目", "服务", "service", "dev server",
+            "oneshot", "触发器", "watch"
+        ]
+        return keywords.contains { lower.contains($0) }
+    }
+
+    // MARK: - AI Run Configuration Entrypoints & Proposal Actions
+
+    func discoverRunConfigurationsWithAI() {
+        guard activeRepo != nil else { return }
+        setAIDrawerVisible(true)
+        let prompt = "请扫描当前项目的目录结构和构建配置文件（package.json / Package.swift / Makefile / go.mod / Cargo.toml / Dockerfile / README 等），推荐 2–4 个最常用的开发/构建/重启运行配置（区分 oneshot 与 service，并尽量填写目标端口与合理步骤），输出 `propose_run_configs` JSON 提案供我预览确认。"
+        triggerAIAction(.runConfigDiscovery, customUserInstruction: prompt)
+    }
+
+    func freezeTerminalToRunConfig(tab: TerminalTab) {
+        guard activeRepo != nil else { return }
+        let output = terminalManager.recentTerminalOutput(for: tab, maxLines: 140, maxChars: 7500)
+        setAIDrawerVisible(true)
+        let snippet = output.isEmpty ? "（当前终端缓冲区为空，请根据刚才对话中的命令或项目结构整理）" : output
+        let instruction = """
+        请从下面这段近期终端输出中提炼并固化一条可复用的运行配置：
+        - 剔除 `ls`、`pwd`、`cd` 试探和失败重试等噪音命令
+        - 合并整理为清晰的多步骤流程，必要时提取 `${PORT}`、`${WORKSPACE_ROOT}`、`${BRANCH}` 等变量
+        - 判断任务模式（`oneshot` 或 `service`）以及是否需要声明目标端口与重启策略
+        - 使用 `propose_run_configs` 输出提案卡片供我确认
+
+        [终端输出摘录]
+        \(snippet)
+        """
+        triggerAIAction(.runConfigFreeze, customUserInstruction: instruction)
+    }
+
+    func diagnoseFailedRunTab(_ tab: TerminalTab) {
+        guard let repo = activeRepo else { return }
+        ensureRunConfigurationsLoaded(for: repo.path)
+        let configName = tab.title
+        let matchedConfig = tab.runConfigID.flatMap { id in
+            activeRunConfigurations.first(where: { $0.id == id })
+        }
+        let stepDetails = tab.stepStates.map { step -> String in
+            let stateText: String
+            switch step.status {
+            case .pending: stateText = "pending"
+            case .running: stateText = "running"
+            case .succeeded(let ms): stateText = "ok (\(ms)ms)"
+            case .failed(let code, let ms): stateText = "FAILED exit=\(code) (\(ms)ms)"
+            case .skipped: stateText = "skipped"
+            }
+            return "  \(step.stepIndex + 1). \(step.name): \(stateText)"
+        }.joined(separator: "\n")
+
+        let output = terminalManager.recentTerminalOutput(for: tab, maxLines: 120, maxChars: 6500)
+        let targetIDHint = matchedConfig.map { "targetConfigID: \"\($0.id.uuidString)\"" } ?? "请按配置名匹配"
+        setAIDrawerVisible(true)
+        let instruction = """
+        运行配置「\(configName)」执行失败（exit code: \(tab.exitCode.map(String.init) ?? "unknown")，\(targetIDHint)）。
+        请结合项目上下文、步骤状态与终端错误日志诊断根因，并使用 `propose_run_configs`（`action: "update"`）输出可直接应用的配置修复提案：
+
+        [步骤状态]
+        \(stepDetails.isEmpty ? "（单步执行）" : stepDetails)
+
+        [终端错误日志]
+        \(output.isEmpty ? "（无可用终端输出）" : output)
+        """
+        triggerAIAction(.runConfigDiagnose(configName: configName), customUserInstruction: instruction)
+    }
+
+    func applyProposedRunConfiguration(
+        sessionID: UUID,
+        messageID: UUID,
+        itemID: UUID,
+        runImmediately: Bool
+    ) {
+        guard let repo = activeRepo else { return }
+        guard var session = activeAISession, session.id == sessionID,
+              let msgIdx = session.messages.firstIndex(where: { $0.id == messageID }),
+              var proposal = session.messages[msgIdx].runConfigProposal,
+              let itemIdx = proposal.items.firstIndex(where: { $0.id == itemID }) else {
+            return
+        }
+
+        let item = proposal.items[itemIdx]
+        var configToSave = item.configuration
+        configToSave.source = .ai
+        ensureRunConfigurationsLoaded(for: repo.path)
+        var list = runConfigurationsByRepo[repo.path] ?? []
+
+        if item.action == .update,
+           let targetID = item.targetConfigID ?? list.first(where: {
+               $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(configToSave.name.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+           })?.id,
+           let existingIdx = list.firstIndex(where: { $0.id == targetID }) {
+            let preservedLocal = list[existingIdx].isLocalOverride
+            let preservedLocalOnly = list[existingIdx].isLocalOnly
+            configToSave = RunConfiguration(
+                id: targetID,
+                name: configToSave.name,
+                description: configToSave.description,
+                mode: configToSave.mode,
+                steps: configToSave.steps,
+                workingDirectory: configToSave.workingDirectory,
+                environmentVariables: configToSave.environmentVariables,
+                lifecycle: configToSave.lifecycle,
+                triggers: configToSave.triggers,
+                source: .ai,
+                isLocalOverride: preservedLocal,
+                isLocalOnly: preservedLocalOnly
+            )
+            list[existingIdx] = configToSave
+        } else if let sameIDIdx = list.firstIndex(where: { $0.id == configToSave.id }) {
+            list[sameIDIdx] = configToSave
+        } else {
+            list.append(configToSave)
+        }
+
+        saveRunConfigurations(list, selectedID: configToSave.id, for: repo.path)
+
+        proposal.items[itemIdx].appliedAt = Date()
+        session.messages[msgIdx].runConfigProposal = proposal
+        let allApplied = proposal.items.allSatisfy { $0.appliedAt != nil }
+        if allApplied {
+            session.status = .resolved
+        }
+        session.updatedAt = Date()
+        activeAISession = session
+        Task { await self.persistAISession(session, makeActiveIfVisible: true) }
+
+        if runImmediately {
+            statusBanner = "已保存并启动「\(configToSave.displayName)」"
+            runConfiguration(configToSave)
+        } else {
+            statusBanner = item.action == .update
+                ? "已更新运行配置「\(configToSave.displayName)」"
+                : "已添加运行配置「\(configToSave.displayName)」"
+        }
+    }
+
+    func applyAllProposedRunConfigurations(sessionID: UUID, messageID: UUID) {
+        guard let session = activeAISession, session.id == sessionID,
+              let proposal = session.messages.first(where: { $0.id == messageID })?.runConfigProposal else {
+            return
+        }
+        var appliedCount = 0
+        for item in proposal.items where item.appliedAt == nil {
+            applyProposedRunConfiguration(
+                sessionID: sessionID,
+                messageID: messageID,
+                itemID: item.id,
+                runImmediately: false
+            )
+            appliedCount += 1
+        }
+        if appliedCount > 0 {
+            statusBanner = "已批量应用 \(appliedCount) 个运行配置"
+        }
+    }
+
+    func editProposedRunConfiguration(sessionID: UUID, messageID: UUID, itemID: UUID) {
+        applyProposedRunConfiguration(
+            sessionID: sessionID,
+            messageID: messageID,
+            itemID: itemID,
+            runImmediately: false
+        )
+        showRunConfigEditorSheet = true
+    }
+
+    // MARK: - Lightweight Run Configuration Triggers
+
+    private func handleWatchPathsChanged(_ relativePaths: [String], for repoID: String) {
+        let configs = runConfigurationsByRepo[repoID] ?? []
+        guard !configs.isEmpty else { return }
+        let now = Date()
+
+        for config in configs {
+            guard let triggers = config.triggers,
+                  triggers.matchesWatchPaths(relativePaths),
+                  config.hasExecutableSteps else {
+                continue
+            }
+            if let lastAt = lastAutoTriggerAtByConfigID[config.id],
+               now.timeIntervalSince(lastAt) < 5.0 {
+                continue
+            }
+            if terminalManager.isRunConfigurationRunning(configID: config.id, for: repoID) && config.mode == .oneshot {
+                continue
+            }
+            lastAutoTriggerAtByConfigID[config.id] = now
+
+            switch triggers.watchAction {
+            case .autoRun:
+                statusBanner = "文件变更触发自动运行「\(config.displayName)」"
+                runConfiguration(config)
+            case .prompt:
+                pendingTriggeredRunConfig = config
+                statusBanner = "相关文件已变更，可重新运行「\(config.displayName)」"
+            }
+            break
+        }
+    }
+
+    private func fireGitEventTriggers(isCommit: Bool) {
+        guard let repoID = activeRepoID else { return }
+        let configs = runConfigurationsByRepo[repoID] ?? []
+        for config in configs {
+            guard let triggers = config.triggers, config.hasExecutableSteps else { continue }
+            let matched = isCommit ? triggers.onGitCommit : triggers.onBranchSwitch
+            guard matched else { continue }
+            if triggers.watchAction == .autoRun {
+                statusBanner = isCommit
+                    ? "提交后自动触发「\(config.displayName)」"
+                    : "切换分支后自动触发「\(config.displayName)」"
+                runConfiguration(config)
+            } else {
+                pendingTriggeredRunConfig = config
+                statusBanner = isCommit
+                    ? "提交完成，可运行「\(config.displayName)」"
+                    : "分支已切换，可运行「\(config.displayName)」"
+            }
+            break
         }
     }
 
@@ -4106,6 +4380,19 @@ final class AppState {
             self.activeAISession = session
             self.setAIDrawerVisible(true)
             self.statusBanner = "✨ 请在右侧 AI 面板确认处理选项"
+
+        case let .proposeRunConfigs(explanation, proposal):
+            session.status = .awaitingChoice
+            session.updatedAt = Date()
+            session.messages.append(AISessionMessage(
+                role: .assistant,
+                content: explanation,
+                runConfigProposal: proposal
+            ))
+            await persistAISession(session, makeActiveIfVisible: true)
+            self.activeAISession = session
+            self.setAIDrawerVisible(true)
+            self.statusBanner = "✨ 已生成 \(proposal.items.count) 个运行配置提案，请在 AI 助手中确认"
 
         case let .messageOnly(reply):
             session.status = .chat

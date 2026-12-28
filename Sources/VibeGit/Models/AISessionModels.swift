@@ -8,6 +8,9 @@ enum AIActionSource: Codable, Equatable, Hashable, Sendable {
     case branchAction(branch: String)
     case commitEntry(hash: String, subject: String)
     case diffHunk(path: String, summary: String)
+    case runConfigDiscovery
+    case runConfigFreeze
+    case runConfigDiagnose(configName: String)
 
     var badgeTitle: String {
         switch self {
@@ -23,6 +26,12 @@ enum AIActionSource: Codable, Equatable, Hashable, Sendable {
             return "提交分析"
         case .diffHunk:
             return "变更块处理"
+        case .runConfigDiscovery:
+            return "扫描运行配置"
+        case .runConfigFreeze:
+            return "固化终端流程"
+        case .runConfigDiagnose:
+            return "诊断运行失败"
         }
     }
 
@@ -40,6 +49,12 @@ enum AIActionSource: Codable, Equatable, Hashable, Sendable {
             return "clock.arrow.circlepath"
         case .diffHunk:
             return "doc.text.magnifyingglass"
+        case .runConfigDiscovery:
+            return "wand.and.stars"
+        case .runConfigFreeze:
+            return "pin.square"
+        case .runConfigDiagnose:
+            return "stethoscope"
         }
     }
 
@@ -61,6 +76,12 @@ enum AIActionSource: Codable, Equatable, Hashable, Sendable {
             return "提交 \(String(hash.prefix(7))): \(subject)"
         case let .diffHunk(path, summary):
             return "\(path) (\(summary))"
+        case .runConfigDiscovery:
+            return "扫描项目并推荐常用运行配置"
+        case .runConfigFreeze:
+            return "将近期终端命令固化为运行配置"
+        case let .runConfigDiagnose(configName):
+            return "诊断运行配置失败: \(configName)"
         }
     }
 }
@@ -225,6 +246,64 @@ enum AIMessageRole: String, Codable, Equatable, Sendable {
     case system
 }
 
+// MARK: - AI Run Configuration Proposals
+
+enum AIRunConfigProposalAction: String, Codable, Equatable, Sendable {
+    case create
+    case update
+
+    var displayLabel: String {
+        switch self {
+        case .create: return "新增"
+        case .update: return "更新"
+        }
+    }
+}
+
+struct AIRunConfigProposalItem: Identifiable, Codable, Equatable, Sendable {
+    var id: UUID
+    var action: AIRunConfigProposalAction
+    var targetConfigID: UUID?
+    var configuration: RunConfiguration
+    var previousConfiguration: RunConfiguration?
+    var warnings: [RunCommandRiskWarning]
+    var appliedAt: Date?
+
+    init(
+        id: UUID = UUID(),
+        action: AIRunConfigProposalAction,
+        targetConfigID: UUID? = nil,
+        configuration: RunConfiguration,
+        previousConfiguration: RunConfiguration? = nil,
+        warnings: [RunCommandRiskWarning] = [],
+        appliedAt: Date? = nil
+    ) {
+        self.id = id
+        self.action = action
+        self.targetConfigID = targetConfigID
+        self.configuration = configuration
+        self.previousConfiguration = previousConfiguration
+        self.warnings = warnings
+        self.appliedAt = appliedAt
+    }
+}
+
+struct AIRunConfigProposal: Codable, Equatable, Sendable {
+    var summary: String
+    var items: [AIRunConfigProposalItem]
+    var warnings: [String]
+
+    init(
+        summary: String,
+        items: [AIRunConfigProposalItem],
+        warnings: [String] = []
+    ) {
+        self.summary = summary
+        self.items = items
+        self.warnings = warnings
+    }
+}
+
 struct AISessionMessage: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var role: AIMessageRole
@@ -232,6 +311,7 @@ struct AISessionMessage: Identifiable, Codable, Equatable, Sendable {
     var createdAt: Date
     var executions: [AICommandExecutionRecord]
     var choicePrompt: AIChoicePrompt?
+    var runConfigProposal: AIRunConfigProposal?
 
     init(
         id: UUID = UUID(),
@@ -239,7 +319,8 @@ struct AISessionMessage: Identifiable, Codable, Equatable, Sendable {
         content: String,
         createdAt: Date = Date(),
         executions: [AICommandExecutionRecord] = [],
-        choicePrompt: AIChoicePrompt? = nil
+        choicePrompt: AIChoicePrompt? = nil,
+        runConfigProposal: AIRunConfigProposal? = nil
     ) {
         self.id = id
         self.role = role
@@ -247,6 +328,22 @@ struct AISessionMessage: Identifiable, Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.executions = executions
         self.choicePrompt = choicePrompt
+        self.runConfigProposal = runConfigProposal
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, content, createdAt, executions, choicePrompt, runConfigProposal
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.role = try container.decode(AIMessageRole.self, forKey: .role)
+        self.content = try container.decode(String.self, forKey: .content)
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.executions = try container.decodeIfPresent([AICommandExecutionRecord].self, forKey: .executions) ?? []
+        self.choicePrompt = try container.decodeIfPresent(AIChoicePrompt.self, forKey: .choicePrompt)
+        self.runConfigProposal = try container.decodeIfPresent(AIRunConfigProposal.self, forKey: .runConfigProposal)
     }
 }
 

@@ -144,13 +144,23 @@ struct AIAssistantDrawerView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
                     if appState.activeRepo != nil {
-                        Button {
-                            Task { await appState.startNewAIChatSession() }
-                        } label: {
-                            Label("发起 Git 对话", systemImage: "plus.bubble")
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await appState.startNewAIChatSession() }
+                            } label: {
+                                Label("发起对话", systemImage: "plus.bubble")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                appState.discoverRunConfigurationsWithAI()
+                            } label: {
+                                Label("扫描运行配置", systemImage: "wand.and.stars")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
                         .padding(.top, 4)
                     }
                     Spacer()
@@ -217,10 +227,19 @@ struct AIAssistantDrawerView: View {
                                 Text("已连接仓库上下文：\(session.repoName)")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                Text("你可以直接输入需求，例如：\n• 帮我在 GitHub 新建私有仓库并推送\n• 把最近 2 次提交合并成 1 次\n• 拉取远端最新代码并变基")
+                                Text("你可以直接输入需求，例如：\n• 代码更新后编译前端并重启 8080 端口服务，加到运行配置\n• 把刚才聊到的构建和重启命令固化到运行配置\n• 把运行配置里的后端端口改成 9090\n• 帮我在 GitHub 新建私有仓库并推送")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                                     .lineSpacing(2)
+                                Button {
+                                    appState.discoverRunConfigurationsWithAI()
+                                } label: {
+                                    Label("AI 扫描项目并推荐运行配置", systemImage: "wand.and.stars")
+                                        .font(.caption)
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                                .padding(.top, 2)
                             }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -494,6 +513,15 @@ private struct AIMessageBubbleView: View {
                     sessionID: sessionID,
                     messageID: message.id,
                     prompt: prompt
+                )
+            }
+
+            // Inline Run Configuration Proposal Card
+            if let proposal = message.runConfigProposal {
+                AIRunConfigProposalCardView(
+                    sessionID: sessionID,
+                    messageID: message.id,
+                    proposal: proposal
                 )
             }
 
@@ -821,5 +849,303 @@ private struct AIChoiceOptionItemView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Inline Run Configuration Proposal Card
+
+private struct AIRunConfigProposalCardView: View {
+    @Environment(AppState.self) private var appState
+    let sessionID: UUID
+    let messageID: UUID
+    let proposal: AIRunConfigProposal
+
+    private var unappliedCount: Int {
+        proposal.items.filter { $0.appliedAt == nil }.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "play.square.stack")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.purple)
+                Text("运行配置提案")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(proposal.items.count) 项")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            if !proposal.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(proposal.warnings, id: \.self) { warning in
+                        HStack(alignment: .top, spacing: 4) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                                .padding(.top, 1)
+                            Text(warning)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(proposal.items) { item in
+                    proposalItemCard(item)
+                }
+            }
+
+            if proposal.items.count > 1 && unappliedCount > 1 {
+                HStack {
+                    Spacer()
+                    Button {
+                        appState.applyAllProposedRunConfigurations(
+                            sessionID: sessionID,
+                            messageID: messageID
+                        )
+                    } label: {
+                        Label("全部添加到运行配置 (\(unappliedCount))", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.purple.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.purple.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func proposalItemCard(_ item: AIRunConfigProposalItem) -> some View {
+        let cfg = item.configuration
+        let isApplied = item.appliedAt != nil
+        let isUpdate = item.action == .update
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Text(item.action.displayLabel)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isUpdate ? .orange : .blue)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background((isUpdate ? Color.orange : Color.blue).opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                Text(cfg.displayName)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(cfg.mode == .service ? "服务" : "一次性")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(cfg.mode == .service ? Color.blue : Color.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 0.5)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                if let port = cfg.targetPort {
+                    Text(":\(port)")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
+                        .background(Color.green.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+
+                Spacer()
+
+                if isApplied {
+                    Label("已入库", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if !cfg.description.isEmpty {
+                Text(cfg.description)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            // Concise diff summary when updating an existing configuration
+            if let prev = item.previousConfiguration {
+                let diffs = computeDiffLines(from: prev, to: cfg)
+                if !diffs.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(diffs, id: \.self) { line in
+                            Text("Δ \(line)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+            }
+
+            // Steps preview
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(cfg.effectiveSteps.enumerated()), id: \.element.id) { idx, step in
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text("\(idx + 1). \(step.displayName)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            if step.onFailure == .continue {
+                                Text("失败继续")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.orange)
+                            }
+                            if let timeout = step.timeoutSeconds {
+                                Text("\(timeout)s")
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        Text("$ \(step.command)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            // Safety risk warnings
+            if !item.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(item.warnings) { warning in
+                        let tint: Color = warning.level == .high ? .red : .orange
+                        HStack(alignment: .top, spacing: 4) {
+                            Image(systemName: warning.level == .high ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(tint)
+                                .padding(.top, 1)
+                            Text("[\(warning.level == .high ? "高危" : "注意")] \(warning.reason)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(tint)
+                        }
+                    }
+                }
+                .padding(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((item.warnings.contains { $0.level == .high } ? Color.red : Color.orange).opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+
+            // Action Buttons
+            HStack(spacing: 6) {
+                if isApplied {
+                    Button {
+                        appState.runConfiguration(cfg)
+                    } label: {
+                        Label("立即运行", systemImage: "play.fill")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+
+                    Button("微调") {
+                        appState.selectRunConfiguration(id: cfg.id)
+                        appState.showRunConfigEditorSheet = true
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                } else {
+                    Button(isUpdate ? "应用更新" : "添加到运行配置") {
+                        appState.applyProposedRunConfiguration(
+                            sessionID: sessionID,
+                            messageID: messageID,
+                            itemID: item.id,
+                            runImmediately: false
+                        )
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+
+                    Button(isUpdate ? "应用并运行" : "添加并立即运行") {
+                        appState.applyProposedRunConfiguration(
+                            sessionID: sessionID,
+                            messageID: messageID,
+                            itemID: item.id,
+                            runImmediately: true
+                        )
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+
+                    Spacer(minLength: 2)
+
+                    Button("微调") {
+                        appState.editProposedRunConfiguration(
+                            sessionID: sessionID,
+                            messageID: messageID,
+                            itemID: item.id
+                        )
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(
+                    item.warnings.contains { $0.level == .high }
+                        ? Color.red.opacity(0.45)
+                        : Color.secondary.opacity(0.18),
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func computeDiffLines(from prev: RunConfiguration, to next: RunConfiguration) -> [String] {
+        var diffs: [String] = []
+        if prev.mode != next.mode {
+            diffs.append("模式: \(prev.mode.displayName) → \(next.mode.displayName)")
+        }
+        if prev.targetPort != next.targetPort {
+            let oldPort = prev.targetPort.map { ":\($0)" } ?? "无"
+            let newPort = next.targetPort.map { ":\($0)" } ?? "无"
+            diffs.append("端口: \(oldPort) → \(newPort)")
+        }
+        if prev.workingDirectory != next.workingDirectory {
+            diffs.append("目录: \(prev.workingDirectory.isEmpty ? "." : prev.workingDirectory) → \(next.workingDirectory.isEmpty ? "." : next.workingDirectory)")
+        }
+        if prev.steps.count != next.steps.count {
+            diffs.append("步骤数: \(prev.steps.count) → \(next.steps.count)")
+        } else {
+            for (idx, pair) in zip(prev.steps, next.steps).enumerated() where pair.0.command != pair.1.command {
+                diffs.append("步骤 \(idx + 1): \(pair.0.command) → \(pair.1.command)")
+            }
+        }
+        return diffs
     }
 }

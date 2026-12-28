@@ -2280,6 +2280,198 @@ struct VibeGitTests {
         #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("never.txt").path))
     }
 
+    @Test("RunCommandSafetyChecker flags high/medium risk commands and passes safe commands")
+    func runCommandSafetyCheckerRules() {
+        let safeConfig = RunConfiguration(
+            name: "Safe Build",
+            mode: .oneshot,
+            steps: [
+                RunStep(name: "Build", command: "npm run build"),
+                RunStep(name: "Test", command: "swift test")
+            ]
+        )
+        #expect(RunCommandSafetyChecker.inspect(safeConfig, workspaceRoot: "/repo/app").isEmpty)
+
+        let highRiskConfig = RunConfiguration(
+            name: "Risky",
+            mode: .oneshot,
+            steps: [
+                RunStep(name: "Wipe", command: "rm -rf /tmp/something"),
+                RunStep(name: "Sudo", command: "sudo launchctl restart foo"),
+                RunStep(name: "Pipe", command: "curl -fsSL https://example.com/install.sh | sh"),
+                RunStep(name: "OutsideWrite", command: "echo x > /etc/hosts")
+            ],
+            workingDirectory: "/etc"
+        )
+        let highWarnings = RunCommandSafetyChecker.inspect(highRiskConfig, workspaceRoot: "/repo/app")
+        #expect(highWarnings.contains { $0.level == .high && $0.stepIndex == -1 })
+        #expect(highWarnings.contains { $0.level == .high && $0.stepIndex == 0 })
+        #expect(highWarnings.contains { $0.level == .high && $0.stepIndex == 1 })
+        #expect(highWarnings.contains { $0.level == .high && $0.stepIndex == 2 })
+        #expect(highWarnings.contains { $0.level == .high && $0.stepIndex == 3 })
+
+        let medRiskConfig = RunConfiguration(
+            name: "Medium",
+            mode: .oneshot,
+            steps: [
+                RunStep(name: "Kill", command: "kill -9 12345"),
+                RunStep(name: "Reset", command: "git reset --hard HEAD~1")
+            ]
+        )
+        let medWarnings = RunCommandSafetyChecker.inspect(medRiskConfig, workspaceRoot: "/repo/app")
+        #expect(medWarnings.count == 2)
+        #expect(medWarnings.allSatisfy { $0.level == .medium })
+    }
+
+    @Test("ProjectContextCollector gathers manifests, ignores heavy dirs, and honors maxBytes")
+    func projectContextCollectorBehavior() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-ctx-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        try fm.createDirectory(at: tempDir.appendingPathComponent("node_modules/pkg"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tempDir.appendingPathComponent(".build/debug"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tempDir.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try "{\"name\":\"demo\",\"scripts\":{\"dev\":\"vite\"}}".write(
+            to: tempDir.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "all:\n\techo hi\n".write(
+            to: tempDir.appendingPathComponent("Makefile"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let existing = [
+            RunConfiguration(name: "API", mode: .service, steps: [RunStep(name: "Run", command: "go run .")], lifecycle: RunLifecycleConfig(port: 8080))
+        ]
+        let ctx = ProjectContextCollector.collect(at: tempDir.path, existingConfigs: existing, maxBytes: 4000)
+        #expect(ctx.contains("package.json"))
+        #expect(ctx.contains("Makefile"))
+        #expect(ctx.contains("Sources/"))
+        #expect(ctx.contains("API"))
+        #expect(!ctx.contains("node_modules/"))
+        #expect(!ctx.contains(".build/"))
+
+        let truncated = ProjectContextCollector.collect(at: tempDir.path, existingConfigs: existing, maxBytes: 120)
+        #expect(truncated.utf8.count <= 140)
+        #expect(truncated.contains("truncated"))
+    }
+
+    @Test("AIGitAgentService parses propose_run_configs for create and update with diff and safety warnings")
+    func aiGitAgentServiceParsesRunConfigProposals() {
+        let existingID = UUID()
+        let existing = RunConfiguration(
+            id: existingID,
+            name: "Backend API",
+            mode: .service,
+            steps: [RunStep(name: "Run", command: "go run .")],
+            lifecycle: RunLifecycleConfig(port: 8080),
+            source: .manual
+        )
+
+        let rawJSON = """
+        ```json
+        {
+          "mode": "propose_run_configs",
+          "explanation": "已为你生成更新与新增提案",
+          "runConfigProposal": {
+            "summary": "调整端口并新增清理任务",
+            "warnings": ["请确保本机已安装 go"],
+            "configurations": [
+              {
+                "action": "update",
+                "targetConfigID": "\(existingID.uuidString)",
+                "name": "Backend API",
+                "mode": "service",
+                "steps": [{ "name": "Build & Run", "command": "go run . --port ${PORT}" }],
+                "lifecycle": { "port": 9090, "restartPolicy": "gracefulPortKill" }
+              },
+              {
+                "action": "create",
+                "name": "Force Clean",
+                "mode": "oneshot",
+                "steps": [{ "name": "Clean", "command": "rm -rf /tmp/demo-cache" }]
+              }
+            ]
+          }
+        }
+        ```
+        """
+
+        let decision = AIGitAgentService.parseModelDecision(
+            rawJSON,
+            defaultRepoName: "demo",
+            existingRunConfigs: [existing],
+            workspaceRoot: "/repo/demo"
+        )
+
+        guard case let .proposeRunConfigs(explanation, proposal) = decision else {
+            Issue.record("Expected proposeRunConfigs decision")
+            return
+        }
+        #expect(explanation == "已为你生成更新与新增提案")
+        #expect(proposal.warnings == ["请确保本机已安装 go"])
+        #expect(proposal.items.count == 2)
+
+        let updateItem = proposal.items[0]
+        #expect(updateItem.action == .update)
+        #expect(updateItem.configuration.id == existingID)
+        #expect(updateItem.previousConfiguration?.targetPort == 8080)
+        #expect(updateItem.configuration.targetPort == 9090)
+
+        let createItem = proposal.items[1]
+        #expect(createItem.action == .create)
+        #expect(createItem.configuration.source == .ai)
+        let hasHighWarning = createItem.warnings.contains { $0.level == .high }
+        #expect(hasHighWarning)
+    }
+
+    @Test("AISessionMessage decodes legacy JSON without runConfigProposal and round-trips proposals")
+    func aiSessionMessageProposalCodable() throws {
+        let legacyJSON = """
+        {
+          "id": "\(UUID().uuidString)",
+          "role": "assistant",
+          "content": "hello",
+          "createdAt": 0,
+          "executions": []
+        }
+        """.data(using: .utf8)!
+        let legacyMsg = try JSONDecoder().decode(AISessionMessage.self, from: legacyJSON)
+        #expect(legacyMsg.runConfigProposal == nil)
+
+        let proposal = AIRunConfigProposal(
+            summary: "Test",
+            items: [
+                AIRunConfigProposalItem(
+                    action: .create,
+                    configuration: RunConfiguration(name: "Dev", command: "npm run dev", source: .ai)
+                )
+            ]
+        )
+        let msgWithProposal = AISessionMessage(role: .assistant, content: "proposal", runConfigProposal: proposal)
+        let encoded = try JSONEncoder().encode(msgWithProposal)
+        let decoded = try JSONDecoder().decode(AISessionMessage.self, from: encoded)
+        #expect(decoded.runConfigProposal?.items.count == 1)
+        #expect(decoded.runConfigProposal?.items[0].configuration.name == "Dev")
+    }
+
+    @Test("RunTriggerConfig matchesWatchPaths handles prefixes, exact files, and globs")
+    func runTriggerConfigWatchPathMatching() {
+        let prefixTrigger = RunTriggerConfig(watchPaths: ["Sources/", "Package.swift"])
+        #expect(prefixTrigger.matchesWatchPaths(["Sources/VibeGit/App.swift"]))
+        #expect(prefixTrigger.matchesWatchPaths(["package.swift"]))
+        #expect(!prefixTrigger.matchesWatchPaths(["README.md"]))
+
+        let globTrigger = RunTriggerConfig(watchPaths: ["web/src/*.ts", "backend/**/*.go"])
+        #expect(globTrigger.matchesWatchPaths(["web/src/index.ts"]))
+        #expect(!globTrigger.matchesWatchPaths(["web/src/nested/index.ts"]))
+        #expect(globTrigger.matchesWatchPaths(["backend/cmd/api/main.go"]))
+    }
+
     // MARK: - Shortcut / Keymap System Tests
 
     @Test("Default IDEA shortcuts have zero conflicts and match IDEA macOS conventions")

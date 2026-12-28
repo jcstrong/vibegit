@@ -44,11 +44,23 @@ struct MainView: View {
             if let banner = appState.statusBanner, !banner.isEmpty {
                 VStack {
                     Spacer()
-                    StatusToastView(message: banner) {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            appState.statusBanner = nil
+                    StatusToastView(
+                        message: banner,
+                        actionTitle: appState.pendingTriggeredRunConfig != nil ? "立即运行" : nil,
+                        onAction: {
+                            if let cfg = appState.pendingTriggeredRunConfig {
+                                appState.pendingTriggeredRunConfig = nil
+                                appState.statusBanner = nil
+                                appState.runConfiguration(cfg)
+                            }
+                        },
+                        onDismiss: {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                appState.pendingTriggeredRunConfig = nil
+                                appState.statusBanner = nil
+                            }
                         }
-                    }
+                    )
                     .padding(.bottom, 18)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -347,6 +359,8 @@ struct MainView: View {
 
 private struct StatusToastView: View {
     let message: String
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     private var isProgress: Bool {
@@ -368,6 +382,13 @@ private struct StatusToastView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+
+            if let actionTitle, let onAction {
+                Button(actionTitle, action: onAction)
+                    .font(.system(size: 11, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+            }
 
             if !isProgress {
                 Button(action: onDismiss) {

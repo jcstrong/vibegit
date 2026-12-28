@@ -234,6 +234,42 @@ struct RunTriggerConfig: Codable, Hashable, Sendable {
         self.onGitCommit = try container.decodeIfPresent(Bool.self, forKey: .onGitCommit) ?? false
         self.onBranchSwitch = try container.decodeIfPresent(Bool.self, forKey: .onBranchSwitch) ?? false
     }
+
+    /// Returns `true` if any changed relative path matches one of `watchPaths` (prefix, exact match, or `*` glob).
+    func matchesWatchPaths(_ relativePaths: [String]) -> Bool {
+        let patterns = watchPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !patterns.isEmpty, !relativePaths.isEmpty else { return false }
+
+        for rawPath in relativePaths {
+            let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !path.isEmpty else { continue }
+            for pattern in patterns {
+                if pattern == "*" || pattern == "." || pattern == "./" {
+                    return true
+                }
+                let normalizedPattern = pattern.hasPrefix("./") ? String(pattern.dropFirst(2)) : pattern
+                if normalizedPattern.contains("*") || normalizedPattern.contains("?") {
+                    let regexBody = NSRegularExpression.escapedPattern(for: normalizedPattern)
+                        .replacingOccurrences(of: "\\*\\*", with: ".*")
+                        .replacingOccurrences(of: "\\*", with: "[^/]*")
+                        .replacingOccurrences(of: "\\?", with: ".")
+                    if let regex = try? NSRegularExpression(pattern: "^\(regexBody)$"),
+                       regex.firstMatch(in: path, range: NSRange(location: 0, length: (path as NSString).length)) != nil {
+                        return true
+                    }
+                } else if normalizedPattern.hasSuffix("/") {
+                    if path.hasPrefix(normalizedPattern) {
+                        return true
+                    }
+                } else if path == normalizedPattern || path.hasPrefix(normalizedPattern + "/") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Runtime Execution State

@@ -1,0 +1,3 @@
+{"type":"attachment","cwd":"/tmp/collision-demo","sessionId":"sess-dash","timestamp":"2026-12-01T10:00:00.000Z"}
+{"type":"user","isSidechain":false,"cwd":"/tmp/collision-demo","sessionId":"sess-dash","timestamp":"2026-12-01T10:00:01.000Z","message":{"role":"user","content":"请帮我检查这个仓库里面所有涉及用户鉴权和会话刷新的逻辑是否存在潜在的竞态条件以及错误处理遗漏并且补充相应的单元测试验证边界场景"}}
+{"type":"assistant","isSidechain":false,"cwd":"/tmp/collision-demo","sessionId":"sess-dash","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"好的，我来检查一下。"}]}}

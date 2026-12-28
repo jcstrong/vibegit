@@ -105,6 +105,7 @@ final class AppState {
     private let leftSidebarWidthDefaultsKey = "vibegit.layout.leftSidebarWidth"
     private let bottomRowHeightDefaultsKey = "vibegit.layout.bottomRowHeight"
     private let b2WidthFractionDefaultsKey = "vibegit.layout.b2WidthFraction"
+    private let agentSessionSidebarCollapsedDefaultsKey = "vibegit.terminal.agentSessionsSidebarCollapsed"
 
     static let logPageSize = 300
 
@@ -145,6 +146,9 @@ final class AppState {
     var isTerminalVisible: Bool { showBottomPanel && activeBottomPanel == .terminal }
 
     let terminalManager = TerminalSessionManager()
+    let agentSessionStore: AgentSessionStore
+    var agentSessionSettings: AgentSessionSettings
+    var isAgentSessionSidebarCollapsed: Bool = false
     let shortcutManager: ShortcutManager
     let searchState = WorkspaceSearchState()
     let inFileFindState = InFileFindState()
@@ -310,10 +314,15 @@ final class AppState {
         shortcutManager: ShortcutManager = ShortcutManager(),
         repoDefaults: UserDefaults = .standard,
         autoLoadSavedRepos: Bool = true,
+        agentSessionStore: AgentSessionStore? = nil,
         commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil,
         errorAnalysisHandler: ErrorAnalysisHandler? = nil
     ) {
         self.repoDefaults = repoDefaults
+        let loadedAgentSessionSettings = AgentSessionSettings.load(from: repoDefaults)
+        self.agentSessionSettings = loadedAgentSessionSettings
+        self.agentSessionStore = agentSessionStore ?? AgentSessionStore(settings: loadedAgentSessionSettings)
+        self.isAgentSessionSidebarCollapsed = repoDefaults.bool(forKey: agentSessionSidebarCollapsedDefaultsKey)
         if let data = repoDefaults.data(forKey: excludedVersionPathsDefaultsKey),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             self.excludedVersionPathsByRepoID = decoded.mapValues { Set($0) }
@@ -368,6 +377,7 @@ final class AppState {
             if wasLastInPane, repoKey == self.activeTerminalRepoKey {
                 if closedPane == .overlay {
                     self.showTerminalOverlay = false
+                    self.agentSessionStore.cancelAndReleaseCache()
                     if self.isTerminalVisible {
                         self.showBottomPanel = false
                         UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
@@ -375,6 +385,14 @@ final class AppState {
                 } else {
                     self.showRunTerminalPane = false
                 }
+            }
+        }
+        terminalManager.onAgentSessionTabExited = { [weak self] repoKey, _, _ in
+            guard let self else { return }
+            if repoKey == self.activeTerminalRepoKey,
+               self.showTerminalOverlay,
+               !self.isAgentSessionSidebarCollapsed {
+                self.refreshAgentSessions(force: true)
             }
         }
         if showPerfMetrics {
@@ -646,9 +664,182 @@ final class AppState {
 
     func closeTerminalOverlay() {
         showTerminalOverlay = false
+        agentSessionStore.cancelAndReleaseCache()
         if activeBottomPanel == .terminal {
             showBottomPanel = false
             UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+        }
+    }
+
+    // MARK: - Agent Session Sidebar
+
+    func toggleAgentSessionSidebar() {
+        isAgentSessionSidebarCollapsed.toggle()
+        repoDefaults.set(isAgentSessionSidebarCollapsed, forKey: agentSessionSidebarCollapsedDefaultsKey)
+        if isAgentSessionSidebarCollapsed {
+            agentSessionStore.cancelAndReleaseCache()
+        } else if showTerminalOverlay {
+            refreshAgentSessions(force: false)
+        }
+    }
+
+    func setAgentSessionIncludeSubdirectories(_ enabled: Bool) {
+        guard agentSessionSettings.includeSubdirectories != enabled else { return }
+        agentSessionSettings.includeSubdirectories = enabled
+        agentSessionSettings.save(to: repoDefaults)
+        agentSessionStore.includeSubdirectories = enabled
+        if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+            refreshAgentSessions(force: true)
+        }
+    }
+
+    func refreshAgentSessions(force: Bool = false) {
+        guard !isAgentSessionSidebarCollapsed else { return }
+        if let repo = activeRepo {
+            agentSessionStore.refresh(directory: repo.path, isRemote: repo.isRemote, force: force)
+        } else {
+            agentSessionStore.refresh(directory: activeTerminalWorkingDirectory, isRemote: false, force: force)
+        }
+    }
+
+    func saveAgentSessionSettings(_ settings: AgentSessionSettings) {
+        agentSessionSettings = settings
+        settings.save(to: repoDefaults)
+        agentSessionStore.updateSettings(settings)
+        if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+            refreshAgentSessions(force: true)
+        }
+    }
+
+    @discardableResult
+    func openAgentSession(
+        _ item: AgentSessionItem,
+        forceNewTab: Bool = false,
+        startProcess: Bool = true
+    ) -> TerminalTab? {
+        if activeRepo?.isRemote == true {
+            statusBanner = "SSH 远程仓库暂不支持恢复本地 Agent 会话"
+            return nil
+        }
+
+        let repoKey = activeTerminalRepoKey
+        if !forceNewTab,
+           let existing = terminalManager.agentSessionTab(
+               sessionID: item.sessionID,
+               repoKey: repoKey,
+               source: item.source
+           ) {
+            if existing.isRunning {
+                selectTerminalTab(id: existing.id, pane: .overlay)
+                agentSessionStore.selectedSessionID = item.id
+                return existing
+            }
+            // Exited tab: close old tab before reopening.
+            terminalManager.closeTab(id: existing.id, for: repoKey)
+        }
+
+        let command = agentSessionStore.resumeCommand(for: item) ?? fallbackResumeCommand(for: item)
+        let workingDir = activeRepo?.path ?? item.directory
+        let title = "\(item.source.displayName) · \(AgentSessionPathMatcher.sanitizeTitle(item.title, fallback: item.sessionID, maxLength: 24))"
+
+        if !isTerminalVisible {
+            activeBottomPanel = .terminal
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        }
+        showTerminalOverlay = true
+        agentSessionStore.selectedSessionID = item.id
+
+        let tab = terminalManager.launchAgentSessionTab(
+            for: repoKey,
+            workingDirectory: workingDir,
+            source: item.source,
+            sessionID: item.sessionID,
+            title: title,
+            shellCommand: command,
+            fontSize: editorFontSize,
+            startProcess: startProcess
+        )
+        if !isAgentSessionSidebarCollapsed {
+            refreshAgentSessions(force: false)
+        }
+        return tab
+    }
+
+    @discardableResult
+    func startNewAgentSession(
+        groupID: String,
+        source: AgentSessionSource,
+        displayName: String,
+        startProcess: Bool = true
+    ) -> TerminalTab? {
+        if activeRepo?.isRemote == true {
+            statusBanner = "SSH 远程仓库暂不支持启动本地 Agent 会话"
+            return nil
+        }
+        let workingDir = activeTerminalWorkingDirectory
+        guard let command = agentSessionStore.newSessionCommand(forGroupID: groupID, in: workingDir)
+            ?? source.defaultExecutableName else {
+            statusBanner = "未配置「\(displayName)」的新建会话命令"
+            return nil
+        }
+
+        if !isTerminalVisible {
+            activeBottomPanel = .terminal
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        }
+        showTerminalOverlay = true
+
+        let tab = terminalManager.launchAgentSessionTab(
+            for: activeTerminalRepoKey,
+            workingDirectory: workingDir,
+            source: source,
+            sessionID: nil,
+            title: "\(displayName) · 新会话",
+            shellCommand: command,
+            fontSize: editorFontSize,
+            startProcess: startProcess
+        )
+        if !isAgentSessionSidebarCollapsed {
+            refreshAgentSessions(force: false)
+        }
+        return tab
+    }
+
+    func copyAgentSessionID(_ item: AgentSessionItem) {
+        copyTextToPasteboard(item.sessionID)
+        statusBanner = "已复制会话 ID"
+    }
+
+    func copyAgentSessionResumeCommand(_ item: AgentSessionItem) {
+        let command = agentSessionStore.resumeCommand(for: item) ?? fallbackResumeCommand(for: item)
+        copyTextToPasteboard(command)
+        statusBanner = "已复制恢复命令"
+    }
+
+    func revealAgentSessionInFinder(_ item: AgentSessionItem) {
+        let path = item.revealPath
+        guard FileManager.default.fileExists(atPath: path) else {
+            statusBanner = "文件不存在：\(path)"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    private func fallbackResumeCommand(for item: AgentSessionItem) -> String {
+        let quotedID = AgentBridge.shellSingleQuoted(item.sessionID)
+        switch item.source {
+        case .claude:
+            return "claude --resume \(quotedID)"
+        case .antigravityCLI:
+            return "agy --conversation \(quotedID)"
+        case .opencode:
+            return "opencode -s \(quotedID)"
+        case .codex:
+            return "codex resume \(quotedID)"
+        case .custom:
+            return quotedID
         }
     }
 
@@ -1018,6 +1209,7 @@ final class AppState {
         case .terminal:
             if showTerminalOverlay {
                 showTerminalOverlay = false
+                agentSessionStore.cancelAndReleaseCache()
                 if activeBottomPanel == .terminal {
                     showBottomPanel = false
                     UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -1035,6 +1227,9 @@ final class AppState {
                     pane: .overlay
                 )
                 terminalManager.focusRequestToken += 1
+                if !isAgentSessionSidebarCollapsed {
+                    refreshAgentSessions(force: false)
+                }
             }
         case .gitLog:
             if showBottomPanel && activeBottomPanel == .gitLog && isB1Visible {
@@ -1046,6 +1241,7 @@ final class AppState {
                 lastSidebarTab = .git
                 showRunPanel = false
                 showTerminalOverlay = false
+                agentSessionStore.cancelAndReleaseCache()
                 activeBottomPanel = .gitLog
                 showBottomPanel = true
                 UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
@@ -1061,6 +1257,9 @@ final class AppState {
                 UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
             }
             showTerminalOverlay = true
+            if !isAgentSessionSidebarCollapsed {
+                refreshAgentSessions(force: false)
+            }
         } else {
             if activeSidebarTab == nil {
                 activeSidebarTab = lastSidebarTab
@@ -1084,6 +1283,9 @@ final class AppState {
             activeBottomPanel = .terminal
             showBottomPanel = true
             UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+            if !isAgentSessionSidebarCollapsed {
+                refreshAgentSessions(force: false)
+            }
         }
     }
 
@@ -1092,6 +1294,7 @@ final class AppState {
         if wasLast {
             if pane == .overlay {
                 showTerminalOverlay = false
+                agentSessionStore.cancelAndReleaseCache()
                 if isTerminalVisible {
                     showBottomPanel = false
                     UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -1313,6 +1516,7 @@ final class AppState {
         showRunPanel = false
         showRunTerminalPane = false
         showTerminalOverlay = false
+        agentSessionStore.cancelAndReleaseCache()
         showCommitDetailPane = false
         showBottomPanel = true
         activeBottomPanel = .gitLog
@@ -2096,6 +2300,7 @@ final class AppState {
         // Release heavy caches from previous repo to keep memory flat across many repos
         fileWatcher.stop()
         clearActiveCaches()
+        agentSessionStore.cancelAndReleaseCache()
         activeRepoID = id
         restoreCommitDraft(for: id)
         ensureRunConfigurationsLoaded(for: id)
@@ -2107,6 +2312,9 @@ final class AppState {
                 fontSize: editorFontSize
             )
             terminalManager.focusRequestToken += 1
+            if !isAgentSessionSidebarCollapsed {
+                refreshAgentSessions(force: true)
+            }
         }
         await refreshActiveRepo(forceReloadLog: true)
         startWatchingActiveRepo()
@@ -3444,6 +3652,7 @@ final class AppState {
         hasUnsavedDiffEdits = tab.hasUnsavedEdits
         if activateFileView {
             showTerminalOverlay = false
+            agentSessionStore.cancelAndReleaseCache()
         }
     }
 
@@ -3451,6 +3660,7 @@ final class AppState {
         guard let targetIdx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
         if activeWorkspaceTabID == id {
             showTerminalOverlay = false
+            agentSessionStore.cancelAndReleaseCache()
             return
         }
         syncActiveTabFromCurrentDiffState()
@@ -3606,6 +3816,7 @@ final class AppState {
         diffLoadTask?.cancel()
         if activateTab {
             showTerminalOverlay = false
+            agentSessionStore.cancelAndReleaseCache()
         }
 
         let isSourceTabRequest = (preferredMode == .sourceOnly && file.status != .deleted)
@@ -3793,6 +4004,7 @@ final class AppState {
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
+        agentSessionStore.cancelAndReleaseCache()
 
         let target: DiffTarget = .commitFile(commitHash: commitHash, file: file)
         let initialMode = resolvedDisplayMode(for: file, isCommitFile: true)
@@ -4038,6 +4250,9 @@ final class AppState {
                 shellCommand: cmd,
                 fontSize: editorFontSize
             )
+            if !isAgentSessionSidebarCollapsed {
+                refreshAgentSessions(force: false)
+            }
             statusBanner = "已在终端中启动「\(title)」"
         } catch {
             copyTextToPasteboard(prompt)

@@ -1,0 +1,2 @@
+{"type":"custom-title","cwd":"/tmp/collision-demo/sub","sessionId":"sess-sub","customTitle":"子目录会话标题","timestamp":"2026-12-01T12:00:00.000Z"}
+{"type":"user","isSidechain":false,"cwd":"/tmp/collision-demo/sub","sessionId":"sess-sub","timestamp":"2026-12-01T12:00:01.000Z","message":{"role":"user","content":"sub directory prompt"}}

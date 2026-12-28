@@ -203,14 +203,46 @@ struct DiffWorkspaceView: View {
 
             // Main Content
             if isActiveTerminalTab, let terminalTab = selectedOverlayTerminalTab {
-                TerminalHostRepresentable(
-                    terminalView: terminalTab.terminalView,
-                    focusRequestToken: appState.terminalManager.focusRequestToken,
-                    editorFontSize: appState.editorFontSize,
-                    terminalManager: appState.terminalManager
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(XcodeTheme.editorBackgroundColor)
+                if appState.isAgentSessionSidebarCollapsed {
+                    TerminalHostRepresentable(
+                        terminalView: terminalTab.terminalView,
+                        focusRequestToken: appState.terminalManager.focusRequestToken,
+                        editorFontSize: appState.editorFontSize,
+                        terminalManager: appState.terminalManager
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(XcodeTheme.editorBackgroundColor)
+                } else {
+                    PersistentSplitView(
+                        axis: .horizontal,
+                        autosaveName: "terminal.agentSessionsSidebar",
+                        resetToken: appState.layoutResetToken,
+                        firstSpec: SplitPaneSpec(
+                            minSize: 180,
+                            maxSize: 420,
+                            defaultSizing: .fixed(240),
+                            holdingPriority: .defaultHigh
+                        ),
+                        secondSpec: SplitPaneSpec(
+                            minSize: 240,
+                            defaultSizing: .flexible,
+                            holdingPriority: .defaultLow
+                        )
+                    ) {
+                        AgentSessionSidebarView()
+                            .environment(appState)
+                    } second: {
+                        TerminalHostRepresentable(
+                            terminalView: terminalTab.terminalView,
+                            focusRequestToken: appState.terminalManager.focusRequestToken,
+                            editorFontSize: appState.editorFontSize,
+                            terminalManager: appState.terminalManager
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(XcodeTheme.editorBackgroundColor)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if let repo = appState.activeRepo, !repo.isGitRepo {
                 VStack(spacing: 14) {
                     Spacer()
@@ -490,6 +522,14 @@ struct DiffWorkspaceView: View {
 
             if isActiveTerminalTab {
                 HStack(spacing: 6) {
+                    IslandIconButton(
+                        systemImage: "sidebar.left",
+                        isActive: !appState.isAgentSessionSidebarCollapsed,
+                        helpText: appState.isAgentSessionSidebarCollapsed ? "展开 Agent 历史会话侧栏" : "折叠 Agent 历史会话侧栏"
+                    ) {
+                        appState.toggleAgentSessionSidebar()
+                    }
+
                     Text(appState.activeRepo?.name ?? "~")
                         .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.secondary)
@@ -780,9 +820,21 @@ private struct WorkspaceTerminalTabPill: View {
         HStack(spacing: 5) {
             Button(action: onSelect) {
                 HStack(spacing: 4) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(isSelected ? XcodeTheme.brandAccent : .secondary)
+                    if tab.isAgentSessionTab {
+                        if tab.isRunning {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6.5, height: 6.5)
+                        } else {
+                            Image(systemName: "stop.circle")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(isSelected ? XcodeTheme.brandAccent : .secondary)
+                    }
 
                     Text(tab.title)
                         .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))

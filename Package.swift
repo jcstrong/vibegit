@@ -23,7 +23,10 @@ let package = Package(
         .testTarget(
             name: "VibeGitTests",
             dependencies: ["VibeGit"],
-            path: "Tests/VibeGitTests"
+            path: "Tests/VibeGitTests",
+            resources: [
+                .copy("Fixtures")
+            ]
         )
     ]
 )

@@ -1,0 +1,1 @@
+{"type":"user","isSidechain":false,"cwd":"/tmp/collision_demo","sessionId":"sess-underscore","timestamp":"2026-12-01T11:00:00.000Z","message":{"role":"user","content":"这是 underscore 目录的会话，不应该匹配 dash 目录"}}

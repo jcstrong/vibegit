@@ -12,6 +12,7 @@ enum TerminalPane: String, Sendable {
 enum TerminalTabKind: Equatable {
     case shell
     case run(configID: UUID, configName: String)
+    case agentSession(source: AgentSessionSource, sessionID: String?)
 }
 
 @MainActor
@@ -54,6 +55,25 @@ final class TerminalTab: Identifiable {
     var isRunTab: Bool {
         if case .run = kind { return true }
         return false
+    }
+
+    var isAgentSessionTab: Bool {
+        if case .agentSession = kind { return true }
+        return false
+    }
+
+    var agentSessionSource: AgentSessionSource? {
+        if case let .agentSession(source, _) = kind {
+            return source
+        }
+        return nil
+    }
+
+    var agentSessionID: String? {
+        if case let .agentSession(_, sessionID) = kind {
+            return sessionID
+        }
+        return nil
     }
 
     var stepSummaryText: String? {
@@ -115,7 +135,7 @@ fileprivate final class TerminalTabDelegateProxy: LocalProcessTerminalViewDelega
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        guard let tab, !tab.isRunTab else { return }
+        guard let tab, !tab.isRunTab, !tab.isAgentSessionTab else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         tab.title = trimmed
@@ -142,6 +162,7 @@ final class TerminalSessionManager {
     var focusRequestToken: Int = 0
 
     var onTabProcessExited: ((String, UUID) -> Void)?
+    var onAgentSessionTabExited: ((String, UUID, AgentSessionSource?) -> Void)?
 
     private static let maxScrollbackLines = 5000
 
@@ -155,6 +176,33 @@ final class TerminalSessionManager {
 
     func runTab(for configID: UUID, repoKey: String) -> TerminalTab? {
         tabs(for: repoKey).first { $0.runConfigID == configID }
+    }
+
+    func agentSessionTab(
+        sessionID: String,
+        repoKey: String,
+        source: AgentSessionSource? = nil
+    ) -> TerminalTab? {
+        let overlayTabs = tabs(for: repoKey, pane: .overlay)
+        return overlayTabs.first { tab in
+            guard case let .agentSession(tabSource, tabSessionID) = tab.kind else { return false }
+            guard tabSessionID == sessionID else { return false }
+            if let source {
+                return tabSource == source
+            }
+            return true
+        }
+    }
+
+    func runningAgentSessionKeys(for repoKey: String) -> Set<String> {
+        Set(tabs(for: repoKey, pane: .overlay).compactMap { tab in
+            guard tab.isRunning,
+                  case let .agentSession(source, sessionID) = tab.kind,
+                  let sessionID else {
+                return nil
+            }
+            return "\(source.rawValue):\(sessionID)"
+        })
     }
 
     func selectedTab(for repoKey: String) -> TerminalTab? {
@@ -306,6 +354,60 @@ final class TerminalSessionManager {
             execName: nil,
             currentDirectory: validDirectory
         )
+
+        return tab
+    }
+
+    /// Launches an Agent CLI session (resume or new) directly in a login shell `-l -c <cmd>`
+    /// WITHOUT appending `; exec shell -l` so process exit fires `processTerminated` and triggers list refresh.
+    @discardableResult
+    func launchAgentSessionTab(
+        for repoKey: String,
+        workingDirectory: String,
+        source: AgentSessionSource,
+        sessionID: String?,
+        title: String,
+        shellCommand: String,
+        fontSize: CGFloat,
+        startProcess: Bool = true
+    ) -> TerminalTab {
+        let shellPath = resolveLoginShell()
+        let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+        let terminalView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 240))
+        terminalView.changeScrollback(Self.maxScrollbackLines)
+        applyAppearance(to: terminalView, isDark: isDark, fontSize: fontSize)
+
+        let tab = TerminalTab(
+            repoKey: repoKey,
+            workingDirectory: workingDirectory,
+            pane: .overlay,
+            kind: .agentSession(source: source, sessionID: sessionID),
+            title: title,
+            terminalView: terminalView
+        )
+        let proxy = TerminalTabDelegateProxy(tab: tab, manager: self)
+        tab.delegateProxy = proxy
+        terminalView.processDelegate = proxy
+
+        var repoTabs = tabsByRepo[repoKey] ?? []
+        repoTabs.append(tab)
+        tabsByRepo[repoKey] = repoTabs
+        selectedTabIDByRepo[repoKey] = tab.id
+        selectedOverlayTabIDByRepo[repoKey] = tab.id
+        focusRequestToken += 1
+
+        if startProcess {
+            let env = buildEnvironment()
+            let validDirectory = resolveWorkingDirectory(workingDirectory)
+            terminalView.startProcess(
+                executable: shellPath,
+                args: ["-l", "-c", shellCommand],
+                environment: env,
+                execName: nil,
+                currentDirectory: validDirectory
+            )
+        }
 
         return tab
     }
@@ -843,7 +945,7 @@ final class TerminalSessionManager {
         terminalView.font = XcodeTheme.codeFont(size: fontSize, isDark: isDark)
     }
 
-    fileprivate func handleProcessTerminated(repoKey: String, tabID: UUID, exitCode: Int32?) {
+    func handleProcessTerminated(repoKey: String, tabID: UUID, exitCode: Int32?) {
         if let tab = tabs(for: repoKey).first(where: { $0.id == tabID }), tab.isRunTab {
             finalizeRunTab(tab, exitCode: exitCode, stoppedManually: false)
             if let code = exitCode {
@@ -855,6 +957,21 @@ final class TerminalSessionManager {
             } else {
                 tab.terminalView.feed(text: "\r\n\u{1B}[33m[进程已结束]\u{1B}[0m\r\n")
             }
+            return
+        }
+        if let tab = tabs(for: repoKey).first(where: { $0.id == tabID }), tab.isAgentSessionTab {
+            tab.isRunning = false
+            tab.exitCode = exitCode
+            if let code = exitCode {
+                if code == 0 {
+                    tab.terminalView.feed(text: "\r\n\u{1B}[90m[Agent 会话已退出，退出码: 0]\u{1B}[0m\r\n")
+                } else {
+                    tab.terminalView.feed(text: "\r\n\u{1B}[31m[Agent 会话已退出，退出码: \(code)]\u{1B}[0m\r\n")
+                }
+            } else {
+                tab.terminalView.feed(text: "\r\n\u{1B}[90m[Agent 会话已结束]\u{1B}[0m\r\n")
+            }
+            onAgentSessionTabExited?(repoKey, tabID, tab.agentSessionSource)
             return
         }
         onTabProcessExited?(repoKey, tabID)

@@ -131,7 +131,28 @@ final class AgentSessionStore {
             )
         }
 
-        // Codex & Custom providers are registered in P2.
+        let codexConfig = settings.config(for: .codex)
+        if codexConfig.isEnabled {
+            list.append(
+                CodexSessionProvider(
+                    homeDirectory: homeDirectory,
+                    executableOverride: codexConfig.normalizedExecutableOverride,
+                    dataDirectoryOverride: codexConfig.normalizedDataDirectoryOverride(homeDirectory: homeDirectory),
+                    appSupportDirectory: appSupportDirectory,
+                    executableDetector: executableDetector
+                )
+            )
+        }
+
+        for custom in settings.customSources where custom.isEnabled {
+            list.append(
+                CustomAgentSessionProvider(
+                    config: custom,
+                    homeDirectory: homeDirectory
+                )
+            )
+        }
+
         return list
     }
 
@@ -190,6 +211,9 @@ final class AgentSessionStore {
     }
 
     func resumeCommand(for item: AgentSessionItem) -> String? {
+        if let groupID = item.extra["groupID"], let provider = providersByID[groupID] {
+            return provider.resumeCommand(for: item)
+        }
         if let provider = providersByID[item.source.rawValue] {
             return provider.resumeCommand(for: item)
         }
@@ -305,6 +329,132 @@ final class AgentSessionStore {
         refresh(directory: directory, isRemote: isRemote, force: force)
         if let task = refreshTask {
             await task.value
+        }
+    }
+
+    /// On-demand async scan across enabled providers to find active sessions that edited
+    /// any of `dirtyRelativePaths` since `since` (typically HEAD commit timestamp).
+    func scanMatchingSessions(
+        directory: String,
+        dirtyRelativePaths: Set<String>,
+        since: Date?
+    ) async -> [SessionFileMatch] {
+        let snapshotProviders = providers
+        let includeSubs = includeSubdirectories
+        let homeDir = homeDirectory
+        return await Self.scanMatchingSessions(
+            providers: snapshotProviders,
+            directory: directory,
+            includeSubdirectories: includeSubs,
+            dirtyRelativePaths: dirtyRelativePaths,
+            since: since,
+            homeDirectory: homeDir
+        )
+    }
+
+    nonisolated static func scanMatchingSessions(
+        providers: [any AgentSessionProvider],
+        directory: String,
+        includeSubdirectories: Bool = false,
+        dirtyRelativePaths: Set<String>,
+        since: Date?,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) async -> [SessionFileMatch] {
+        guard !providers.isEmpty, !dirtyRelativePaths.isEmpty else { return [] }
+        let normalizedDir = AgentSessionPathMatcher.normalizePath(directory, homeDirectory: homeDirectory)
+        guard !normalizedDir.isEmpty else { return [] }
+
+        let query = AgentSessionQuery(directory: normalizedDir, includeSubdirectories: includeSubdirectories)
+
+        // Stage 1: fetch recent sessions concurrently across all enabled providers.
+        let activeCandidates: [(provider: any AgentSessionProvider, item: AgentSessionItem)] = await withTaskGroup(
+            of: [(any AgentSessionProvider, AgentSessionItem)].self
+        ) { group in
+            for provider in providers {
+                group.addTask {
+                    guard let items = try? await provider.fetchSessions(query: query) else {
+                        return []
+                    }
+                    let filtered = items.filter { item in
+                        guard let since else { return true }
+                        return item.updatedAt.timeIntervalSince(since) >= -AgentSessionEditedFileFilter.sinceToleranceSeconds
+                    }
+                    return filtered.map { (provider, $0) }
+                }
+            }
+            var collected: [(any AgentSessionProvider, AgentSessionItem)] = []
+            for await batch in group {
+                collected.append(contentsOf: batch)
+            }
+            return collected
+        }
+
+        guard !activeCandidates.isEmpty else { return [] }
+
+        // Stage 2: concurrently extract edited paths for each active session and intersect with dirty files.
+        struct RawMatch: Sendable {
+            let item: AgentSessionItem
+            let providerDisplayName: String
+            let matchedPaths: Set<String>
+        }
+
+        let rawMatches: [RawMatch] = await withTaskGroup(of: RawMatch?.self) { group in
+            for candidate in activeCandidates {
+                let provider = candidate.provider
+                let item = candidate.item
+                group.addTask {
+                    let paths = await provider.editedFilePaths(
+                        for: item,
+                        since: since,
+                        directory: normalizedDir,
+                        candidateRelativePaths: dirtyRelativePaths
+                    )
+                    let intersected = paths.intersection(dirtyRelativePaths)
+                    guard !intersected.isEmpty else { return nil }
+                    return RawMatch(
+                        item: item,
+                        providerDisplayName: provider.displayName,
+                        matchedPaths: intersected
+                    )
+                }
+            }
+            var collected: [RawMatch] = []
+            for await result in group {
+                if let result {
+                    collected.append(result)
+                }
+            }
+            return collected
+        }
+
+        guard !rawMatches.isEmpty else { return [] }
+
+        // Stage 3: detect multi-session overlapping paths.
+        var pathFrequency: [String: Int] = [:]
+        for match in rawMatches {
+            for path in match.matchedPaths {
+                pathFrequency[path, default: 0] += 1
+            }
+        }
+
+        let finalMatches = rawMatches.map { match in
+            let overlaps = match.matchedPaths.filter { (pathFrequency[$0] ?? 0) > 1 }
+            return SessionFileMatch(
+                session: match.item,
+                providerDisplayName: match.providerDisplayName,
+                matchedPaths: match.matchedPaths,
+                overlappingPaths: overlaps
+            )
+        }
+
+        return finalMatches.sorted { lhs, rhs in
+            if lhs.session.updatedAt != rhs.session.updatedAt {
+                return lhs.session.updatedAt > rhs.session.updatedAt
+            }
+            if lhs.matchedCount != rhs.matchedCount {
+                return lhs.matchedCount > rhs.matchedCount
+            }
+            return lhs.id < rhs.id
         }
     }
 

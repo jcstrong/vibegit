@@ -421,4 +421,608 @@ struct AgentSessionTests {
         #expect(tab3?.id != tab1?.id)
         #expect(state.terminalManager.tabs(for: repoKey, pane: .overlay).count == 1)
     }
+
+    // MARK: - P2: Codex Incremental Index
+
+    @Test("Codex builds incremental index, skips unchanged files, reparses modified file, and prunes deleted entries")
+    func codexIncrementalIndexLifecycle() throws {
+        let fixtures = try fixtureRootURL()
+        let home = try makeTempDirectory(prefix: "codex-home")
+        let appSupport = try makeTempDirectory(prefix: "codex-appsupport")
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: appSupport)
+        }
+
+        let sessionsDir = home.appendingPathComponent(".codex/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: fixtures.appendingPathComponent("codex", isDirectory: true),
+            to: sessionsDir
+        )
+
+        let indexURL = appSupport.appendingPathComponent("VibeGit/agent-session-index/codex.json")
+        let provider = CodexSessionProvider(
+            homeDirectory: home,
+            appSupportDirectory: appSupport,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+        let query = AgentSessionQuery(directory: "/tmp/codex-repo")
+
+        // 1. Initial scan parses both fixture files and creates codex.json
+        let scan1 = try provider.scanWithStats(query: query)
+        #expect(scan1.parsedFileCount == 2)
+        #expect(scan1.cacheHitCount == 0)
+        #expect(scan1.items.map(\.sessionID) == ["codex-sess-1"])
+        #expect(scan1.items[0].title == "修复 Codex 增量索引的缓存失效问题并补充测试覆盖")
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+
+        // 2. Second scan skips both unchanged files
+        let scan2 = try provider.scanWithStats(query: query)
+        #expect(scan2.parsedFileCount == 0)
+        #expect(scan2.cacheHitCount == 2)
+        #expect(scan2.items.map(\.sessionID) == ["codex-sess-1"])
+
+        // 3. Modify one file -> only that 1 file is re-parsed
+        let file1 = sessionsDir.appendingPathComponent("2026/12/10/rollout-2026-12-10-codex-sess-1.jsonl")
+        let updatedContent = """
+        {"ordinal":0,"type":"session_meta","timestamp":"2026-12-10T08:00:00.000Z","payload":{"id":"codex-sess-1","cwd":"/tmp/codex-repo","timestamp":"2026-12-10T08:00:00.000Z"}}
+        {"ordinal":1,"type":"event_msg","timestamp":"2026-12-10T08:05:00.000Z","payload":{"type":"user_message","message":"修改后的 Codex 标题"}}
+        """
+        try updatedContent.write(to: file1, atomically: true, encoding: .utf8)
+        let scan3 = try provider.scanWithStats(query: query)
+        #expect(scan3.parsedFileCount == 1)
+        #expect(scan3.cacheHitCount == 1)
+        #expect(scan3.items[0].title == "修改后的 Codex 标题")
+
+        // 4. Delete the other file -> removed from index snapshot
+        let file2 = sessionsDir.appendingPathComponent("2026/12/10/rollout-2026-12-10-codex-sess-other.jsonl")
+        try FileManager.default.removeItem(at: file2)
+        let scan4 = try provider.scanWithStats(query: query)
+        #expect(scan4.removedEntryCount == 1)
+        #expect(scan4.cacheHitCount == 1)
+
+        // 5. Resume command escapes single quotes
+        let evilItem = AgentSessionItem(
+            source: .codex,
+            sessionID: "id'with space",
+            title: "t",
+            directory: "/tmp/codex-repo",
+            updatedAt: Date()
+        )
+        #expect(provider.resumeCommand(for: evilItem) == "codex resume 'id'\\''with space'")
+    }
+
+    // MARK: - P2: Custom Provider & Settings Persistence
+
+    @Test("Custom provider parses tolerant JSON, filters directory, rejects invalid JSON, and escapes templates")
+    func customProviderJSONAndCommandTemplates() async throws {
+        let fixtures = try fixtureRootURL()
+        let jsonData = try Data(contentsOf: fixtures.appendingPathComponent("custom/valid_tolerant.json"))
+
+        let parsed = try CustomAgentSessionProvider.parseSessionsJSON(
+            data: jsonData,
+            fallbackDirectory: "/tmp/custom-repo",
+            targetDirectory: "/tmp/custom-repo",
+            includeSubdirectories: false
+        )
+        #expect(parsed.count == 3)
+        // Sorted by updatedAt descending: ISO (2026-12-10) > 1765000100 (s) > 1765000000000 (ms)
+        #expect(parsed.map(\.sessionID) == ["custom-iso", "custom-2", "custom-1"])
+        #expect(parsed.first(where: { $0.sessionID == "custom-1" })?.messageCount == 12)
+        #expect(parsed.first(where: { $0.sessionID == "custom-2" })?.title == "custom-2")
+        #expect(parsed.first(where: { $0.sessionID == "custom-2" })?.messageCount == 5)
+
+        // Invalid JSON reports formatChanged
+        do {
+            _ = try CustomAgentSessionProvider.parseSessionsJSON(
+                data: Data("not-json".utf8),
+                fallbackDirectory: "/tmp/custom-repo",
+                targetDirectory: "/tmp/custom-repo",
+                includeSubdirectories: false
+            )
+            Issue.record("Expected formatChanged error")
+        } catch let error as AgentSessionProviderError {
+            if case .formatChanged = error {
+                // expected
+            } else {
+                Issue.record("Expected formatChanged, got \(error)")
+            }
+        }
+
+        // End-to-end execution with shell escaping for spaces & quotes in {cwd}
+        let tempDir = try makeTempDirectory(prefix: "custom dir 'q'")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let scriptURL = tempDir.appendingPathComponent("list.sh")
+        let scriptBody = """
+        #!/bin/sh
+        printf '[{"id":"s-1","title":"From Script","directory":"%s","updatedAt":1765000000}]\\n' "$1"
+        """
+        try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let config = CustomAgentSessionSourceConfig(
+            name: "DSH",
+            isEnabled: true,
+            listCommand: "\(AgentBridge.shellSingleQuoted(scriptURL.path)) {cwd}",
+            resumeCommandTemplate: "dsh resume {id}",
+            newCommand: "dsh --cwd {cwd}"
+        )
+        let provider = CustomAgentSessionProvider(config: config)
+        let items = try await provider.fetchSessions(query: AgentSessionQuery(directory: tempDir.path))
+        #expect(items.count == 1)
+        #expect(items[0].sessionID == "s-1")
+        #expect(items[0].title == "From Script")
+
+        let evilItem = AgentSessionItem(
+            source: .custom,
+            sessionID: "abc'123",
+            title: "t",
+            directory: tempDir.path,
+            updatedAt: Date()
+        )
+        #expect(provider.resumeCommand(for: evilItem) == "dsh resume 'abc'\\''123'")
+        #expect(provider.newSessionCommand(in: tempDir.path) == "dsh --cwd \(AgentBridge.shellSingleQuoted(tempDir.path))")
+    }
+
+    @Test("AgentSessionSettings round-trips built-in overrides and custom sources in isolated UserDefaults")
+    func settingsPersistenceRoundTrip() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var settings = AgentSessionSettings()
+        settings.includeSubdirectories = true
+        settings.setConfig(
+            BuiltInAgentSessionSourceConfig(
+                isEnabled: false,
+                executableOverride: "/opt/custom/claude",
+                dataDirectoryOverride: "/tmp/custom-claude"
+            ),
+            for: .claude
+        )
+        settings.customSources = [
+            CustomAgentSessionSourceConfig(
+                name: "DSH",
+                isEnabled: true,
+                listCommand: "dsh list {cwd}",
+                resumeCommandTemplate: "dsh resume {id}",
+                newCommand: "dsh"
+            )
+        ]
+        settings.save(to: defaults)
+
+        let reloaded = AgentSessionSettings.load(from: defaults)
+        #expect(reloaded == settings)
+        #expect(reloaded.config(for: .claude).isEnabled == false)
+        #expect(reloaded.config(for: .claude).executableOverride == "/opt/custom/claude")
+        #expect(reloaded.customSources.count == 1)
+        #expect(reloaded.customSources[0].name == "DSH")
+    }
+
+    // MARK: - Session File Filter: Path Normalization, Providers, Time Filter & Overlap
+
+    @Test("Path normalization resolves symlinks, relative paths, file URIs, JSON quotes, and excludes outside paths")
+    func sessionEditedPathNormalization() throws {
+        let root = try makeTempDirectory(prefix: "norm-repo")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let realRepo = root.appendingPathComponent("real-repo", isDirectory: true)
+        let subDir = realRepo.appendingPathComponent("Sources", isDirectory: true)
+        let linkRepo = root.appendingPathComponent("link-repo")
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkRepo, withDestinationURL: realRepo)
+
+        let existingFile = subDir.appendingPathComponent("App.swift")
+        try "// hi".write(to: existingFile, atomically: true, encoding: .utf8)
+
+        // Symlinked absolute path
+        #expect(
+            AgentSessionPathMatcher.relativePath(
+                for: linkRepo.appendingPathComponent("Sources/App.swift").path,
+                inRepoDirectory: realRepo.path
+            ) == "Sources/App.swift"
+        )
+        // JSON-quoted path (Antigravity transcript format)
+        #expect(
+            AgentSessionPathMatcher.relativePath(
+                for: "\"\(realRepo.path)/Sources/NewUntracked.swift\"",
+                inRepoDirectory: linkRepo.path
+            ) == "Sources/NewUntracked.swift"
+        )
+        // Relative path with ./
+        #expect(
+            AgentSessionPathMatcher.relativePath(
+                for: "./Sources/NewUntracked.swift",
+                inRepoDirectory: realRepo.path
+            ) == "Sources/NewUntracked.swift"
+        )
+        // file:// URI
+        #expect(
+            AgentSessionPathMatcher.relativePath(
+                for: existingFile.absoluteString,
+                inRepoDirectory: realRepo.path
+            ) == "Sources/App.swift"
+        )
+        // Outside repository must return nil
+        #expect(
+            AgentSessionPathMatcher.relativePath(
+                for: root.appendingPathComponent("other.swift").path,
+                inRepoDirectory: realRepo.path
+            ) == nil
+        )
+    }
+
+    @Test("Claude provider streams Edit/Write/MultiEdit/NotebookEdit paths and respects since cutoff")
+    func claudeEditedFileExtraction() async throws {
+        let root = try makeTempDirectory(prefix: "claude-edits")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        let jsonl = root.appendingPathComponent("sess.jsonl")
+
+        let content = """
+        {"type":"assistant","timestamp":"2026-12-28T10:00:00Z","cwd":"\(repo.path)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"\(repo.path)/OldBeforeHead.swift"}}]}}
+        {"type":"assistant","timestamp":"2026-12-28T12:05:00Z","cwd":"\(repo.path)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"\(repo.path)/ReadOnly.swift"}},{"type":"tool_use","name":"Write","input":{"file_path":"\(repo.path)/Sources/NewUntracked.swift"}},{"type":"tool_use","name":"MultiEdit","input":{"file_path":"\(repo.path)/Sources/Shared.swift"}},{"type":"tool_use","name":"NotebookEdit","input":{"notebook_path":"\(repo.path)/Notes.ipynb"}}]}}
+        """
+        try content.write(to: jsonl, atomically: true, encoding: .utf8)
+
+        let item = AgentSessionItem(
+            source: .claude,
+            sessionID: "c1",
+            title: "Claude Feature",
+            directory: repo.path,
+            updatedAt: AgentSessionPathMatcher.parseTimestamp("2026-12-28T12:05:00Z")!,
+            extra: ["filePath": jsonl.path]
+        )
+        let provider = ClaudeCodeSessionProvider(homeDirectory: root)
+        let since = AgentSessionPathMatcher.parseTimestamp("2026-12-28T12:00:00Z")!
+
+        let candidates: Set<String> = [
+            "OldBeforeHead.swift",
+            "ReadOnly.swift",
+            "Sources/NewUntracked.swift",
+            "Sources/Shared.swift",
+            "Notes.ipynb",
+            "Unrelated.swift"
+        ]
+        let edited = await provider.editedFilePaths(
+            for: item,
+            since: since,
+            directory: repo.path,
+            candidateRelativePaths: candidates
+        )
+        #expect(edited == Set(["Sources/NewUntracked.swift", "Sources/Shared.swift", "Notes.ipynb"]))
+    }
+
+    @Test("Antigravity provider discovers brain sessions and extracts write_file/edit_file paths from transcript.jsonl")
+    func antigravityBrainDiscoveryAndEditedFiles() async throws {
+        let fixtures = try fixtureRootURL()
+        let home = try makeTempDirectory(prefix: "agy-brain")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let repo = home.appendingPathComponent("vibegit", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        // Seed ~/.gemini/antigravity/conversation_summaries.db
+        let agyAppDir = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: agyAppDir, withIntermediateDirectories: true)
+        let dbURL = agyAppDir.appendingPathComponent("conversation_summaries.db")
+        let ddl = try String(contentsOf: fixtures.appendingPathComponent("antigravity/seed_valid.sql"), encoding: .utf8)
+        let encodedURI = repo.absoluteString.replacingOccurrences(of: "'", with: "''")
+
+        try execSQLite("""
+        \(ddl)
+        INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id) VALUES
+          ('brain-sess-1', 'Brain Feature', '', 12, '2026-12-28 15:52:54.882373+00:00', '["\(encodedURI)"]', '');
+        """, at: dbURL)
+
+        // Seed brain/<id>/.system_generated/logs/transcript.jsonl with JSON-quoted Path args
+        let logsDir = agyAppDir
+            .appendingPathComponent("brain/brain-sess-1/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let transcriptURL = logsDir.appendingPathComponent("transcript.jsonl")
+
+        let transcript = """
+        {"step_index":1,"created_at":"2026-12-28T15:00:00Z","tool_calls":[{"name":"edit_file","args":{"Path":"\\"\(repo.path)/BeforeHead.swift\\""}}]}
+        {"step_index":2,"created_at":"2026-12-28T15:51:00Z","tool_calls":[{"name":"write_file","args":{"Path":"\\"\(repo.path)/Sources/UntrackedNew.swift\\""}},{"name":"edit_file","args":{"Path":"\\"\(repo.path)/Sources/AppState.swift\\""}},{"name":"read_file","args":{"Path":"\\"\(repo.path)/Sources/IgnoredRead.swift\\""}}]}
+        """
+        try transcript.write(to: transcriptURL, atomically: true, encoding: .utf8)
+
+        let provider = AntigravityCLISessionProvider(
+            homeDirectory: home,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+
+        let sessions = try await provider.fetchSessions(query: AgentSessionQuery(directory: repo.path))
+        #expect(sessions.map(\.sessionID) == ["brain-sess-1"])
+        #expect(sessions[0].extra["transcriptPath"] == transcriptURL.path)
+
+        let since = AgentSessionPathMatcher.parseTimestamp("2026-12-28T15:49:00Z")!
+        let edited = await provider.editedFilePaths(
+            for: sessions[0],
+            since: since,
+            directory: repo.path,
+            candidateRelativePaths: Set(["BeforeHead.swift", "Sources/UntrackedNew.swift", "Sources/AppState.swift", "Sources/IgnoredRead.swift"])
+        )
+        #expect(edited == Set(["Sources/UntrackedNew.swift", "Sources/AppState.swift"]))
+    }
+
+    @Test("Codex provider extracts apply_patch update/add/delete/move paths and respects since")
+    func codexApplyPatchExtraction() async throws {
+        let root = try makeTempDirectory(prefix: "codex-edits")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        let rollout = root.appendingPathComponent("rollout-2026-12-28-s1.jsonl")
+
+        let oldPatch = "*** Begin Patch\\n*** Update File: Old.swift\\n@@\\n-a\\n+b\\n*** End Patch"
+        let newPatch = "*** Begin Patch\\n*** Update File: Sources/Core.swift\\n@@\\n-a\\n+b\\n*** Add File: Sources/Added.swift\\n+hello\\n*** Delete File: Sources/Removed.swift\\n*** End Patch"
+
+        let content = """
+        {"type":"session_meta","timestamp":"2026-12-28T10:00:00Z","payload":{"id":"codex-1","cwd":"\(repo.path)"}}
+        {"type":"response_item","timestamp":"2026-12-28T10:05:00Z","payload":{"type":"custom_tool_call","name":"apply_patch","input":"\(oldPatch)"}}
+        {"type":"response_item","timestamp":"2026-12-28T14:10:00Z","payload":{"type":"custom_tool_call","name":"apply_patch","input":"\(newPatch)"}}
+        """
+        try content.write(to: rollout, atomically: true, encoding: .utf8)
+
+        let item = AgentSessionItem(
+            source: .codex,
+            sessionID: "codex-1",
+            title: "Codex Patch",
+            directory: repo.path,
+            updatedAt: AgentSessionPathMatcher.parseTimestamp("2026-12-28T14:10:00Z")!,
+            extra: ["filePath": rollout.path]
+        )
+        let provider = CodexSessionProvider(homeDirectory: root)
+        let since = AgentSessionPathMatcher.parseTimestamp("2026-12-28T14:00:00Z")!
+
+        let edited = await provider.editedFilePaths(
+            for: item,
+            since: since,
+            directory: repo.path,
+            candidateRelativePaths: Set(["Old.swift", "Sources/Core.swift", "Sources/Added.swift", "Sources/Removed.swift"])
+        )
+        #expect(edited == Set(["Sources/Core.swift", "Sources/Added.swift", "Sources/Removed.swift"]))
+    }
+
+    @Test("OpenCode provider extracts paths from session_part tool calls and summary_diffs")
+    func openCodeEditedFileExtraction() async throws {
+        let home = try makeTempDirectory(prefix: "opencode-edits")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let repo = home.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        let dbURL = home.appendingPathComponent("opencode.db")
+        let sinceSec: Int64 = 1_765_000_000
+        let oldMs: Int64 = (sinceSec - 600) * 1000
+        let newMs: Int64 = (sinceSec + 600) * 1000
+
+        let oldToolJSON = #"{"type":"tool","name":"edit","state":{"input":{"path":"Old.swift"}}}"#
+        let editToolJSON = #"{"type":"tool","name":"edit","state":{"input":{"path":"\#(repo.path)/Sources/Edited.swift"}}}"#
+        let writeToolJSON = #"{"type":"tool","name":"write","state":{"input":{"path":"Sources/Created.swift"}}}"#
+        let readToolJSON = #"{"type":"tool","name":"read","state":{"input":{"path":"Sources/ReadOnly.swift"}}}"#
+        let summaryDiffsJSON = #"[{"file":"Sources/FromSummary.swift"}]"#
+
+        try execSQLite("""
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            directory TEXT,
+            time_updated INTEGER,
+            title TEXT,
+            parent_id TEXT,
+            time_archived INTEGER,
+            summary_diffs TEXT
+        );
+        CREATE TABLE session_part (
+            session_id TEXT,
+            type TEXT,
+            time_updated INTEGER,
+            data TEXT
+        );
+        INSERT INTO session_v2 VALUES ('oc-1', '\(repo.path)', \(newMs), 'OC Session', NULL, NULL, '\(summaryDiffsJSON)');
+        INSERT INTO session_part VALUES ('oc-1', 'tool', \(oldMs), '\(oldToolJSON)');
+        INSERT INTO session_part VALUES ('oc-1', 'tool', \(newMs), '\(editToolJSON)');
+        INSERT INTO session_part VALUES ('oc-1', 'tool', \(newMs), '\(writeToolJSON)');
+        INSERT INTO session_part VALUES ('oc-1', 'tool', \(newMs), '\(readToolJSON)');
+        """, at: dbURL)
+
+        let provider = OpenCodeSessionProvider(
+            homeDirectory: home,
+            dataDirectoryOverride: dbURL,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+        let item = AgentSessionItem(
+            source: .opencode,
+            sessionID: "oc-1",
+            title: "OC Session",
+            directory: repo.path,
+            updatedAt: Date(timeIntervalSince1970: Double(newMs) / 1000.0),
+            extra: ["dbPath": dbURL.path]
+        )
+
+        let edited = await provider.editedFilePaths(
+            for: item,
+            since: Date(timeIntervalSince1970: Double(sinceSec)),
+            directory: repo.path,
+            candidateRelativePaths: Set(["Old.swift", "Sources/Edited.swift", "Sources/Created.swift", "Sources/ReadOnly.swift", "Sources/FromSummary.swift"])
+        )
+        #expect(edited == Set(["Sources/Edited.swift", "Sources/Created.swift", "Sources/FromSummary.swift"]))
+    }
+
+    @Test("Custom provider adopts optional editedFiles field and returns empty when absent")
+    func customProviderOptionalEditedFiles() async throws {
+        let json = """
+        [
+          {
+            "id": "cust-with-files",
+            "title": "Custom With Files",
+            "directory": "/tmp/custom-repo",
+            "updatedAt": 1765000500,
+            "editedFiles": ["/tmp/custom-repo/Sources/A.swift", "Sources/Untracked.swift", "/tmp/other/B.swift"]
+          },
+          {
+            "id": "cust-no-files",
+            "title": "Custom Without Files",
+            "directory": "/tmp/custom-repo",
+            "updatedAt": 1765000400
+          }
+        ]
+        """
+        let items = try CustomAgentSessionProvider.parseSessionsJSON(
+            data: Data(json.utf8),
+            fallbackDirectory: "/tmp/custom-repo",
+            targetDirectory: "/tmp/custom-repo",
+            includeSubdirectories: false
+        )
+        let provider = CustomAgentSessionProvider(
+            config: CustomAgentSessionSourceConfig(name: "Custom", listCommand: "echo []")
+        )
+        let withFiles = items.first(where: { $0.sessionID == "cust-with-files" })!
+        let withoutFiles = items.first(where: { $0.sessionID == "cust-no-files" })!
+
+        let edited1 = await provider.editedFilePaths(
+            for: withFiles,
+            since: Date(timeIntervalSince1970: 1_765_000_000),
+            directory: "/tmp/custom-repo",
+            candidateRelativePaths: Set(["Sources/A.swift", "Sources/Untracked.swift"])
+        )
+        #expect(edited1 == Set(["Sources/A.swift", "Sources/Untracked.swift"]))
+
+        let edited2 = await provider.editedFilePaths(
+            for: withoutFiles,
+            since: Date(timeIntervalSince1970: 1_765_000_000),
+            directory: "/tmp/custom-repo",
+            candidateRelativePaths: Set(["Sources/A.swift"])
+        )
+        #expect(edited2.isEmpty)
+    }
+
+    private struct StubEditedFilesProvider: AgentSessionProvider {
+        let id: String
+        let source: AgentSessionSource
+        let displayName: String
+        let homeDirectory: URL = URL(fileURLWithPath: "/tmp")
+        let executableOverride: String? = nil
+        let dataDirectoryOverride: URL? = nil
+        let sessions: [AgentSessionItem]
+        let editedBySessionID: [String: Set<String>]
+
+        func fetchSessions(query: AgentSessionQuery) async throws -> [AgentSessionItem] {
+            sessions
+        }
+
+        func resumeCommand(for item: AgentSessionItem) -> String { "stub" }
+        func newSessionCommand(in directory: String) -> String { "stub" }
+
+        func editedFilePaths(
+            for item: AgentSessionItem,
+            since: Date?,
+            directory: String,
+            candidateRelativePaths: Set<String>
+        ) async -> Set<String> {
+            (editedBySessionID[item.sessionID] ?? []).intersection(candidateRelativePaths)
+        }
+    }
+
+    @Test("Session scan filters by HEAD time, detects overlaps, includes untracked files, and updates AppState selection & prompt context")
+    @MainActor
+    func sessionScanOverlapAndAppStateSelection() async {
+        let headDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let staleSession = AgentSessionItem(
+            source: .claude,
+            sessionID: "stale",
+            title: "Stale Before HEAD",
+            directory: "/tmp/demo-repo",
+            updatedAt: headDate.addingTimeInterval(-120)
+        )
+        let sessionA = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-a",
+            title: "Session A Feature",
+            directory: "/tmp/demo-repo",
+            updatedAt: headDate.addingTimeInterval(60)
+        )
+        let sessionB = AgentSessionItem(
+            source: .codex,
+            sessionID: "sess-b",
+            title: "Session B CLI",
+            directory: "/tmp/demo-repo",
+            updatedAt: headDate.addingTimeInterval(120)
+        )
+
+        let providerA = StubEditedFilesProvider(
+            id: "claude",
+            source: .claude,
+            displayName: "Claude Code",
+            sessions: [staleSession, sessionA],
+            editedBySessionID: [
+                "stale": ["Sources/TrackedA.swift"],
+                "sess-a": ["Sources/TrackedA.swift", "Sources/UntrackedA.swift", "Sources/Shared.swift"]
+            ]
+        )
+        let providerB = StubEditedFilesProvider(
+            id: "codex",
+            source: .codex,
+            displayName: "Codex",
+            sessions: [sessionB],
+            editedBySessionID: [
+                "sess-b": ["Sources/Shared.swift", "Sources/UntrackedB.swift"]
+            ]
+        )
+
+        let dirtyPaths: Set<String> = [
+            "Sources/TrackedA.swift",
+            "Sources/UntrackedA.swift",
+            "Sources/Shared.swift",
+            "Sources/UntrackedB.swift",
+            "Sources/ManualOnly.swift"
+        ]
+
+        let matches = await AgentSessionStore.scanMatchingSessions(
+            providers: [providerA, providerB],
+            directory: "/tmp/demo-repo",
+            dirtyRelativePaths: dirtyPaths,
+            since: headDate
+        )
+
+        // Stale session is excluded; sorted by updatedAt desc: sess-b then sess-a
+        #expect(matches.map(\.session.sessionID) == ["sess-b", "sess-a"])
+        let matchA = matches.first(where: { $0.session.sessionID == "sess-a" })!
+        let matchB = matches.first(where: { $0.session.sessionID == "sess-b" })!
+        #expect(matchA.matchedPaths == Set(["Sources/TrackedA.swift", "Sources/UntrackedA.swift", "Sources/Shared.swift"]))
+        #expect(matchA.overlappingPaths == Set(["Sources/Shared.swift"]))
+        #expect(matchB.overlappingPaths == Set(["Sources/Shared.swift"]))
+
+        // Verify AppState.applySessionFilter checks tracked + untracked files for Session A and unchecks others
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(repoDefaults: defaults, autoLoadSavedRepos: false)
+        defer { state.terminateAllTerminals() }
+        state.workingChanges = [
+            FileChange(path: "Sources/TrackedA.swift", status: .modified, isChecked: false),
+            FileChange(path: "Sources/UntrackedA.swift", status: .untracked, isChecked: false),
+            FileChange(path: "Sources/Shared.swift", status: .modified, isChecked: false),
+            FileChange(path: "Sources/UntrackedB.swift", status: .untracked, isChecked: true),
+            FileChange(path: "Sources/ManualOnly.swift", status: .modified, isChecked: true)
+        ]
+
+        state.applySessionFilter(matchA)
+
+        let checkedPaths = Set(state.workingChanges.filter(\.isChecked).map(\.path))
+        #expect(checkedPaths == Set(["Sources/TrackedA.swift", "Sources/UntrackedA.swift", "Sources/Shared.swift"]))
+        #expect(state.activeSessionFilterTitle == "Session A Feature")
+        #expect(state.statusBanner?.contains("含 1 个多会话重叠文件") == true)
+
+        // Verify optional session title is reflected in commit message prompt
+        let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
+            diffContext: "diff --git a/x b/x",
+            sessionTitle: state.activeSessionFilterTitle,
+            config: AgentConfig()
+        )
+        #expect(prompt.contains("Session A Feature"))
+    }
 }

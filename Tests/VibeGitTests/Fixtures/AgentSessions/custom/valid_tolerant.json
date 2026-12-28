@@ -1,0 +1,28 @@
+[
+  {
+    "id": "custom-1",
+    "title": "自定义会话一",
+    "directory": "/tmp/custom-repo",
+    "updatedAt": 1765000000000,
+    "messageCount": 12,
+    "unknownField": { "nested": true }
+  },
+  {
+    "id": "custom-2",
+    "updatedAt": 1765000100,
+    "messageCount": "5"
+  },
+  {
+    "id": "custom-other",
+    "title": "应被兜底过滤",
+    "directory": "/tmp/unrelated-repo",
+    "updatedAt": "2026-12-10T08:00:00Z"
+  },
+  {
+    "id": "custom-iso",
+    "title": "ISO 时间会话",
+    "directory": "/tmp/custom-repo",
+    "updatedAt": "2026-12-10T08:00:00.250Z"
+  },
+  "ignored-non-object"
+]

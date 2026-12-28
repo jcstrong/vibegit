@@ -1,0 +1,2 @@
+{"ordinal":0,"type":"session_meta","timestamp":"2026-12-10T09:00:00.000Z","payload":{"id":"codex-sess-other","cwd":"/tmp/other-repo","timestamp":"2026-12-10T09:00:00.000Z"}}
+{"ordinal":1,"type":"event_msg","timestamp":"2026-12-10T09:00:01.000Z","payload":{"type":"user_message","message":"其他仓库的会话"}}

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct AppSettingsView: View {
     @Environment(AppState.self) private var appState
@@ -20,6 +21,10 @@ struct AppSettingsView: View {
     @State private var doubleClickExternal: Bool = false
     @State private var editorFontSize: Double = Double(XcodeTheme.defaultCodeFontSize)
     @State private var showPerfMetrics: Bool = true
+
+    // Agent Sessions states
+    @State private var sessionSettings: AgentSessionSettings = AgentSessionSettings()
+    @State private var editingCustomSourceID: UUID? = nil
 
     private var customizedPromptCount: Int {
         AgentTaskKind.allCases.filter { isCustomized($0) }.count
@@ -280,9 +285,243 @@ struct AppSettingsView: View {
                 }
                 Toggle("使用 Conventional Commits 格式", isOn: $useConventionalCommits)
             }
+
+            Section("命令行工具 (vibegit CLI)") {
+                let status = appState.cliInstallStatus
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(status?.isInstalled == true ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 8, height: 8)
+                    Text(status?.isInstalled == true ? "已安装" : "未安装")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                    Text((status?.installURL ?? CLIInstaller.defaultInstallURL).path)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if let status, status.isInstalled, !status.isInstallDirInShellPATH {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("~/.local/bin 尚未加入登录 shell 的 PATH，请将以下配置添加到 ~/.zshrc：")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Text(status.pathExportLine)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(nsColor: .textBackgroundColor))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            Button("复制") {
+                                appState.copyCLIPathExportLine()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if let msg = appState.cliInstallMessage {
+                    Text(msg)
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await appState.installCLITool() }
+                    } label: {
+                        if appState.isInstallingCLI {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("安装中...")
+                            }
+                        } else {
+                            Label(
+                                status?.isInstalled == true ? "重新安装到 ~/.local/bin" : "安装命令行工具",
+                                systemImage: "terminal"
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(appState.isInstallingCLI || status?.bundledBinaryURL == nil)
+
+                    Button {
+                        appState.copyAgentGuideToPasteboard()
+                    } label: {
+                        Label("复制 Agent 使用指南", systemImage: "doc.on.doc")
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("Agent 会话") {
+                Text("以下配置仅用于终端浮层「Agent 会话」侧栏的只读历史扫描；路径与可执行文件留空时自动探测。")
+                    .font(XcodeTheme.sidebarSecondary)
+                    .foregroundStyle(.secondary)
+
+                ForEach(AgentSessionSource.builtInCases) { source in
+                    builtInSessionSourceRow(for: source)
+                }
+            }
+
+            Section("自定义会话来源") {
+                if sessionSettings.customSources.isEmpty {
+                    Text("暂无自定义来源。可接入任意能输出 JSON 数组 [{id,title,directory,updatedAt,messageCount?}] 的 CLI 工具。")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach($sessionSettings.customSources) { $custom in
+                        customSessionSourceRow($custom)
+                    }
+                }
+
+                Button {
+                    let newSource = CustomAgentSessionSourceConfig(
+                        name: "",
+                        isEnabled: true,
+                        listCommand: "",
+                        resumeCommandTemplate: "",
+                        newCommand: ""
+                    )
+                    sessionSettings.customSources.append(newSource)
+                    editingCustomSourceID = newSource.id
+                } label: {
+                    Label("添加自定义来源", systemImage: "plus")
+                }
+                .controlSize(.small)
+            }
         }
         .formStyle(.grouped)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func builtInSessionSourceRow(for source: AgentSessionSource) -> some View {
+        let binding = Binding<BuiltInAgentSessionSourceConfig>(
+            get: { sessionSettings.config(for: source) },
+            set: { sessionSettings.setConfig($0, for: source) }
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: binding.isEnabled) {
+                HStack(spacing: 6) {
+                    Image(systemName: source.systemImage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(source.displayName)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+            }
+
+            if binding.wrappedValue.isEnabled {
+                HStack(spacing: 8) {
+                    Text("可执行文件")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 66, alignment: .trailing)
+                    TextField("默认自动探测（\(source.defaultExecutableName ?? "")）", text: binding.executableOverride)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                }
+
+                HStack(spacing: 8) {
+                    Text("数据路径")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 66, alignment: .trailing)
+                    TextField("默认路径（留空自动探测）", text: binding.dataDirectoryOverride)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    Button("选择…") {
+                        chooseDataPath(for: source)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func customSessionSourceRow(_ custom: Binding<CustomAgentSessionSourceConfig>) -> some View {
+        let id = custom.wrappedValue.id
+        let isExpanded = editingCustomSourceID == id
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle("", isOn: custom.isEnabled)
+                    .labelsHidden()
+                Text(custom.wrappedValue.effectiveName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                Spacer()
+                Button(isExpanded ? "收起" : "编辑") {
+                    editingCustomSourceID = isExpanded ? nil : id
+                }
+                .controlSize(.small)
+                Button(role: .destructive) {
+                    sessionSettings.customSources.removeAll { $0.id == id }
+                    if editingCustomSourceID == id {
+                        editingCustomSourceID = nil
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("删除此自定义来源")
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("名称") {
+                        TextField("如 DSH", text: custom.name)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                    }
+                    LabeledContent("List 命令") {
+                        TextField("如 dsh sessions --cwd {cwd} --json", text: custom.listCommand)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    LabeledContent("Resume 模板") {
+                        TextField("如 dsh resume {id}", text: custom.resumeCommandTemplate)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    LabeledContent("New 命令") {
+                        TextField("如 dsh", text: custom.newCommand)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    Text("占位符：{cwd} 会自动替换为单引号转义后的目录，{id} 会替换为转义后的会话 ID。")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, 22)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func chooseDataPath(for source: AgentSessionSource) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = (source == .antigravityCLI || source == .opencode)
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            var config = sessionSettings.config(for: source)
+            config.dataDirectoryOverride = url.path
+            sessionSettings.setConfig(config, for: source)
+        }
     }
 
     private var promptsTabView: some View {
@@ -399,6 +638,7 @@ struct AppSettingsView: View {
         doubleClickExternal = appState.doubleClickOpensExternal
         editorFontSize = Double(appState.editorFontSize)
         showPerfMetrics = appState.showPerfMetrics
+        sessionSettings = appState.agentSessionSettings
     }
 
     private func saveAndDismiss() {
@@ -411,6 +651,7 @@ struct AppSettingsView: View {
             promptOverrides: promptOverrides
         )
         appState.saveAgentConfig(updated)
+        appState.saveAgentSessionSettings(sessionSettings)
         appState.saveExternalEditorSettings(
             editorID: selectedEditorID,
             doubleClickExternal: doubleClickExternal

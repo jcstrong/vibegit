@@ -194,8 +194,10 @@ struct ProjectFileExplorerView: View {
                 }
             }
 
-            Button("在 Finder 中显示") {
-                appState.revealInFinder(relativePath: entry.relativePath)
+            if appState.activeRepo?.isRemote != true {
+                Button("在 Finder 中显示") {
+                    appState.revealInFinder(relativePath: entry.relativePath)
+                }
             }
         }
     }
@@ -229,44 +231,31 @@ struct ProjectFileExplorerView: View {
     }
 
     private func loadChildren(for relativeDir: String) {
-        guard let repoPath = appState.activeRepo?.path else {
+        guard let expectedRepoID = appState.activeRepoID else {
             childrenByDir[relativeDir] = []
             return
         }
-        let targetURL = relativeDir.isEmpty
-            ? URL(fileURLWithPath: repoPath)
-            : URL(fileURLWithPath: repoPath).appendingPathComponent(relativeDir)
-
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: targetURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: []
-        ) else {
-            if relativeDir.isEmpty {
-                childrenByDir[""] = []
-            } else {
-                expandedDirs.remove(relativeDir)
-                childrenByDir.removeValue(forKey: relativeDir)
+        let ignored = Self.ignoredNames
+        Task { @MainActor in
+            do {
+                let remoteEntries = try await appState.listProjectDirectory(
+                    relativeDir: relativeDir,
+                    ignoredNames: ignored
+                )
+                guard appState.activeRepoID == expectedRepoID else { return }
+                childrenByDir[relativeDir] = remoteEntries.map {
+                    ExplorerEntry(name: $0.name, relativePath: $0.relativePath, isDirectory: $0.isDirectory)
+                }
+            } catch {
+                guard appState.activeRepoID == expectedRepoID else { return }
+                if relativeDir.isEmpty {
+                    childrenByDir[""] = []
+                } else {
+                    expandedDirs.remove(relativeDir)
+                    childrenByDir.removeValue(forKey: relativeDir)
+                }
             }
-            return
         }
-
-        let entries: [ExplorerEntry] = contents.compactMap { url in
-            let name = url.lastPathComponent
-            if Self.ignoredNames.contains(name) {
-                return nil
-            }
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            let relPath = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
-            return ExplorerEntry(name: name, relativePath: relPath, isDirectory: isDir)
-        }.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory {
-                return lhs.isDirectory && !rhs.isDirectory
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
-
-        childrenByDir[relativeDir] = entries
     }
 }
 

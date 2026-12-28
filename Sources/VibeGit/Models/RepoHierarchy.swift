@@ -132,6 +132,9 @@ enum RepoHierarchyBuilder {
             if repo.name.lowercased().contains(q) { return true }
             if repo.branch.lowercased().contains(q) { return true }
             if repo.path.lowercased().contains(q) { return true }
+            if repo.displayPath.lowercased().contains(q) { return true }
+            if let sshHost = repo.sshHost, sshHost.displayLabel.lowercased().contains(q) { return true }
+            if repo.isRemote && "ssh".contains(q) { return true }
             if let ws = repo.workspaceRootPath, ws.lowercased().contains(q) { return true }
             return false
         }

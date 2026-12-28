@@ -1,5 +1,6 @@
 import Foundation
 import CoreServices
+import AppKit
 
 /// Lightweight macOS FSEvents watcher for a Git repository working tree.
 /// Filters out noisy `.git/objects` / `.git/logs` churn and debounces events (400ms)
@@ -14,6 +15,7 @@ final class FileWatcherService {
     nonisolated(unsafe) private var stream: FSEventStreamRef?
     private var watchedPath: String?
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
+    nonisolated(unsafe) private var remotePollTask: Task<Void, Never>?
     private var pendingGitMetaChange = false
     private var onChange: ((ChangeScope) -> Void)?
     private let queue = DispatchQueue(label: "com.vibegit.fsevents", qos: .utility)
@@ -104,9 +106,38 @@ final class FileWatcherService {
         self.stream = createdStream
     }
 
+    /// Lightweight foreground-only polling for SSH remote repositories where FSEvents is unavailable.
+    func watchRemotePolling(
+        key: String,
+        intervalSeconds: TimeInterval = 5.0,
+        onChange: @escaping (ChangeScope) -> Void
+    ) {
+        if watchedPath == key && remotePollTask != nil {
+            self.onChange = onChange
+            return
+        }
+        stop()
+        self.watchedPath = key
+        self.onChange = onChange
+
+        let nanos = UInt64(max(2.0, intervalSeconds) * 1_000_000_000)
+        remotePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled, let self else { break }
+                // Only poll while app is active in foreground to avoid idle network/battery churn
+                if NSApp?.isActive == true {
+                    self.onChange?(.gitMetadataChanged)
+                }
+            }
+        }
+    }
+
     func stop() {
         debounceTask?.cancel()
         debounceTask = nil
+        remotePollTask?.cancel()
+        remotePollTask = nil
         pendingGitMetaChange = false
         watchedPath = nil
         onChange = nil
@@ -135,6 +166,7 @@ final class FileWatcherService {
 
     deinit {
         debounceTask?.cancel()
+        remotePollTask?.cancel()
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)

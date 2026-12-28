@@ -37,10 +37,132 @@ struct BranchInfo: Identifiable, Hashable, Sendable {
     let upstream: String?
 }
 
+struct SSHHostConfig: Codable, Hashable, Sendable {
+    var host: String
+    var user: String?
+    var port: Int?
+    var identityFile: String?
+
+    init(
+        host: String,
+        user: String? = nil,
+        port: Int? = nil,
+        identityFile: String? = nil
+    ) {
+        self.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.user = (trimmedUser?.isEmpty == false) ? trimmedUser : nil
+        if let port, port > 0, port <= 65535 {
+            self.port = port
+        } else {
+            self.port = nil
+        }
+        let trimmedKey = identityFile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.identityFile = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
+    }
+
+    var destination: String {
+        if let user, !user.isEmpty {
+            return "\(user)@\(host)"
+        }
+        return host
+    }
+
+    var displayLabel: String {
+        var result = destination
+        if let port, port != 22 {
+            result += ":\(port)"
+        }
+        return result
+    }
+
+    var authority: String {
+        displayLabel
+    }
+}
+
+enum RepoLocation: Codable, Hashable, Sendable {
+    case local(path: String)
+    case ssh(host: SSHHostConfig, remotePath: String)
+
+    var isRemote: Bool {
+        if case .ssh = self { return true }
+        return false
+    }
+
+    var path: String {
+        switch self {
+        case let .local(path):
+            return path
+        case let .ssh(_, remotePath):
+            return remotePath
+        }
+    }
+
+    var sshHost: SSHHostConfig? {
+        switch self {
+        case .local:
+            return nil
+        case let .ssh(host, _):
+            return host
+        }
+    }
+
+    var storageID: String {
+        switch self {
+        case let .local(path):
+            return path
+        case let .ssh(host, remotePath):
+            let cleanPath = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
+            return "ssh://\(host.authority)\(cleanPath)"
+        }
+    }
+
+    var displayPath: String {
+        switch self {
+        case let .local(path):
+            return path
+        case let .ssh(host, remotePath):
+            return "\(host.displayLabel):\(remotePath)"
+        }
+    }
+
+    var lastPathComponent: String {
+        let trimmed = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+        return (trimmed as NSString).lastPathComponent
+    }
+
+    func withPath(_ newPath: String) -> RepoLocation {
+        switch self {
+        case .local:
+            return .local(path: newPath)
+        case let .ssh(host, _):
+            return .ssh(host: host, remotePath: newPath)
+        }
+    }
+
+    func appendingRelativePath(_ relativePath: String) -> String {
+        let base = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+        let rel = relativePath.hasPrefix("/") ? String(relativePath.dropFirst()) : relativePath
+        return "\(base)/\(rel)"
+    }
+}
+
+struct SavedSSHRepoRecord: Codable, Hashable, Sendable {
+    let host: SSHHostConfig
+    let remotePath: String
+    let workspaceRootPath: String?
+
+    var location: RepoLocation {
+        .ssh(host: host, remotePath: remotePath)
+    }
+}
+
 struct RepoItem: Identifiable, Hashable, Sendable {
-    var id: String { path }
+    var id: String { location.storageID }
     let name: String
     let path: String
+    var location: RepoLocation
     var branch: String
     var dirtyCount: Int
     var worktrees: [WorktreeInfo]
@@ -49,6 +171,36 @@ struct RepoItem: Identifiable, Hashable, Sendable {
     var isGitRepo: Bool = true
     var aheadBehind: AheadBehind = .zero
     var workspaceRootPath: String? = nil
+
+    var isRemote: Bool { location.isRemote }
+    var sshHost: SSHHostConfig? { location.sshHost }
+    var displayPath: String { location.displayPath }
+
+    init(
+        name: String,
+        path: String,
+        location: RepoLocation? = nil,
+        branch: String,
+        dirtyCount: Int,
+        worktrees: [WorktreeInfo],
+        isWorktree: Bool,
+        parentRepoPath: String? = nil,
+        isGitRepo: Bool = true,
+        aheadBehind: AheadBehind = .zero,
+        workspaceRootPath: String? = nil
+    ) {
+        self.name = name
+        self.path = path
+        self.location = location ?? .local(path: path)
+        self.branch = branch
+        self.dirtyCount = dirtyCount
+        self.worktrees = worktrees
+        self.isWorktree = isWorktree
+        self.parentRepoPath = parentRepoPath
+        self.isGitRepo = isGitRepo
+        self.aheadBehind = aheadBehind
+        self.workspaceRootPath = workspaceRootPath
+    }
 
     var workspaceGroupName: String? {
         guard let workspaceRootPath, !workspaceRootPath.isEmpty else { return nil }

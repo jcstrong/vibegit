@@ -145,27 +145,49 @@ struct RepoSwitcherPopoverView: View {
 
             // Footer
             HStack {
-                Button {
-                    isPresented = false
-                    DispatchQueue.main.async {
-                        appState.openRepoPicker()
+                Menu {
+                    Button {
+                        isPresented = false
+                        DispatchQueue.main.async {
+                            appState.openRepoPicker()
+                        }
+                    } label: {
+                        Label("添加本地仓库...", systemImage: "folder.badge.plus")
+                    }
+
+                    Button {
+                        isPresented = false
+                        DispatchQueue.main.async {
+                            appState.showSSHConnectSheet = true
+                        }
+                    } label: {
+                        Label("SSH 通道...", systemImage: "network")
                     }
                 } label: {
-                    Label("添加仓库...", systemImage: "plus")
-                        .font(XcodeTheme.toolbarControl)
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
-                                .fill(isHoveringAddButton ? XcodeTheme.controlHoverFill : XcodeTheme.controlFill)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
-                        )
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("添加仓库")
+                            .font(XcodeTheme.toolbarControl)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .fill(isHoveringAddButton ? XcodeTheme.controlHoverFill : XcodeTheme.controlFill)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(XcodeTheme.controlBorder, lineWidth: 1)
+                    )
                 }
-                .buttonStyle(.plain)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
                 .onHover { hovering in
                     isHoveringAddButton = hovering
                 }
@@ -361,9 +383,9 @@ struct RepoSwitcherPopoverView: View {
         let isHovered = (hoveredRowID == repo.id)
 
         HStack(spacing: 7) {
-            Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
+            Image(systemName: repo.isRemote ? "network" : (!repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill")))
                 .font(.system(size: 12))
-                .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent))
+                .foregroundStyle(repo.isRemote ? Color.teal : (!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent)))
                 .frame(width: 16)
 
             VStack(alignment: .leading, spacing: 1.5) {
@@ -373,6 +395,17 @@ struct RepoSwitcherPopoverView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+
+                    if let sshHost = repo.sshHost {
+                        Text("SSH · \(sshHost.host)")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.teal)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.teal.opacity(0.14))
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    }
 
                     if isActive {
                         Image(systemName: "checkmark")
@@ -398,15 +431,17 @@ struct RepoSwitcherPopoverView: View {
             Spacer(minLength: 4)
 
             if isHovered {
-                Button {
-                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                if !repo.isRemote {
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("在 Finder 中显示")
                 }
-                .buttonStyle(.borderless)
-                .help("在 Finder 中显示")
 
                 if !repo.isWorktree {
                     Button {
@@ -466,17 +501,21 @@ struct RepoSwitcherPopoverView: View {
             selectRepo(repo)
         }
         .contextMenu {
-            Button("在 Finder 中显示") {
-                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
+            if !repo.isRemote {
+                Button("在 Finder 中显示") {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
+                }
             }
             if !repo.isWorktree {
-                Divider()
+                if !repo.isRemote {
+                    Divider()
+                }
                 Button("移除仓库", role: .destructive) {
                     Task { await appState.removeRepo(id: repo.id) }
                 }
             }
         }
-        .help(repo.path)
+        .help(repo.displayPath)
     }
 
     private func listHeight(for rows: [RepoHierarchyRow]) -> CGFloat {

@@ -19,9 +19,20 @@ struct TopBarView: View {
             } label: {
                 HStack(spacing: 6) {
                     if let repo = appState.activeRepo {
-                        Image(systemName: !repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill"))
+                        Image(systemName: repo.isRemote ? "network" : (!repo.isGitRepo ? "folder.badge.questionmark" : (repo.isWorktree ? "arrow.branch" : "folder.fill")))
                             .font(.system(size: 12))
-                            .foregroundStyle(!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent))
+                            .foregroundStyle(repo.isRemote ? Color.teal : (!repo.isGitRepo ? Color.orange : (repo.isWorktree ? Color.orange : XcodeTheme.brandAccent)))
+
+                        if let sshHost = repo.sshHost {
+                            Text("SSH · \(sshHost.host)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.teal)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.teal.opacity(0.14))
+                                .clipShape(Capsule())
+                                .lineLimit(1)
+                        }
 
                         if let groupName = repo.workspaceGroupName {
                             Text(groupName)
@@ -82,7 +93,7 @@ struct TopBarView: View {
             }
             .help(
                 appState.activeRepo.map {
-                    appState.shortcutManager.tooltip("\($0.path)\n点击切换仓库", for: .switchRepo)
+                    appState.shortcutManager.tooltip("\($0.displayPath)\n点击切换仓库", for: .switchRepo)
                 } ?? appState.shortcutManager.tooltip("点击选择或添加仓库", for: .switchRepo)
             )
             .ideaDropdownPopover(isPresented: $state.showRepoSwitcherPopover) {

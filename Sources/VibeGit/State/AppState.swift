@@ -82,6 +82,7 @@ final class AppState {
     ) async throws -> String
 
     private let git = GitRunner()
+    private let sshTransport = SSHTransport()
     private let commitMessageGenerator: CommitMessageGenerator
     private let commitMessageGenerateHandler: CommitMessageGenerationHandler
     private let aiAgentService = AIGitAgentService()
@@ -91,6 +92,7 @@ final class AppState {
     private let fileWatcher = FileWatcherService()
     private let repoDefaults: UserDefaults
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
+    private let savedSSHReposDefaultsKey = "vibegit.savedSSHRepos"
     private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
     private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
@@ -104,6 +106,7 @@ final class AppState {
 
     // Layout toggles, popovers, split reset & editor font size
     var showRepoSwitcherPopover: Bool = false
+    var showSSHConnectSheet: Bool = false
     var showCommandPalette: Bool = false
     var showBranchPopover: Bool = false
     var showBottomPanel: Bool = true
@@ -612,6 +615,7 @@ final class AppState {
             terminalManager.createTab(
                 for: activeTerminalRepoKey,
                 workingDirectory: activeTerminalWorkingDirectory,
+                sshHost: activeRepo?.sshHost,
                 fontSize: editorFontSize,
                 pane: .runBottom
             )
@@ -1023,6 +1027,7 @@ final class AppState {
                 terminalManager.ensureInitialTab(
                     for: activeTerminalRepoKey,
                     workingDirectory: activeTerminalWorkingDirectory,
+                    sshHost: activeRepo?.sshHost,
                     fontSize: editorFontSize,
                     pane: .overlay
                 )
@@ -1063,6 +1068,7 @@ final class AppState {
         terminalManager.createTab(
             for: activeTerminalRepoKey,
             workingDirectory: activeTerminalWorkingDirectory,
+            sshHost: activeRepo?.sshHost,
             fontSize: editorFontSize,
             pane: pane
         )
@@ -1177,12 +1183,16 @@ final class AppState {
 
     func redetectRunConfigurationsForActiveRepo() {
         guard let repo = activeRepo else { return }
-        let existing = runConfigurationsByRepo[repo.path] ?? []
+        if repo.isRemote {
+            statusBanner = "SSH 远程仓库暂不支持自动扫描命令，请点击编辑手动添加远端运行命令"
+            return
+        }
+        let existing = runConfigurationsByRepo[repo.id] ?? []
         let detected = ProjectCommandDetector.detect(in: repo.path)
         let merged = ProjectCommandDetector.mergeDetected(detected, into: existing)
-        let currentSelectedID = selectedRunConfigIDByRepo[repo.path]
+        let currentSelectedID = selectedRunConfigIDByRepo[repo.id]
         let nextSelectedID = merged.contains(where: { $0.id == currentSelectedID }) ? currentSelectedID : merged.first?.id
-        saveRunConfigurations(merged, selectedID: nextSelectedID, for: repo.path)
+        saveRunConfigurations(merged, selectedID: nextSelectedID, for: repo.id)
         statusBanner = detected.isEmpty
             ? "未检测到常见项目运行命令"
             : "已检测到 \(detected.count) 个常用运行命令"
@@ -1204,7 +1214,7 @@ final class AppState {
             showRunConfigEditorSheet = true
             return
         }
-        if selectedRunConfigIDByRepo[repo.path] != config.id {
+        if selectedRunConfigIDByRepo[repo.id] != config.id {
             selectRunConfiguration(id: config.id)
         }
         if activeSidebarTab == nil {
@@ -1219,6 +1229,7 @@ final class AppState {
             config,
             repoPath: repo.path,
             repoKey: repo.id,
+            sshHost: repo.sshHost,
             fontSize: editorFontSize
         )
     }
@@ -1395,6 +1406,21 @@ final class AppState {
 
     func openInExternalEditor(relativePath: String, editor: ExternalEditor? = nil) {
         guard let repo = activeRepo else { return }
+        if let sshHost = repo.sshHost {
+            let targetEditor = editor ?? defaultExternalEditor
+            let fullRemotePath = repo.location.appendingRelativePath(relativePath)
+            if targetEditor.id == "vscode" || targetEditor.id == "cursor" {
+                let scheme = targetEditor.id == "cursor" ? "cursor" : "vscode"
+                let encodedHost = sshHost.destination.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? sshHost.destination
+                let encodedPath = fullRemotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fullRemotePath
+                let uriStr = "\(scheme)://vscode-remote/ssh-remote+\(encodedHost)\(encodedPath)"
+                if let uri = URL(string: uriStr), NSWorkspace.shared.open(uri) {
+                    return
+                }
+            }
+            missingFileAlertMessage = "SSH 远程仓库文件请使用内置编辑器编辑，或选择 VS Code / Cursor（需安装 Remote-SSH 扩展）。"
+            return
+        }
         let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(relativePath)
         if let err = ExternalEditorService.open(fileURL: fileURL, with: editor ?? defaultExternalEditor) {
             missingFileAlertMessage = err
@@ -1403,6 +1429,10 @@ final class AppState {
 
     func revealInFinder(relativePath: String) {
         guard let repo = activeRepo else { return }
+        if repo.isRemote {
+            missingFileAlertMessage = "SSH 远程仓库位于远端主机，无法在本地 Finder 中显示。"
+            return
+        }
         let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(relativePath)
         if let err = ExternalEditorService.revealInFinder(fileURL: fileURL) {
             missingFileAlertMessage = err
@@ -1411,25 +1441,62 @@ final class AppState {
 
     func openWorkingCopyFromHistory(file: FileChange) {
         guard let repo = activeRepo else { return }
-        let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(file.path)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            missingFileAlertMessage = "文件「\(file.path)」已在当前工作区中被删除，无法打开工作区版本。"
-            return
-        }
-        let workingFile = workingChanges.first(where: { $0.path == file.path })
-            ?? FileChange(path: file.path, status: .modified, isChecked: false)
+        let runner = gitRunner(for: repo)
+        let repoPath = repo.path
         Task { [weak self] in
-            await self?.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly, autoScrollToDiff: false)
+            guard let self else { return }
+            let exists = await runner.workingFileExists(in: repoPath, relativePath: file.path)
+            guard exists else {
+                self.missingFileAlertMessage = "文件「\(file.path)」已在当前工作区中被删除，无法打开工作区版本。"
+                return
+            }
+            let workingFile = self.workingChanges.first(where: { $0.path == file.path })
+                ?? FileChange(path: file.path, status: .modified, isChecked: false)
+            await self.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly, autoScrollToDiff: false)
         }
     }
 
     // MARK: - Repo Management
 
+    func gitRunner(for repo: RepoItem) -> GitRunner {
+        git.scoped(to: repo.sshHost)
+    }
+
+    func gitRunner(for location: RepoLocation) -> GitRunner {
+        git.scoped(to: location.sshHost)
+    }
+
+    func testSSHConnection(host: SSHHostConfig) async -> SSHConnectionTestResult {
+        await sshTransport.testConnection(host: host)
+    }
+
+    func listRemoteDirectories(host: SSHHostConfig, path: String) async throws -> (resolvedPath: String, entries: [RemoteDirectoryEntry]) {
+        let resolved = try await sshTransport.resolveRemotePath(host: host, path: path)
+        let entries = try await sshTransport.listRemoteDirectory(
+            host: host,
+            basePath: resolved,
+            relativeDir: "",
+            ignoredNames: [".DS_Store", ".Trash"],
+            directoriesOnly: true
+        )
+        return (resolved, entries)
+    }
+
+    func listProjectDirectory(relativeDir: String, ignoredNames: Set<String>) async throws -> [RemoteDirectoryEntry] {
+        guard let repo = activeRepo else { return [] }
+        return try await gitRunner(for: repo).listDirectory(
+            in: repo.path,
+            relativeDir: relativeDir,
+            ignoredNames: ignoredNames
+        )
+    }
+
     func loadSavedRepos() async {
         let saved = repoDefaults.stringArray(forKey: repoDefaultsKey) ?? []
         let workspaceMap = repoDefaults.dictionary(forKey: repoWorkspaceMapDefaultsKey) as? [String: String] ?? [:]
+        let savedSSHRecords = loadSavedSSHRepoRecords()
         var pathsToLoad = saved
-        if pathsToLoad.isEmpty {
+        if pathsToLoad.isEmpty && savedSSHRecords.isEmpty {
             let cwd = FileManager.default.currentDirectoryPath
             if await git.validateRepo(at: cwd) != nil {
                 pathsToLoad = [cwd]
@@ -1443,7 +1510,17 @@ final class AppState {
                 persist: false
             )
         }
-        if saved.isEmpty && !repos.isEmpty {
+        for record in savedSSHRecords {
+            await addSSHRepo(
+                host: record.host,
+                remotePath: record.remotePath,
+                workspaceRootPath: record.workspaceRootPath,
+                selectAfterAdd: false,
+                persist: false,
+                allowOfflinePlaceholder: true
+            )
+        }
+        if saved.isEmpty && savedSSHRecords.isEmpty && !repos.isEmpty {
             persistRepoPaths()
         }
         if activeRepoID == nil, let first = repos.first {
@@ -1451,13 +1528,32 @@ final class AppState {
         }
     }
 
+    private func loadSavedSSHRepoRecords() -> [SavedSSHRepoRecord] {
+        guard let data = repoDefaults.data(forKey: savedSSHReposDefaultsKey),
+              let decoded = try? JSONDecoder().decode([SavedSSHRepoRecord].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
     private func persistRepoPaths() {
         let primaryRepos = repos.filter { !$0.isWorktree }
-        let primaryPaths = primaryRepos.map(\.path)
+        let localPrimaryRepos = primaryRepos.filter { !$0.isRemote }
+        let primaryPaths = localPrimaryRepos.map(\.path)
         repoDefaults.set(primaryPaths, forKey: repoDefaultsKey)
 
+        let sshRecords: [SavedSSHRepoRecord] = primaryRepos.compactMap { repo in
+            guard case let .ssh(host, remotePath) = repo.location else { return nil }
+            return SavedSSHRepoRecord(host: host, remotePath: remotePath, workspaceRootPath: repo.workspaceRootPath)
+        }
+        if sshRecords.isEmpty {
+            repoDefaults.removeObject(forKey: savedSSHReposDefaultsKey)
+        } else if let encoded = try? JSONEncoder().encode(sshRecords) {
+            repoDefaults.set(encoded, forKey: savedSSHReposDefaultsKey)
+        }
+
         var workspaceMap: [String: String] = [:]
-        for repo in primaryRepos {
+        for repo in localPrimaryRepos {
             if let workspaceRoot = repo.workspaceRootPath, !workspaceRoot.isEmpty {
                 workspaceMap[repo.path] = workspaceRoot
             }
@@ -1736,6 +1832,148 @@ final class AppState {
         return standardizedPath
     }
 
+    @discardableResult
+    func addSSHRepo(
+        host: SSHHostConfig,
+        remotePath rawPath: String,
+        workspaceRootPath: String? = nil,
+        selectAfterAdd: Bool = true,
+        persist: Bool = true,
+        allowOfflinePlaceholder: Bool = false
+    ) async -> String? {
+        let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.host.isEmpty, !trimmedPath.isEmpty else {
+            errorMessage = "SSH 主机名与远端仓库路径不能为空"
+            return nil
+        }
+
+        let runner = git.scoped(to: host)
+        let resolvedPath: String
+        do {
+            resolvedPath = try await sshTransport.resolveRemotePath(host: host, path: trimmedPath)
+        } catch {
+            if allowOfflinePlaceholder {
+                let location = RepoLocation.ssh(host: host, remotePath: trimmedPath)
+                if !repos.contains(where: { $0.id == location.storageID }) {
+                    let placeholder = RepoItem(
+                        name: location.lastPathComponent,
+                        path: trimmedPath,
+                        location: location,
+                        branch: "SSH 未连接",
+                        dirtyCount: 0,
+                        worktrees: [],
+                        isWorktree: false,
+                        parentRepoPath: nil,
+                        isGitRepo: true,
+                        workspaceRootPath: workspaceRootPath
+                    )
+                    repos.append(placeholder)
+                }
+                return location.storageID
+            }
+            reportError(error, title: "连接 SSH 远端目录失败")
+            return nil
+        }
+
+        if let rootPath = await runner.validateRepo(at: resolvedPath) {
+            let location = RepoLocation.ssh(host: host, remotePath: rootPath)
+            let repoID = location.storageID
+            if repos.contains(where: { $0.id == repoID }) {
+                if selectAfterAdd {
+                    await selectRepo(id: repoID)
+                }
+                statusBanner = "该 SSH 仓库已在列表中"
+                return repoID
+            }
+
+            async let branchTask = runner.currentBranch(at: rootPath)
+            async let worktreesTask = runner.listWorktrees(at: rootPath)
+            async let statusTask = try? runner.status(at: rootPath)
+            async let aheadBehindTask = runner.aheadBehind(at: rootPath)
+
+            let branch = await branchTask
+            let worktrees = await worktreesTask
+            let changes = await statusTask ?? []
+            let ab = await aheadBehindTask
+
+            let item = RepoItem(
+                name: location.lastPathComponent,
+                path: rootPath,
+                location: location,
+                branch: branch,
+                dirtyCount: changes.count,
+                worktrees: worktrees,
+                isWorktree: false,
+                parentRepoPath: nil,
+                isGitRepo: true,
+                aheadBehind: ab,
+                workspaceRootPath: workspaceRootPath
+            )
+            repos.append(item)
+
+            for wt in worktrees where !wt.isMain {
+                let wtLocation = RepoLocation.ssh(host: host, remotePath: wt.path)
+                guard !repos.contains(where: { $0.id == wtLocation.storageID }) else { continue }
+                let wtChanges = (try? await runner.status(at: wt.path)) ?? []
+                let wtItem = RepoItem(
+                    name: "\(item.name) [\(wt.branch)]",
+                    path: wt.path,
+                    location: wtLocation,
+                    branch: wt.branch,
+                    dirtyCount: wtChanges.count,
+                    worktrees: [],
+                    isWorktree: true,
+                    parentRepoPath: repoID,
+                    isGitRepo: true,
+                    workspaceRootPath: workspaceRootPath
+                )
+                repos.append(wtItem)
+            }
+
+            if persist {
+                persistRepoPaths()
+            }
+            if selectAfterAdd {
+                await selectRepo(id: repoID)
+            }
+            statusBanner = "已通过 SSH 添加仓库 \(item.name)（\(host.displayLabel)）"
+            return repoID
+        }
+
+        // Remote directory exists, not initialized as Git yet
+        let location = RepoLocation.ssh(host: host, remotePath: resolvedPath)
+        let repoID = location.storageID
+        if repos.contains(where: { $0.id == repoID }) {
+            if selectAfterAdd {
+                await selectRepo(id: repoID)
+            }
+            return repoID
+        }
+
+        let item = RepoItem(
+            name: location.lastPathComponent,
+            path: resolvedPath,
+            location: location,
+            branch: "未初始化 Git",
+            dirtyCount: 0,
+            worktrees: [],
+            isWorktree: false,
+            parentRepoPath: nil,
+            isGitRepo: false,
+            workspaceRootPath: workspaceRootPath
+        )
+        repos.append(item)
+
+        if persist {
+            persistRepoPaths()
+        }
+        if selectAfterAdd {
+            await selectRepo(id: repoID)
+        }
+        statusBanner = "已通过 SSH 添加远端目录 \(item.name)（未初始化 Git）"
+        return repoID
+    }
+
     func removeRepo(id: String) async {
         let removedIDs = repos.filter { $0.id == id || $0.parentRepoPath == id }.map(\.id)
         for removedID in removedIDs {
@@ -1809,6 +2047,7 @@ final class AppState {
             terminalManager.ensureInitialTab(
                 for: activeTerminalRepoKey,
                 workingDirectory: activeTerminalWorkingDirectory,
+                sshHost: activeRepo?.sshHost,
                 fontSize: editorFontSize
             )
             terminalManager.focusRequestToken += 1
@@ -1822,9 +2061,21 @@ final class AppState {
             fileWatcher.stop()
             return
         }
-        let repoPath = repo.path
-        fileWatcher.watch(path: repoPath) { [weak self] scope in
-            guard let self, self.activeRepoID == repoPath, !self.isLoading else { return }
+        let repoID = repo.id
+        if repo.isRemote {
+            fileWatcher.watchRemotePolling(key: repoID, intervalSeconds: 5.0) { [weak self] _ in
+                guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
+                if Date() < self.suppressFileWatcherUntil {
+                    return
+                }
+                Task { @MainActor in
+                    await self.smartRefreshActiveRepo()
+                }
+            }
+            return
+        }
+        fileWatcher.watch(path: repo.path) { [weak self] scope in
+            guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
             if scope == .workingTreeOnly && Date() < self.suppressFileWatcherUntil {
                 return
             }
@@ -1935,7 +2186,7 @@ final class AppState {
     /// Compares HEAD hash and working status without blindly reloading full git log.
     private func smartRefreshActiveRepo() async {
         guard let repo = activeRepo, repo.isGitRepo else { return }
-        let currentHead = await git.headHash(at: repo.path)
+        let currentHead = await gitRunner(for: repo).headHash(at: repo.path)
         let headChanged = (currentHead != lastKnownHeadHash)
         if headChanged {
             await refreshActiveRepo(forceReloadLog: true)
@@ -1946,14 +2197,16 @@ final class AppState {
 
     func refreshWorkingStatusOnly() async {
         guard let repo = activeRepo, repo.isGitRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         let statusStart = DispatchTime.now()
         do {
-            async let branchTask = git.currentBranch(at: repoPath)
-            async let abTask = git.aheadBehind(at: repoPath)
-            async let unpushedTask = git.unpushedCommitHashes(at: repoPath)
+            async let branchTask = runner.currentBranch(at: repoPath)
+            async let abTask = runner.aheadBehind(at: repoPath)
+            async let unpushedTask = runner.unpushedCommitHashes(at: repoPath)
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            let statusResult = try await git.statusWithGuard(at: repoPath)
+            let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
                 if let wasChecked = previousChecked[freshChanges[idx].path] {
@@ -1968,7 +2221,7 @@ final class AppState {
             let unpushed = await unpushedTask
             let statusElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - statusStart.uptimeNanoseconds) / 1_000_000.0
 
-            guard activeRepoID == repoPath else { return }
+            guard activeRepoID == repoID else { return }
 
             workingChanges = freshChanges
             unpushedCommitHashes = unpushed
@@ -1976,7 +2229,7 @@ final class AppState {
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
-            if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
+            if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                 repos[idx].branch = branch
                 repos[idx].dirtyCount = freshChanges.count
                 repos[idx].aheadBehind = ab
@@ -1992,8 +2245,7 @@ final class AppState {
                         autoScrollToDiff: false
                     )
                 } else if currentTab?.kind == .sourceFile {
-                    let fileURL = URL(fileURLWithPath: repoPath).appendingPathComponent(file.path)
-                    if FileManager.default.fileExists(atPath: fileURL.path) {
+                    if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
                         await openWorkingDiff(
                             for: FileChange(path: file.path, status: .modified, isChecked: false),
                             preferredMode: .sourceOnly,
@@ -2016,13 +2268,15 @@ final class AppState {
 
     func refreshActiveRepo(forceReloadLog: Bool = true) async {
         guard let repo = activeRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         isLoading = true
         clearError()
 
         if !repo.isGitRepo {
-            if await git.validateRepo(at: repoPath) != nil {
-                if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
+            if await runner.validateRepo(at: repoPath) != nil {
+                if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                     repos[idx].isGitRepo = true
                 }
                 startWatchingActiveRepo()
@@ -2040,15 +2294,15 @@ final class AppState {
 
         let statusStart = DispatchTime.now()
         do {
-            async let branchTask = git.currentBranch(at: repoPath)
-            async let worktreesTask = git.listWorktrees(at: repoPath)
-            async let abTask = git.aheadBehind(at: repoPath)
-            async let headTask = git.headHash(at: repoPath)
-            async let unpushedTask = git.unpushedCommitHashes(at: repoPath)
-            async let cherryPickTask = git.isCherryPickInProgress(at: repoPath)
+            async let branchTask = runner.currentBranch(at: repoPath)
+            async let worktreesTask = runner.listWorktrees(at: repoPath)
+            async let abTask = runner.aheadBehind(at: repoPath)
+            async let headTask = runner.headHash(at: repoPath)
+            async let unpushedTask = runner.unpushedCommitHashes(at: repoPath)
+            async let cherryPickTask = runner.isCherryPickInProgress(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            let statusResult = try await git.statusWithGuard(at: repoPath)
+            let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
                 if let wasChecked = previousChecked[freshChanges[idx].path] {
@@ -2071,7 +2325,7 @@ final class AppState {
             if shouldReloadLog {
                 let logStart = DispatchTime.now()
                 let grepQuery = isFullHistorySearchActive ? logSearchText : nil
-                let freshCommits = try await git.log(
+                let freshCommits = try await runner.log(
                     at: repoPath,
                     limit: Self.logPageSize,
                     skip: 0,
@@ -2080,14 +2334,14 @@ final class AppState {
                 )
                 let logElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
 
-                guard activeRepoID == repoPath else { return }
+                guard activeRepoID == repoID else { return }
                 commits = freshCommits
                 hasMoreCommits = freshCommits.count >= Self.logPageSize
                 perfMetrics.logDurationMs = logElapsedMs
                 perfMetrics.logCount = freshCommits.count
             }
 
-            guard activeRepoID == repoPath else { return }
+            guard activeRepoID == repoID else { return }
 
             lastKnownHeadHash = headHash
             workingChanges = freshChanges
@@ -2097,7 +2351,7 @@ final class AppState {
             perfMetrics.statusDurationMs = statusElapsedMs
             perfMetrics.memoryMB = MemoryMonitor.currentMemoryMB()
 
-            if let idx = repos.firstIndex(where: { $0.id == repoPath }) {
+            if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                 repos[idx].branch = branch
                 repos[idx].dirtyCount = freshChanges.count
                 repos[idx].worktrees = worktrees
@@ -2116,8 +2370,7 @@ final class AppState {
                             autoScrollToDiff: false
                         )
                     } else if currentTab?.kind == .sourceFile {
-                        let fileURL = URL(fileURLWithPath: repoPath).appendingPathComponent(file.path)
-                        if FileManager.default.fileExists(atPath: fileURL.path) {
+                        if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
                             await openWorkingDiff(
                                 for: FileChange(path: file.path, status: .modified, isChecked: false),
                                 preferredMode: .sourceOnly,
@@ -2152,7 +2405,7 @@ final class AppState {
         guard let idx = repos.firstIndex(where: { $0.id == repoID }) else { return }
         let repo = repos[idx]
         do {
-            try await git.initRepo(at: repo.path)
+            try await gitRunner(for: repo).initRepo(at: repo.path)
             repos[idx].isGitRepo = true
             statusBanner = "已初始化 Git 仓库: \(repo.name)"
             if activeRepoID == repoID {
@@ -2171,21 +2424,23 @@ final class AppState {
               repo.isGitRepo,
               hasMoreCommits,
               !isLoadingMoreCommits else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         let currentCount = commits.count
         let grepQuery = isFullHistorySearchActive ? logSearchText : nil
         isLoadingMoreCommits = true
         defer { isLoadingMoreCommits = false }
 
         do {
-            let nextPage = try await git.log(
+            let nextPage = try await runner.log(
                 at: repoPath,
                 limit: Self.logPageSize,
                 skip: currentCount,
                 grep: grepQuery,
                 branchScope: logBranchScope
             )
-            guard activeRepoID == repoPath else { return }
+            guard activeRepoID == repoID else { return }
             commits.append(contentsOf: nextPage)
             hasMoreCommits = nextPage.count >= Self.logPageSize
             perfMetrics.logCount = commits.count
@@ -2202,21 +2457,23 @@ final class AppState {
             await clearFullHistorySearch()
             return
         }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         isFullHistorySearchActive = true
         isLoadingMoreCommits = true
         defer { isLoadingMoreCommits = false }
 
         let logStart = DispatchTime.now()
         do {
-            let results = try await git.log(
+            let results = try await runner.log(
                 at: repoPath,
                 limit: Self.logPageSize,
                 skip: 0,
                 grep: query,
                 branchScope: logBranchScope
             )
-            guard activeRepoID == repoPath else { return }
+            guard activeRepoID == repoID else { return }
             commits = results
             hasMoreCommits = results.count >= Self.logPageSize
             perfMetrics.logDurationMs = Double(DispatchTime.now().uptimeNanoseconds - logStart.uptimeNanoseconds) / 1_000_000.0
@@ -2248,8 +2505,8 @@ final class AppState {
     func loadBranches() async {
         guard let repo = activeRepo, repo.isGitRepo else { return }
         isBranchLoading = true
-        let list = await git.listBranches(at: repo.path)
-        if activeRepoID == repo.path {
+        let list = await gitRunner(for: repo).listBranches(at: repo.path)
+        if activeRepoID == repo.id {
             branches = list
         }
         isBranchLoading = false
@@ -2260,7 +2517,7 @@ final class AppState {
         isBranchLoading = true
         clearError()
         do {
-            try await git.switchBranch(at: repo.path, branch: branch)
+            try await gitRunner(for: repo).switchBranch(at: repo.path, branch: branch)
             statusBanner = "已切换到分支 \(branch.name)"
             await refreshActiveRepo(forceReloadLog: true)
             await loadBranches()
@@ -2276,7 +2533,7 @@ final class AppState {
         clearError()
         defer { isBranchLoading = false }
         do {
-            try await git.createBranch(at: repo.path, name: name, startPoint: startPoint)
+            try await gitRunner(for: repo).createBranch(at: repo.path, name: name, startPoint: startPoint)
             statusBanner = "已创建并切换到分支 \(name)"
             await refreshActiveRepo(forceReloadLog: true)
             await loadBranches()
@@ -2294,7 +2551,7 @@ final class AppState {
         statusBanner = "正在 Fetch..."
         defer { isRemoteOperating = false }
         do {
-            try await git.fetch(at: repo.path)
+            try await gitRunner(for: repo).fetch(at: repo.path)
             statusBanner = "Fetch 完成"
             await refreshActiveRepo(forceReloadLog: false)
         } catch {
@@ -2310,7 +2567,7 @@ final class AppState {
         statusBanner = "正在 Pull..."
         defer { isRemoteOperating = false }
         do {
-            try await git.pull(at: repo.path)
+            try await gitRunner(for: repo).pull(at: repo.path)
             statusBanner = "Pull 完成"
             await refreshActiveRepo(forceReloadLog: true)
         } catch {
@@ -2326,7 +2583,7 @@ final class AppState {
         statusBanner = "正在 Push..."
         defer { isRemoteOperating = false }
         do {
-            try await git.push(at: repo.path)
+            try await gitRunner(for: repo).push(at: repo.path)
             statusBanner = "Push 完成"
             await refreshActiveRepo(forceReloadLog: false)
         } catch {
@@ -2361,10 +2618,12 @@ final class AppState {
               let repo = activeRepo,
               repo.isGitRepo,
               commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         Task {
-            if let latest = await git.latestCommitMessage(at: repoPath),
-               activeRepoID == repoPath,
+            if let latest = await runner.latestCommitMessage(at: repoPath),
+               activeRepoID == repoID,
                isAmend,
                commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 commitMessage = latest
@@ -2449,7 +2708,8 @@ final class AppState {
         clearError()
         statusBanner = statusText
 
-        let git = self.git
+        let sshHost = repos.first(where: { $0.id == repoID })?.sshHost
+        let git = self.git.scoped(to: sshHost)
         let generateHandler = self.commitMessageGenerateHandler
         let task = Task<String, Error> {
             let context = try await git.commitDiffContext(
@@ -2587,7 +2847,7 @@ final class AppState {
         guard activeRepoID == repoID else { return false }
 
         do {
-            try await git.commit(
+            try await gitRunner(for: repo).commit(
                 at: repoPath,
                 files: selectedFiles,
                 message: messageToCommit,
@@ -2635,7 +2895,7 @@ final class AppState {
         pendingUndoLastCommit = nil
         clearError()
         do {
-            let restoredMessage = try await git.undoLastCommitSoft(at: repo.path)
+            let restoredMessage = try await gitRunner(for: repo).undoLastCommitSoft(at: repo.path)
             if let restoredMessage, !restoredMessage.isEmpty {
                 commitMessage = restoredMessage
             }
@@ -2720,7 +2980,7 @@ final class AppState {
         let displayLabel = subject.map { "「\($0)」（\(displayHash)）" } ?? displayHash
 
         do {
-            let outcome = try await git.cherryPick(
+            let outcome = try await gitRunner(for: repo).cherryPick(
                 at: repo.path,
                 commitHash: trimmedHash,
                 noCommit: noCommit,
@@ -2757,7 +3017,7 @@ final class AppState {
         defer { isCherryPicking = false }
         clearError()
         do {
-            try await git.cherryPickContinue(at: repo.path)
+            try await gitRunner(for: repo).cherryPickContinue(at: repo.path)
             statusBanner = "已完成 Cherry-Pick"
             await refreshActiveRepo(forceReloadLog: true)
         } catch {
@@ -2772,7 +3032,7 @@ final class AppState {
         defer { isCherryPicking = false }
         clearError()
         do {
-            try await git.cherryPickAbort(at: repo.path)
+            try await gitRunner(for: repo).cherryPickAbort(at: repo.path)
             statusBanner = "已中止 Cherry-Pick"
             await refreshActiveRepo(forceReloadLog: true)
         } catch {
@@ -2784,7 +3044,7 @@ final class AppState {
     func revertFile(_ file: FileChange) async {
         guard let repo = activeRepo else { return }
         do {
-            try await git.revertFile(at: repo.path, file: file)
+            try await gitRunner(for: repo).revertFile(at: repo.path, file: file)
             if let previewTab = workspaceTabs.first(where: {
                 $0.kind == .diffPreview && $0.target.filePath == file.path
             }) {
@@ -2804,7 +3064,7 @@ final class AppState {
     func revertHunk(_ hunk: DiffHunk) async {
         guard let repo = activeRepo else { return }
         do {
-            try await git.applyReversePatch(at: repo.path, patch: hunk.rawPatch)
+            try await gitRunner(for: repo).applyReversePatch(at: repo.path, patch: hunk.rawPatch)
             statusBanner = "已回滚代码块 \(hunk.summary)"
             await refreshActiveRepo(forceReloadLog: false)
         } catch {
@@ -2987,7 +3247,9 @@ final class AppState {
         autoScrollToDiff: Bool = true
     ) async {
         guard let repo = activeRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
@@ -3065,13 +3327,13 @@ final class AppState {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let parsed = try await self.git.workingDiff(
+                let parsed = try await runner.workingDiff(
                     at: repoPath,
                     filePath: file.path,
                     status: file.status,
                     forcePreview: forcePreview
                 )
-                guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
+                guard !Task.isCancelled, self.activeRepoID == repoID else { return }
                 var finalMode = initialMode
                 if preferredMode == nil && finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
                     finalMode = .unified
@@ -3104,7 +3366,9 @@ final class AppState {
     /// Loads commit detail and changed file list for the bottom log panel without altering the open Diff.
     func preloadCommitMetadata(hash: String) async {
         guard let repo = activeRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         selectedCommitID = hash
         commitDetailTask?.cancel()
         isLoadingCommitDetail = true
@@ -3112,10 +3376,10 @@ final class AppState {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                async let filesTask = self.git.commitFiles(at: repoPath, commitHash: hash)
-                async let detailTask = self.git.commitDetail(at: repoPath, commitHash: hash)
+                async let filesTask = runner.commitFiles(at: repoPath, commitHash: hash)
+                async let detailTask = runner.commitDetail(at: repoPath, commitHash: hash)
                 let (files, detail) = try await (filesTask, detailTask)
-                guard !Task.isCancelled, self.activeRepoID == repoPath, self.selectedCommitID == hash else { return }
+                guard !Task.isCancelled, self.activeRepoID == repoID, self.selectedCommitID == hash else { return }
                 self.commitFiles = files
                 self.selectedCommitDetail = detail
                 self.isLoadingCommitDetail = false
@@ -3130,7 +3394,9 @@ final class AppState {
 
     func selectCommit(hash: String) async {
         guard let repo = activeRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         selectedCommitID = hash
         commitDetailTask?.cancel()
         isLoadingCommitDetail = true
@@ -3138,10 +3404,10 @@ final class AppState {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                async let filesTask = self.git.commitFiles(at: repoPath, commitHash: hash)
-                async let detailTask = self.git.commitDetail(at: repoPath, commitHash: hash)
+                async let filesTask = runner.commitFiles(at: repoPath, commitHash: hash)
+                async let detailTask = runner.commitDetail(at: repoPath, commitHash: hash)
                 let (files, detail) = try await (filesTask, detailTask)
-                guard !Task.isCancelled, self.activeRepoID == repoPath, self.selectedCommitID == hash else { return }
+                guard !Task.isCancelled, self.activeRepoID == repoID, self.selectedCommitID == hash else { return }
                 self.commitFiles = files
                 self.selectedCommitDetail = detail
                 self.isLoadingCommitDetail = false
@@ -3167,7 +3433,9 @@ final class AppState {
         autoScrollToDiff: Bool = true
     ) async {
         guard let repo = activeRepo else { return }
+        let repoID = repo.id
         let repoPath = repo.path
+        let runner = gitRunner(for: repo)
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
@@ -3197,14 +3465,14 @@ final class AppState {
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let parsed = try await self.git.commitFileDiff(
+                let parsed = try await runner.commitFileDiff(
                     at: repoPath,
                     commitHash: commitHash,
                     filePath: file.path,
                     oldPath: file.oldPath,
                     forcePreview: forcePreview
                 )
-                guard !Task.isCancelled, self.activeRepoID == repoPath else { return }
+                guard !Task.isCancelled, self.activeRepoID == repoID else { return }
                 var finalMode = initialMode
                 if finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
                     finalMode = .unified
@@ -3269,11 +3537,14 @@ final class AppState {
               result.guardReason == nil,
               !result.isTruncatedPreview,
               !result.isNonUTF8 else { return false }
-        let fileURL = URL(fileURLWithPath: repo.path).appendingPathComponent(file.path)
         do {
             // Suppress self-triggered FSEvents working-tree refresh for 800ms
             suppressFileWatcherUntil = Date().addingTimeInterval(0.8)
-            try editedRightContent.write(to: fileURL, atomically: true, encoding: .utf8)
+            try await gitRunner(for: repo).writeWorkingFile(
+                in: repo.path,
+                relativePath: file.path,
+                content: editedRightContent
+            )
             hasUnsavedDiffEdits = false
             if let activeID = activeWorkspaceTabID,
                let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
@@ -3434,6 +3705,7 @@ final class AppState {
         isAISessionOperating = true
         let repoPath = repo.path
         let repoName = repo.name
+        let runner = gitRunner(for: repo)
 
         aiSessionTask = Task { [weak self] in
             guard let self else { return }
@@ -3446,10 +3718,10 @@ final class AppState {
             let cachedCaps = self.hostingCapabilities
             let remoteService = self.remoteHostingService
             async let snapshotTask = repo.isGitRepo
-                ? self.git.collectAIDiagnosticSnapshot(at: repoPath)
+                ? runner.collectAIDiagnosticSnapshot(at: repoPath)
                 : "Folder not initialized as Git repo: \(repoPath)"
-            async let branchTask = repo.isGitRepo ? self.git.currentBranch(at: repoPath) : "unborn"
-            async let remotesTask = repo.isGitRepo ? self.git.listRemotes(at: repoPath) : []
+            async let branchTask = repo.isGitRepo ? runner.currentBranch(at: repoPath) : "unborn"
+            async let remotesTask = repo.isGitRepo ? runner.listRemotes(at: repoPath) : []
             async let capsTask: [RemoteHostingProvider: CLIHostingCapability] = cachedCaps.isEmpty
                 ? await remoteService.detectAllCapabilities()
                 : cachedCaps
@@ -3797,12 +4069,20 @@ final class AppState {
         inlineToken: String?
     ) async -> (allSucceeded: Bool, records: [AICommandExecutionRecord], failureMessage: String?) {
         var allRecords: [AICommandExecutionRecord] = []
+        let runner: GitRunner
+        if let repo = activeRepo, repo.path == repoPath {
+            runner = gitRunner(for: repo)
+        } else if let matched = repos.first(where: { $0.path == repoPath }) {
+            runner = gitRunner(for: matched)
+        } else {
+            runner = git
+        }
 
         for op in operations {
             do {
                 switch op {
                 case let .git(arguments):
-                    let rec = try await git.executeRawCommand(at: repoPath, arguments: arguments)
+                    let rec = try await runner.executeRawCommand(at: repoPath, arguments: arguments)
                     allRecords.append(rec)
                     if !rec.succeeded {
                         return (false, allRecords, rec.output)
@@ -3817,7 +4097,7 @@ final class AppState {
                         remoteName: remoteName,
                         inlineToken: inlineToken,
                         config: aiConfig,
-                        git: git
+                        git: runner
                     )
                     allRecords.append(contentsOf: recs)
                     // If user typed an inline token that succeeded, optionally persist it into memory/defaults for convenience
@@ -3837,17 +4117,17 @@ final class AppState {
                     }
 
                 case let .setRemoteAndPush(remoteName, remoteURL):
-                    try await git.upsertRemote(at: repoPath, name: remoteName, url: remoteURL)
+                    try await runner.upsertRemote(at: repoPath, name: remoteName, url: remoteURL)
                     allRecords.append(AICommandExecutionRecord(
                         commandDisplay: "git remote add/set-url \(remoteName) \(remoteURL)",
                         exitCode: 0,
                         output: "已关联远端 \(remoteName) -> \(remoteURL)",
                         succeeded: true
                     ))
-                    let branch = await git.currentBranch(at: repoPath)
-                    let hasCommit = await git.headHash(at: repoPath) != nil
+                    let branch = await runner.currentBranch(at: repoPath)
+                    let hasCommit = await runner.headHash(at: repoPath) != nil
                     if hasCommit && branch != "unborn" && !branch.hasPrefix("HEAD (") {
-                        let pushRec = try await git.executeRawCommand(
+                        let pushRec = try await runner.executeRawCommand(
                             at: repoPath,
                             arguments: ["push", "-u", remoteName, branch]
                         )

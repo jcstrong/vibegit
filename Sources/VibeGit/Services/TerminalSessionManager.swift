@@ -135,17 +135,34 @@ final class TerminalSessionManager {
         return paneTabs.first
     }
 
-    func ensureInitialTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat, pane: TerminalPane = .overlay) {
+    func ensureInitialTab(
+        for repoKey: String,
+        workingDirectory: String,
+        sshHost: SSHHostConfig? = nil,
+        fontSize: CGFloat,
+        pane: TerminalPane = .overlay
+    ) {
         guard tabs(for: repoKey, pane: pane).isEmpty else { return }
-        createTab(for: repoKey, workingDirectory: workingDirectory, fontSize: fontSize, pane: pane)
+        createTab(for: repoKey, workingDirectory: workingDirectory, sshHost: sshHost, fontSize: fontSize, pane: pane)
     }
 
     @discardableResult
-    func createTab(for repoKey: String, workingDirectory: String, fontSize: CGFloat, pane: TerminalPane = .overlay) -> TerminalTab {
+    func createTab(
+        for repoKey: String,
+        workingDirectory: String,
+        sshHost: SSHHostConfig? = nil,
+        fontSize: CGFloat,
+        pane: TerminalPane = .overlay
+    ) -> TerminalTab {
         let existingCount = tabs(for: repoKey, pane: pane).count
         let shellPath = resolveLoginShell()
         let shellName = URL(fileURLWithPath: shellPath).lastPathComponent
-        let baseTitle = pane == .runBottom ? "运行终端" : shellName
+        let baseTitle: String
+        if let sshHost {
+            baseTitle = pane == .runBottom ? "SSH 运行 · \(sshHost.host)" : "SSH · \(sshHost.host)"
+        } else {
+            baseTitle = pane == .runBottom ? "运行终端" : shellName
+        }
         let defaultTitle = existingCount == 0 ? baseTitle : "\(baseTitle) (\(existingCount + 1))"
 
         let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
@@ -177,14 +194,27 @@ final class TerminalSessionManager {
         focusRequestToken += 1
 
         let env = buildEnvironment()
-        let validDirectory = resolveWorkingDirectory(workingDirectory)
-        terminalView.startProcess(
-            executable: shellPath,
-            args: [],
-            environment: env,
-            execName: "-\(shellName)",
-            currentDirectory: validDirectory
-        )
+        if let sshHost {
+            let remoteCmd = "cd \(SSHTransport.remotePathExpression(workingDirectory)) && exec \"${SHELL:-/bin/zsh}\" -l"
+            let sshArgs = SSHTransport.baseSSHArguments(for: sshHost, interactiveTTY: true) + [remoteCmd]
+            terminalView.feed(text: "\u{1B}[90m$ ssh \(sshHost.displayLabel) (\(workingDirectory))\u{1B}[0m\r\n")
+            terminalView.startProcess(
+                executable: "/usr/bin/ssh",
+                args: sshArgs,
+                environment: env,
+                execName: nil,
+                currentDirectory: NSHomeDirectory()
+            )
+        } else {
+            let validDirectory = resolveWorkingDirectory(workingDirectory)
+            terminalView.startProcess(
+                executable: shellPath,
+                args: [],
+                environment: env,
+                execName: "-\(shellName)",
+                currentDirectory: validDirectory
+            )
+        }
 
         return tab
     }
@@ -194,6 +224,7 @@ final class TerminalSessionManager {
         _ config: RunConfiguration,
         repoPath: String,
         repoKey: String,
+        sshHost: SSHHostConfig? = nil,
         fontSize: CGFloat
     ) -> TerminalTab {
         let shellPath = resolveLoginShell()
@@ -231,21 +262,46 @@ final class TerminalSessionManager {
         focusRequestToken += 1
 
         let env = buildEnvironment(extraVars: config.environmentVariables)
-        let validDirectory = resolveWorkingDirectory(tab.workingDirectory)
         let command = config.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        terminalView.feed(text: "\u{1B}[90m$ \(command)\u{1B}[0m\r\n")
 
-        let args = shellName == "fish"
-            ? ["-l", "-c", command]
-            : ["-l", "-i", "-c", command]
+        if let sshHost {
+            let remoteDir = tab.workingDirectory
+            terminalView.feed(text: "\u{1B}[90m$ [SSH:\(sshHost.displayLabel)] \(command)\u{1B}[0m\r\n")
+            var remoteEnv: [String: String] = [:]
+            for item in config.environmentVariables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !k.isEmpty {
+                    remoteEnv[k] = item.value
+                }
+            }
+            let wrapped = SSHTransport.buildRemoteCommand(
+                "cd \(SSHTransport.remotePathExpression(remoteDir)) && \(command)",
+                extraEnv: remoteEnv
+            )
+            let sshArgs = SSHTransport.baseSSHArguments(for: sshHost, forceTTY: true) + [wrapped]
+            terminalView.startProcess(
+                executable: "/usr/bin/ssh",
+                args: sshArgs,
+                environment: env,
+                execName: nil,
+                currentDirectory: NSHomeDirectory()
+            )
+        } else {
+            let validDirectory = resolveWorkingDirectory(tab.workingDirectory)
+            terminalView.feed(text: "\u{1B}[90m$ \(command)\u{1B}[0m\r\n")
 
-        terminalView.startProcess(
-            executable: shellPath,
-            args: args,
-            environment: env,
-            execName: nil,
-            currentDirectory: validDirectory
-        )
+            let args = shellName == "fish"
+                ? ["-l", "-c", command]
+                : ["-l", "-i", "-c", command]
+
+            terminalView.startProcess(
+                executable: shellPath,
+                args: args,
+                environment: env,
+                execName: nil,
+                currentDirectory: validDirectory
+            )
+        }
 
         return tab
     }

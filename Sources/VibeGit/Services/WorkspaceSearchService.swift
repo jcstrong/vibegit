@@ -153,6 +153,171 @@ struct WorkspaceSearchService: Sendable {
         )
     }
 
+    // MARK: - Remote SSH Search
+
+    func searchRemote(
+        host: SSHHostConfig,
+        remotePath: String,
+        options: WorkspaceSearchOptions,
+        maxMatches: Int = WorkspaceSearchService.defaultMaxMatches,
+        maxFiles: Int = WorkspaceSearchService.defaultMaxFiles
+    ) async -> WorkspaceSearchResult {
+        guard !options.query.isEmpty else {
+            return .empty
+        }
+
+        let regex: NSRegularExpression
+        do {
+            regex = try Self.compileRegex(for: options)
+        } catch {
+            return WorkspaceSearchResult(
+                files: [],
+                totalMatchCount: 0,
+                isTruncated: false,
+                errorMessage: "无效的正则表达式：\(error.localizedDescription)"
+            )
+        }
+
+        let includeMatchers = Self.parseGlobPatterns(options.includePattern)
+        let excludeMatchers = Self.parseGlobPatterns(options.excludePattern)
+
+        // Build remote rg / git grep command
+        let escapedQuery = SSHTransport.shellEscape(options.query)
+        let dirExpr = SSHTransport.remotePathExpression(remotePath)
+
+        var rgFlags = ["--no-heading", "--with-filename", "--line-number", "--color=never"]
+        if !options.isCaseSensitive { rgFlags.append("-i") }
+        if options.isWholeWord { rgFlags.append("-w") }
+        if !options.isRegex { rgFlags.append("-F") }
+        if !options.useIgnoreFiles { rgFlags.append("--no-ignore") }
+
+        var gitGrepFlags = ["-n", "-I", "--no-color"]
+        if !options.isCaseSensitive { gitGrepFlags.append("-i") }
+        if options.isWholeWord { gitGrepFlags.append("-w") }
+        if !options.isRegex { gitGrepFlags.append("-F") } else { gitGrepFlags.append("-E") }
+
+        let rgCmd = "rg \(rgFlags.joined(separator: " ")) -- \(escapedQuery) ."
+        let gitGrepCmd = "git grep \(gitGrepFlags.joined(separator: " ")) -e \(escapedQuery)"
+        let remoteCmd = "cd \(dirExpr) && (if command -v rg >/dev/null 2>&1; then \(rgCmd); else \(gitGrepCmd); fi)"
+
+        let transport = SSHTransport()
+        let output: SSHCommandOutput
+        do {
+            output = try await transport.runRemoteShell(host: host, command: remoteCmd)
+        } catch {
+            return WorkspaceSearchResult(
+                files: [],
+                totalMatchCount: 0,
+                isTruncated: false,
+                errorMessage: "SSH 远端搜索失败：\(error.localizedDescription)"
+            )
+        }
+
+        // Exit code 1 means no matches found in both rg and git grep
+        if output.exitCode != 0 && output.exitCode != 1 {
+            let err = SSHTransport.friendlySSHError(output.stderrString, exitCode: output.exitCode)
+            return WorkspaceSearchResult(
+                files: [],
+                totalMatchCount: 0,
+                isTruncated: false,
+                errorMessage: err
+            )
+        }
+
+        let rawText = output.stdoutString
+        guard !rawText.isEmpty else {
+            return .empty
+        }
+
+        var matchesByFile: [String: [SearchLineMatch]] = [:]
+        var orderedFiles: [String] = []
+        var totalMatches = 0
+        var isTruncated = false
+
+        for rawLine in rawText.components(separatedBy: .newlines) {
+            if Task.isCancelled { return .empty }
+            guard !rawLine.isEmpty else { continue }
+            // Format: path:lineNumber:lineContent
+            guard let firstColon = rawLine.firstIndex(of: ":") else { continue }
+            let afterFirst = rawLine.index(after: firstColon)
+            guard afterFirst < rawLine.endIndex,
+                  let secondColon = rawLine[afterFirst...].firstIndex(of: ":") else { continue }
+
+            var relPath = String(rawLine[..<firstColon])
+            if relPath.hasPrefix("./") {
+                relPath = String(relPath.dropFirst(2))
+            }
+            let lineNumStr = String(rawLine[afterFirst..<secondColon])
+            guard let lineNumber = Int(lineNumStr), lineNumber > 0 else { continue }
+
+            if !includeMatchers.isEmpty && !includeMatchers.contains(where: { $0.matches(relativePath: relPath) }) {
+                continue
+            }
+            if !excludeMatchers.isEmpty && excludeMatchers.contains(where: { $0.matches(relativePath: relPath) }) {
+                continue
+            }
+
+            if matchesByFile[relPath] == nil && orderedFiles.count >= maxFiles {
+                isTruncated = true
+                break
+            }
+
+            let lineStart = rawLine.index(after: secondColon)
+            let lineText = lineStart <= rawLine.endIndex ? String(rawLine[lineStart...]) : ""
+            let nsLine = lineText as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            let regexMatches = regex.matches(in: lineText, options: [], range: fullRange)
+
+            for match in regexMatches {
+                guard match.range.length > 0 else { continue }
+                if totalMatches >= maxMatches {
+                    isTruncated = true
+                    break
+                }
+                let matchedText = nsLine.substring(with: match.range)
+                let preview = Self.buildPreview(line: nsLine, matchRange: match.range)
+                let item = SearchLineMatch(
+                    id: "\(relPath):\(lineNumber):\(match.range.location)",
+                    relativePath: relPath,
+                    lineNumber: lineNumber,
+                    column: match.range.location,
+                    matchLength: match.range.length,
+                    matchedText: matchedText,
+                    previewText: preview.text,
+                    previewMatchLocation: preview.matchLoc,
+                    previewMatchLength: preview.matchLen
+                )
+                if matchesByFile[relPath] == nil {
+                    orderedFiles.append(relPath)
+                }
+                matchesByFile[relPath, default: []].append(item)
+                totalMatches += 1
+            }
+
+            if isTruncated { break }
+        }
+
+        let fileResults: [SearchFileResult] = orderedFiles.compactMap { relPath in
+            guard let fileMatches = matchesByFile[relPath], !fileMatches.isEmpty else { return nil }
+            let nsPath = relPath as NSString
+            let fileName = nsPath.lastPathComponent
+            let dir = nsPath.deletingLastPathComponent
+            return SearchFileResult(
+                relativePath: relPath,
+                fileName: fileName,
+                directoryPath: dir == "." ? "" : dir,
+                matches: fileMatches
+            )
+        }
+
+        return WorkspaceSearchResult(
+            files: fileResults,
+            totalMatchCount: totalMatches,
+            isTruncated: isTruncated,
+            errorMessage: nil
+        )
+    }
+
     // MARK: - Replace
 
     /// Computes the replacement string for a single matched text, supporting regex capture groups

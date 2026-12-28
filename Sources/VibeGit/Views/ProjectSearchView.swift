@@ -17,6 +17,7 @@ final class WorkspaceSearchState {
     var collapsedFiles: Set<String> = []
     var selectedMatchID: String? = nil
     var lastSearchedRepoPath: String? = nil
+    var lastSearchedSSHHost: SSHHostConfig? = nil
 
     private let service = WorkspaceSearchService()
     private var searchTask: Task<Void, Never>?
@@ -29,9 +30,10 @@ final class WorkspaceSearchState {
         !options.query.isEmpty || !replaceText.isEmpty || !result.files.isEmpty || result.errorMessage != nil
     }
 
-    func scheduleSearch(in repoPath: String?, immediate: Bool = false) {
+    func scheduleSearch(in repoPath: String?, sshHost: SSHHostConfig? = nil, immediate: Bool = false) {
         searchTask?.cancel()
         lastSearchedRepoPath = repoPath
+        lastSearchedSSHHost = sshHost
 
         guard let repoPath, !repoPath.isEmpty else {
             isSearching = false
@@ -56,9 +58,18 @@ final class WorkspaceSearchState {
             }
             guard !Task.isCancelled else { return }
 
-            let searchResult = await Task.detached(priority: .userInitiated) {
-                svc.search(in: repoPath, options: currentOptions)
-            }.value
+            let searchResult: WorkspaceSearchResult
+            if let sshHost {
+                searchResult = await svc.searchRemote(
+                    host: sshHost,
+                    remotePath: repoPath,
+                    options: currentOptions
+                )
+            } else {
+                searchResult = await Task.detached(priority: .userInitiated) {
+                    svc.search(in: repoPath, options: currentOptions)
+                }.value
+            }
 
             guard !Task.isCancelled else { return }
             guard let self else { return }
@@ -190,8 +201,9 @@ struct ProjectSearchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(XcodeTheme.islandSurface)
         .onAppear {
-            if searchState.lastSearchedRepoPath != appState.activeRepo?.path {
-                searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            if searchState.lastSearchedRepoPath != appState.activeRepo?.path ||
+                searchState.lastSearchedSSHHost != appState.activeRepo?.sshHost {
+                searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
             }
             DispatchQueue.main.async {
                 isSearchFieldFocused = true
@@ -203,28 +215,28 @@ struct ProjectSearchView: View {
             }
         }
         .onChange(of: appState.activeRepoID) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
         }
         .onChange(of: searchState.options.query) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: false)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: false)
         }
         .onChange(of: searchState.options.isCaseSensitive) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
         }
         .onChange(of: searchState.options.isWholeWord) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
         }
         .onChange(of: searchState.options.isRegex) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
         }
         .onChange(of: searchState.options.includePattern) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: false)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: false)
         }
         .onChange(of: searchState.options.excludePattern) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: false)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: false)
         }
         .onChange(of: searchState.options.useIgnoreFiles) { _, _ in
-            searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+            searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
         }
         .alert("确认全部替换？", isPresented: $showReplaceAllAlert) {
             Button("替换", role: .destructive) {
@@ -264,7 +276,7 @@ struct ProjectSearchView: View {
                 systemImage: "arrow.clockwise",
                 helpText: "刷新搜索"
             ) {
-                searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+                searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
             }
             .disabled(searchState.options.query.isEmpty || appState.activeRepo == nil)
 
@@ -325,7 +337,7 @@ struct ProjectSearchView: View {
                             .font(XcodeTheme.toolbarControl)
                             .focused($isSearchFieldFocused)
                             .onSubmit {
-                                searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+                                searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
                             }
 
                         SearchOptionToggleButton(
@@ -472,7 +484,7 @@ struct ProjectSearchView: View {
                                 .textFieldStyle(.plain)
                                 .font(XcodeTheme.toolbarControl)
                                 .onSubmit {
-                                    searchState.scheduleSearch(in: appState.activeRepo?.path, immediate: true)
+                                    searchState.scheduleSearch(in: appState.activeRepo?.path, sshHost: appState.activeRepo?.sshHost, immediate: true)
                                 }
 
                             Button {

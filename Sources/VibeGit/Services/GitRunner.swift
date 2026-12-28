@@ -36,15 +36,29 @@ enum GitError: LocalizedError, Sendable {
 
 struct GitRunner: Sendable {
     let gitExecutable: String
+    let sshTransport: SSHTransport
+    let sshHost: SSHHostConfig?
 
     static let maxDiffFileSizeBytes = 1_048_576 // 1 MB
     static let maxSingleLineLength = 4_000
     static let forcePreviewMaxBytes = 200_000 // 200 KB
     static let binaryProbeBytes = 8_192 // 8 KB
 
-    init(gitExecutable: String = "/usr/bin/git") {
+    init(
+        gitExecutable: String = "/usr/bin/git",
+        sshTransport: SSHTransport = SSHTransport(),
+        sshHost: SSHHostConfig? = nil
+    ) {
         self.gitExecutable = gitExecutable
+        self.sshTransport = sshTransport
+        self.sshHost = sshHost
     }
+
+    func scoped(to sshHost: SSHHostConfig?) -> GitRunner {
+        GitRunner(gitExecutable: gitExecutable, sshTransport: sshTransport, sshHost: sshHost)
+    }
+
+    var isRemote: Bool { sshHost != nil }
 
     // MARK: - Core Process Execution
 
@@ -59,6 +73,19 @@ struct GitRunner: Sendable {
         arguments: [String],
         stdinData: Data? = nil
     ) async throws -> CommandOutput {
+        if let sshHost {
+            let output = try await sshTransport.runGit(
+                host: sshHost,
+                remotePath: directory,
+                arguments: arguments,
+                stdinData: stdinData
+            )
+            return CommandOutput(
+                exitCode: output.exitCode,
+                stdout: output.stdout,
+                stderr: output.stderr
+            )
+        }
         let executable = self.gitExecutable
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -220,10 +247,42 @@ struct GitRunner: Sendable {
         return max(maxLen, currentLen)
     }
 
+    private static func joinPath(_ base: String, _ relative: String) -> String {
+        let trimmedBase = base.hasSuffix("/") && base.count > 1 ? String(base.dropLast()) : base
+        let trimmedRel = relative.hasPrefix("/") ? String(relative.dropFirst()) : relative
+        return trimmedRel.isEmpty ? trimmedBase : "\(trimmedBase)/\(trimmedRel)"
+    }
+
     private func readWorkingFileSafely(
-        at fullURL: URL,
+        in directory: String,
+        relativePath: String,
         forcePreview: Bool
-    ) -> (data: Data?, sizeBytes: Int, guardReason: DiffGuardReason?) {
+    ) async -> (data: Data?, sizeBytes: Int, guardReason: DiffGuardReason?) {
+        if let sshHost {
+            let remoteFilePath = Self.joinPath(directory, relativePath)
+            guard await sshTransport.remoteFileExists(host: sshHost, remoteFilePath: remoteFilePath) else {
+                return (nil, 0, .unreadable("文件在远端磁盘上不存在"))
+            }
+            guard let size = await sshTransport.remoteFileSize(host: sshHost, remoteFilePath: remoteFilePath) else {
+                return (nil, 0, .unreadable("无法获取远端文件大小"))
+            }
+            if !forcePreview && size > Self.maxDiffFileSizeBytes {
+                return (nil, size, .tooLarge(bytes: size))
+            }
+            do {
+                let limit = (forcePreview && size > Self.forcePreviewMaxBytes) ? Self.forcePreviewMaxBytes : nil
+                let data = try await sshTransport.readRemoteFile(
+                    host: sshHost,
+                    remoteFilePath: remoteFilePath,
+                    maxBytes: limit
+                )
+                return (data, size, nil)
+            } catch {
+                return (nil, size, .unreadable("读取远端文件失败: \(error.localizedDescription)"))
+            }
+        }
+
+        let fullURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
         let path = fullURL.path
         guard FileManager.default.fileExists(atPath: path) else {
             return (nil, 0, .unreadable("文件在磁盘上不存在"))
@@ -247,6 +306,67 @@ struct GitRunner: Sendable {
             }
         } catch {
             return (nil, 0, .unreadable("读取文件失败: \(error.localizedDescription)"))
+        }
+    }
+
+    func writeWorkingFile(in directory: String, relativePath: String, content: String) async throws {
+        guard let data = content.data(using: .utf8) else {
+            throw GitError.invalidInput("无效的 UTF-8 内容")
+        }
+        if let sshHost {
+            let remoteFilePath = Self.joinPath(directory, relativePath)
+            try await sshTransport.writeRemoteFile(host: sshHost, remoteFilePath: remoteFilePath, data: data)
+            return
+        }
+        let fileURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
+        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+    }
+
+    func workingFileExists(in directory: String, relativePath: String) async -> Bool {
+        if let sshHost {
+            let remoteFilePath = Self.joinPath(directory, relativePath)
+            return await sshTransport.remoteFileExists(host: sshHost, remoteFilePath: remoteFilePath)
+        }
+        let fileURL = URL(fileURLWithPath: directory).appendingPathComponent(relativePath)
+        return FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
+    func listDirectory(
+        in directory: String,
+        relativeDir: String,
+        ignoredNames: Set<String>
+    ) async throws -> [RemoteDirectoryEntry] {
+        if let sshHost {
+            return try await sshTransport.listRemoteDirectory(
+                host: sshHost,
+                basePath: directory,
+                relativeDir: relativeDir,
+                ignoredNames: ignoredNames,
+                directoriesOnly: false
+            )
+        }
+
+        let targetURL = relativeDir.isEmpty
+            ? URL(fileURLWithPath: directory)
+            : URL(fileURLWithPath: directory).appendingPathComponent(relativeDir)
+        let contents = try FileManager.default.contentsOfDirectory(
+            at: targetURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )
+        return contents.compactMap { url in
+            let name = url.lastPathComponent
+            if ignoredNames.contains(name) {
+                return nil
+            }
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let relPath = relativeDir.isEmpty ? name : "\(relativeDir)/\(name)"
+            return RemoteDirectoryEntry(name: name, relativePath: relPath, isDirectory: isDir)
+        }.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory && !rhs.isDirectory
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 
@@ -285,7 +405,9 @@ struct GitRunner: Sendable {
     }
 
     func validateRepo(at path: String) async -> String? {
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        if sshHost == nil {
+            guard FileManager.default.fileExists(atPath: path) else { return nil }
+        }
         let args = ["rev-parse", "--show-toplevel"]
         guard let result = try? await runString(in: path, arguments: args) else {
             return nil
@@ -691,8 +813,6 @@ struct GitRunner: Sendable {
         status: FileChangeStatus = .modified,
         forcePreview: Bool = false
     ) async throws -> DiffSideResult {
-        let fullURL = URL(fileURLWithPath: path).appendingPathComponent(filePath)
-
         // Deleted file: right side is empty, left side comes from HEAD
         if status == .deleted {
             async let headBlobTask = readGitBlobSafely(in: path, spec: "HEAD:\(filePath)", forcePreview: forcePreview)
@@ -725,7 +845,7 @@ struct GitRunner: Sendable {
         }
 
         // Read working tree file safely with size, binary, encoding, and long-line guards
-        let workingRead = readWorkingFileSafely(at: fullURL, forcePreview: forcePreview)
+        let workingRead = await readWorkingFileSafely(in: path, relativePath: filePath, forcePreview: forcePreview)
         if let reason = workingRead.guardReason {
             return .largeOrBinary(reason: reason, fileSizeBytes: workingRead.sizeBytes)
         }
@@ -948,7 +1068,7 @@ struct GitRunner: Sendable {
                 sections.append(trimmedDiff)
             } else if !hasHEAD {
                 for file in trackedFiles where file.status != .deleted {
-                    sections.append(readNewFileSnippet(repoPath: path, relativePath: file.path))
+                    sections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
                 }
             }
         } else if files.isEmpty && amend && hasHEAD {
@@ -965,7 +1085,7 @@ struct GitRunner: Sendable {
 
         let untrackedFiles = files.filter { $0.status == .untracked }
         for file in untrackedFiles {
-            sections.append(readNewFileSnippet(repoPath: path, relativePath: file.path))
+            sections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
         }
 
         var combined = sections.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -975,9 +1095,9 @@ struct GitRunner: Sendable {
         return (combined, previousMessage)
     }
 
-    private func readNewFileSnippet(repoPath: String, relativePath: String, perFileLimit: Int = 3000) -> String {
-        let fileURL = URL(fileURLWithPath: repoPath).appendingPathComponent(relativePath)
-        guard let data = try? Data(contentsOf: fileURL) else {
+    private func readNewFileSnippet(repoPath: String, relativePath: String, perFileLimit: Int = 3000) async -> String {
+        let readResult = await readWorkingFileSafely(in: repoPath, relativePath: relativePath, forcePreview: true)
+        guard let data = readResult.data else {
             return "--- /dev/null\n+++ b/\(relativePath)\n[unreadable file]"
         }
         let probe = data.prefix(4096)
@@ -1020,6 +1140,14 @@ struct GitRunner: Sendable {
 
     func revertFile(at path: String, file: FileChange) async throws {
         if file.status == .untracked {
+            if let sshHost {
+                do {
+                    try await sshTransport.deleteRemoteFile(host: sshHost, remoteFilePath: Self.joinPath(path, file.path))
+                } catch {
+                    throw GitError.fileIOFailed("无法删除远端未跟踪文件: \(error.localizedDescription)")
+                }
+                return
+            }
             let fullURL = URL(fileURLWithPath: path).appendingPathComponent(file.path)
             do {
                 try FileManager.default.trashItem(at: fullURL, resultingItemURL: nil)
@@ -1032,6 +1160,13 @@ struct GitRunner: Sendable {
         if file.status == .added {
             // Unstage newly added file (may not exist in HEAD)
             _ = try await runString(in: path, arguments: ["reset", "HEAD", "--", file.path], allowNonZeroExit: true)
+            if let sshHost {
+                let remoteFilePath = Self.joinPath(path, file.path)
+                if await sshTransport.remoteFileExists(host: sshHost, remoteFilePath: remoteFilePath) {
+                    try await sshTransport.deleteRemoteFile(host: sshHost, remoteFilePath: remoteFilePath)
+                }
+                return
+            }
             let fullURL = URL(fileURLWithPath: path).appendingPathComponent(file.path)
             if FileManager.default.fileExists(atPath: fullURL.path) {
                 try FileManager.default.trashItem(at: fullURL, resultingItemURL: nil)
@@ -1139,12 +1274,11 @@ struct GitRunner: Sendable {
             var conflictedFiles: [String] = []
             var existingResolvedFiles: [String] = []
             var deletedResolvedFiles: [String] = []
-            let repoURL = URL(fileURLWithPath: path)
 
             for relativePath in rawPaths {
-                let fileURL = repoURL.appendingPathComponent(relativePath)
-                if FileManager.default.fileExists(atPath: fileURL.path) {
-                    if let content = try? String(contentsOf: fileURL, encoding: .utf8),
+                if await workingFileExists(in: path, relativePath: relativePath) {
+                    let readResult = await readWorkingFileSafely(in: path, relativePath: relativePath, forcePreview: true)
+                    if let data = readResult.data, let content = String(data: data, encoding: .utf8),
                        Self.containsConflictMarkers(content) {
                         conflictedFiles.append(relativePath)
                     } else {
@@ -1251,8 +1385,25 @@ struct GitRunner: Sendable {
         let safeArgs = ["-c", "core.editor=true"] + arguments
         let display = "git " + arguments.joined(separator: " ")
 
-        let executable = self.gitExecutable
-        let output: CommandOutput = try await withCheckedThrowingContinuation { continuation in
+        let output: CommandOutput
+        if let sshHost {
+            let sshOut = try await sshTransport.runGit(
+                host: sshHost,
+                remotePath: path,
+                arguments: safeArgs,
+                extraEnv: [
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "GIT_EDITOR": "true"
+                ]
+            )
+            output = CommandOutput(
+                exitCode: sshOut.exitCode,
+                stdout: sshOut.stdout,
+                stderr: sshOut.stderr
+            )
+        } else {
+            let executable = self.gitExecutable
+            output = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
@@ -1299,6 +1450,7 @@ struct GitRunner: Sendable {
                     stdout: outBox.data,
                     stderr: errBox.data
                 ))
+            }
             }
         }
 

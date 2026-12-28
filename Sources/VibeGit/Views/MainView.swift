@@ -88,6 +88,10 @@ struct MainView: View {
         .sheet(isPresented: $state.showAISettingsSheet) {
             AISettingsView()
         }
+        .sheet(isPresented: $state.showSSHConnectSheet) {
+            SSHRepoConnectSheet()
+                .environment(appState)
+        }
         .sheet(isPresented: $state.showRunConfigEditorSheet) {
             RunConfigurationEditorSheet()
                 .environment(appState)

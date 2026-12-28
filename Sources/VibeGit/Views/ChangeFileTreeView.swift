@@ -523,14 +523,14 @@ struct ChangeFileTreeView: View {
 
             if isWorkingTree && file.status != .deleted {
                 Button {
-                    onDoubleClickFile(file)
+                    onOpenInExternalEditor(file, .systemDefault)
                 } label: {
-                    Image(systemName: "square.and.pencil")
+                    Image(systemName: "arrow.up.forward.app")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .instantTooltip("在编辑器中打开")
+                .instantTooltip("在外部编辑器打开 (系统默认应用)")
             }
 
             if isWorkingTree && !isUnversioned, let onDiscardFile {

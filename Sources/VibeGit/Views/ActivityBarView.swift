@@ -42,16 +42,6 @@ struct ActivityBarView: View {
                 appState.toggleTerminalOverlay()
             }
 
-            // 5. 运行配置
-            ActivityIconButton(
-                systemImage: "play.fill",
-                isActive: appState.isRunPanelVisible,
-                statusDotColor: appState.hasAnyRunningRunConfigurationInActiveRepo ? .green : nil,
-                tooltip: "运行配置与运行终端"
-            ) {
-                appState.toggleRunPanel()
-            }
-
             // 5. AI Git 助手
             ActivityIconButton(
                 systemImage: AIPromptOperation.gitAgent.systemImage,
@@ -64,6 +54,16 @@ struct ActivityBarView: View {
             }
 
             Spacer()
+
+            // 底部: 运行配置
+            ActivityIconButton(
+                systemImage: "play.fill",
+                isActive: appState.isRunPanelVisible,
+                statusDotColor: appState.hasAnyRunningRunConfigurationInActiveRepo ? .green : nil,
+                tooltip: "运行配置与运行终端"
+            ) {
+                appState.toggleRunPanel()
+            }
 
             // 底部: 设置
             ActivityIconButton(

@@ -3,7 +3,22 @@ import Foundation
 enum RunConfigurationSource: String, Codable, Sendable, Hashable {
     case detected
     case manual
-    case ai
+    case agent
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "detected":
+            self = .detected
+        case "manual":
+            self = .manual
+        case "agent", "ai":
+            self = .agent
+        default:
+            self = .manual
+        }
+    }
 }
 
 enum RunTaskMode: String, Codable, Sendable, Hashable, CaseIterable {

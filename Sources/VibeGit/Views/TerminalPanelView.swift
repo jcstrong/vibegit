@@ -89,7 +89,7 @@ struct TerminalPanelView: View {
                         HStack(spacing: 3) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10))
-                            Text("AI 诊断修复")
+                            Text("Agent 诊断修复")
                                 .font(.system(size: 10.5, weight: .medium))
                         }
                         .padding(.horizontal, 7)
@@ -99,7 +99,7 @@ struct TerminalPanelView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("将失败步骤与终端日志交给 AI 诊断并生成配置修复提案")
+                    .help("将失败步骤与终端日志交给 Agent 诊断修复")
                 }
 
                 if let tab = selectedTab, appState.activeRepo != nil {
@@ -112,7 +112,7 @@ struct TerminalPanelView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .help("将近期终端命令固化为运行配置（AI 去噪提炼）")
+                    .help("将近期终端命令交给 Agent 固化为运行配置")
                 }
 
                 Button {

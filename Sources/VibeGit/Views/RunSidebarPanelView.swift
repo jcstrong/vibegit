@@ -138,8 +138,8 @@ struct RunSidebarPanelView: View {
 
                 if config.source == .detected {
                     metaBadge("自动", color: .secondary)
-                } else if config.source == .ai {
-                    metaBadge("AI", color: .purple)
+                } else if config.source == .agent {
+                    metaBadge("Agent", color: .purple)
                 }
 
                 Spacer(minLength: 4)

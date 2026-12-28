@@ -27,14 +27,17 @@ struct LegacyPreferencesMigrationTests {
 
         legacy.set(["/tmp/a", "/tmp/b"], forKey: "vibegit.savedRepoPaths")
         legacy.set(true, forKey: "vibegit.showLogPanel")
+        legacy.set("sk-legacy-should-skip", forKey: "vibegit.ai.apiKey")
         legacy.set("legacy-model", forKey: "vibegit.ai.model")
-        current.set("current-model", forKey: "vibegit.ai.model")
+        legacy.set(true, forKey: "vibegit.showAIDrawer")
 
         LegacyPreferencesMigration.migrate(into: current, fromLegacyDomain: legacySuite)
 
         #expect(current.stringArray(forKey: "vibegit.savedRepoPaths") == ["/tmp/a", "/tmp/b"])
         #expect(current.bool(forKey: "vibegit.showLogPanel"))
-        #expect(current.string(forKey: "vibegit.ai.model") == "current-model")
+        #expect(current.object(forKey: "vibegit.ai.apiKey") == nil)
+        #expect(current.object(forKey: "vibegit.ai.model") == nil)
+        #expect(current.object(forKey: "vibegit.showAIDrawer") == nil)
         #expect(current.bool(forKey: LegacyPreferencesMigration.migratedFlagKey))
 
         // 之后再改旧域，不应被二次迁移（否则打包版里“重置为默认”会被旧域写回）
@@ -44,6 +47,36 @@ struct LegacyPreferencesMigrationTests {
 
         #expect(current.stringArray(forKey: "vibegit.savedRepoPaths") == ["/tmp/a", "/tmp/b"])
         #expect(!current.bool(forKey: "vibegit.showLogPanel"))
+    }
+
+    @Test("purgeLegacyAIKeys 清除所有旧 AI 键与会话目录，保留非 AI 偏好")
+    func purgesLegacyAIKeysAndSessionDirectory() throws {
+        let (_, current) = try makeDefaults()
+        defer { cleanUp() }
+
+        current.set(["/tmp/repo"], forKey: "vibegit.savedRepoPaths")
+        current.set("sk-secret", forKey: "vibegit.ai.apiKey")
+        current.set("[]", forKey: "vibegit.ai.profiles")
+        current.set("ghp_secret", forKey: "vibegit.ai.githubToken")
+        current.set(true, forKey: "vibegit.showAIDrawer")
+
+        let tempAppSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-purge-test-\(UUID().uuidString)", isDirectory: true)
+        let sessionsDir = tempAppSupport
+            .appendingPathComponent("VibeGit", isDirectory: true)
+            .appendingPathComponent("ai_sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        try "{}".write(to: sessionsDir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempAppSupport) }
+
+        LegacyPreferencesMigration.purgeLegacyAIKeys(from: current, appSupportDirectory: tempAppSupport)
+
+        #expect(current.stringArray(forKey: "vibegit.savedRepoPaths") == ["/tmp/repo"])
+        #expect(current.object(forKey: "vibegit.ai.apiKey") == nil)
+        #expect(current.object(forKey: "vibegit.ai.profiles") == nil)
+        #expect(current.object(forKey: "vibegit.ai.githubToken") == nil)
+        #expect(current.object(forKey: "vibegit.showAIDrawer") == nil)
+        #expect(!FileManager.default.fileExists(atPath: sessionsDir.path))
     }
 
     @Test("旧偏好域不存在时仅写入一次性标记")

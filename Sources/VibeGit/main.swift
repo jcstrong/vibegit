@@ -4,4 +4,5 @@ import Foundation
 // （`AppState()` 在 App 结构体初始化时就会读取），因此放在 main.swift 顶层，
 // 而不是 AppDelegate 的回调里。
 LegacyPreferencesMigration.performIfNeeded()
+LegacyPreferencesMigration.purgeLegacyAIKeys()
 VibeGitApp.main()

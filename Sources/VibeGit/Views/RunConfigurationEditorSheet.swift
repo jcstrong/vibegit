@@ -30,14 +30,14 @@ struct RunConfigurationEditorSheet: View {
                 Spacer()
                 Button {
                     dismiss()
-                    appState.setAIDrawerVisible(true)
+                    appState.discoverRunConfigurationsWithAgent()
                 } label: {
-                    Label("在 AI 助手中生成", systemImage: "sparkles")
+                    Label("用 Agent 生成", systemImage: "sparkles")
                         .font(XcodeTheme.toolbarControl)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("打开左侧 AI 助手，通过自然语言对话生成或修改运行配置")
+                .help("在终端中调用 Agent 扫描项目并推荐运行配置")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -917,7 +917,7 @@ struct RunConfigurationEditorSheet: View {
         switch source {
         case .detected: return "自动"
         case .manual: return "手动"
-        case .ai: return "AI"
+        case .agent: return "Agent"
         }
     }
 }

@@ -81,14 +81,16 @@ struct CommitPanelView: View {
                     }
 
                     HStack(spacing: 6) {
-                        AIGitButton(
+                        AgentActionButton(
                             title: "交给 Agent 解决",
-                            systemImage: AIPromptOperation.gitAgent.systemImage,
-                            isRunning: appState.isAISessionOperating,
+                            systemImage: AgentTaskKind.conflictResolution.systemImage,
+                            isRunning: false,
                             style: .errorAction,
-                            helpText: "由 AI Agent 分析并解决当前冲突文件（不自动提交）"
+                            helpText: "在终端中调用 Agent 协助解决当前冲突（仅应用更改，不自动提交）",
+                            onCopyPrompt: { appState.copyConflictResolutionPrompt() },
+                            onOpenSettings: { appState.openSettings(tab: .agent) }
                         ) {
-                            appState.resolveConflictsWithAI()
+                            appState.resolveConflictsWithAgent()
                         }
 
                         Spacer()
@@ -256,12 +258,14 @@ struct CommitPanelView: View {
                         .font(XcodeTheme.toolbarControl)
                         .help(appState.shortcutManager.tooltip("修正最近一次提交 (git commit --amend)", for: .toggleAmend))
 
-                        AIGitButton(
-                            title: "AI",
-                            systemImage: AIPromptOperation.commitMessage.systemImage,
+                        AgentActionButton(
+                            title: "生成",
+                            systemImage: AgentTaskKind.commitMessage.systemImage,
                             isRunning: appState.isGeneratingCommitMessage,
                             style: .standard,
-                            helpText: appState.shortcutManager.tooltip("根据已勾选的变更生成 Git 提交信息", for: .generateCommitMessage)
+                            helpText: appState.shortcutManager.tooltip("根据已勾选的变更生成 Git 提交信息", for: .generateCommitMessage),
+                            onCopyPrompt: { appState.copyCommitMessagePrompt() },
+                            onOpenSettings: { appState.openSettings(tab: .agent) }
                         ) {
                             appState.generateCommitMessage()
                         }

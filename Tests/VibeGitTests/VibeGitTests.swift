@@ -457,76 +457,6 @@ struct VibeGitTests {
         }
     }
 
-    @Test("CommitMessageGenerator normalizes URLs, detects local endpoints, sanitizes fences, and parses JSON")
-    func commitMessageGeneratorHelpers() throws {
-        let openaiURL = try CommitMessageGenerator.buildChatCompletionsURL(from: "https://api.openai.com/v1/")
-        #expect(openaiURL.absoluteString == "https://api.openai.com/v1/chat/completions")
-
-        let directURL = try CommitMessageGenerator.buildChatCompletionsURL(from: "http://localhost:11434/v1/chat/completions")
-        #expect(directURL.absoluteString == "http://localhost:11434/v1/chat/completions")
-        #expect(CommitMessageGenerator.isLocalEndpoint(directURL) == true)
-        #expect(CommitMessageGenerator.isLocalEndpoint(openaiURL) == false)
-
-        let fenced = """
-        ```text
-        feat(commit): 支持 AI 生成提交信息
-        ```
-        """
-        #expect(CommitMessageGenerator.sanitizeGeneratedMessage(fenced) == "feat(commit): 支持 AI 生成提交信息")
-
-        let quoted = "\"fix: 修复空 diff 报错\""
-        #expect(CommitMessageGenerator.sanitizeGeneratedMessage(quoted) == "fix: 修复空 diff 报错")
-
-        let json = """
-        {
-          "choices": [
-            {
-              "message": {
-                "content": "```\\nfeat: 添加 AI 生成按钮\\n```"
-              }
-            }
-          ]
-        }
-        """.data(using: .utf8)!
-        let parsed = try CommitMessageGenerator.parseChatCompletionResponse(json)
-        #expect(parsed == "feat: 添加 AI 生成按钮")
-    }
-
-    @Test("CommitMessageGenerator builds error analysis prompts and preserves markdown when sanitize is false")
-    func commitMessageGeneratorErrorAnalysis() throws {
-        let zhPrompt = CommitMessageGenerator.buildErrorAnalysisPrompt(
-            title: "推送失败",
-            detail: "fatal: non-fast-forward",
-            language: .zh
-        )
-        #expect(zhPrompt.system.contains("Simplified Chinese"))
-        #expect(zhPrompt.user.contains("Error title: 推送失败"))
-        #expect(zhPrompt.user.contains("fatal: non-fast-forward"))
-
-        let enPrompt = CommitMessageGenerator.buildErrorAnalysisPrompt(
-            title: "Pull failed",
-            detail: "error: Your local changes would be overwritten",
-            language: .en
-        )
-        #expect(enPrompt.system.contains("Respond in English."))
-        #expect(enPrompt.user.contains("Pull failed"))
-
-        let analysisJSON = """
-        {
-          "choices": [
-            {
-              "message": {
-                "content": "原因：远程分支有更新。\\n```bash\\ngit pull --rebase\\n```"
-              }
-            }
-          ]
-        }
-        """.data(using: .utf8)!
-        let analysis = try CommitMessageGenerator.parseChatCompletionResponse(analysisJSON, sanitize: false)
-        #expect(analysis.contains("```bash"))
-        #expect(analysis.contains("git pull --rebase"))
-    }
-
     @Test("GitRunner.commitDiffContext collects tracked diff, untracked content, and amend context")
     func gitRunnerCommitDiffContext() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -832,7 +762,6 @@ struct VibeGitTests {
         let appState = AppState()
         appState.showBottomPanel = true
         appState.activeBottomPanel = .gitLog
-        appState.showAIDrawer = false
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
         await appState.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
         // Verify latest commit metadata was preloaded without overwriting working tree diff
@@ -999,7 +928,6 @@ struct VibeGitTests {
         let appState = AppState()
         appState.showBottomPanel = true
         appState.activeBottomPanel = .gitLog
-        appState.showAIDrawer = false
         #expect(appState.isGitLogVisible == true)
         #expect(appState.isTerminalVisible == false)
 
@@ -1129,219 +1057,6 @@ struct VibeGitTests {
         #expect(tracked.isChecked == true)
         #expect(untracked.status == .untracked)
         #expect(untracked.isChecked == false)
-    }
-
-    @Test("AIGitAgentService classifies destructive operations, validates args, and downgrades high-risk auto_execute to ask_once")
-    func aiGitAgentSafetyGuardrailsAndParsing() {
-        // Safe operations
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["pull", "--rebase"])) == false)
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "-u", "origin", "main"])) == false)
-        #expect(AIGitAgentService.isDestructiveOperation(.setRemoteAndPush(remoteName: "origin", remoteURL: "https://example.com/a.git")) == false)
-
-        // Destructive operations
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "--force"])) == true)
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["push", "--force-with-lease", "origin", "main"])) == true)
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["reset", "--hard", "HEAD~1"])) == true)
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["clean", "-fd"])) == true)
-        #expect(AIGitAgentService.isDestructiveOperation(.git(arguments: ["branch", "-D", "old"])) == true)
-
-        // Unsafe injection flags rejected
-        #expect(AIGitAgentService.validateGitArguments(["git", "pull", "--rebase"]) == ["pull", "--rebase"])
-        #expect(AIGitAgentService.validateGitArguments(["fetch", "--upload-pack=/tmp/evil"]) == nil)
-        #expect(AIGitAgentService.validateGitArguments(["-c", "core.sshCommand=evil", "fetch"]) == nil)
-        #expect(AIGitAgentService.validateGitArguments(["rm_rf_unknown"]) == nil)
-
-        // Model trying to auto_execute a force-push is downgraded to askOnce confirmation card
-        let rawForceJSON = """
-        ```json
-        {
-          "mode": "auto_execute",
-          "explanation": "Force push local branch",
-          "operations": [
-            { "type": "git", "args": ["push", "--force", "origin", "main"] }
-          ]
-        }
-        ```
-        """
-        let parsed = AIGitAgentService.parseModelDecision(rawForceJSON, defaultRepoName: "demo")
-        let guarded = AIGitAgentService.enforceSafetyGuardrails(parsed)
-        if case let .askOnce(_, prompt) = guarded {
-            #expect(prompt.options.count == 1)
-            #expect(prompt.options[0].isDestructive == true)
-        } else {
-            Issue.record("Expected destructive auto_execute to be downgraded to .askOnce")
-        }
-    }
-
-    @Test("AISessionStore persists summaries & on-demand details, and Push missing-remote error flows end-to-end via option selection")
-    @MainActor
-    func aiPushMissingRemoteChoiceAndSessionHistoryEndToEnd() async throws {
-        let savedKey = "vibegit.savedRepoPaths"
-        let drawerKey = "vibegit.showAIDrawer"
-        let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
-        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
-        UserDefaults.standard.removeObject(forKey: savedKey)
-        defer {
-            if let previousSaved {
-                UserDefaults.standard.set(previousSaved, forKey: savedKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: savedKey)
-            }
-            if let previousDrawer {
-                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: drawerKey)
-            }
-        }
-
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vibegit-ai-e2e-\(UUID().uuidString)")
-        let localRepoDir = tempRoot.appendingPathComponent("my-feature-app")
-        let bareRemoteDir = tempRoot.appendingPathComponent("remote-origin.git")
-        let storeDir = tempRoot.appendingPathComponent("ai_store")
-        for d in [localRepoDir, bareRemoteDir, storeDir] {
-            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        }
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        // Initialize local repo with 1 commit and NO remote, plus a bare remote repo on disk
-        try runSyncGit(["init"], in: localRepoDir.path)
-        try runSyncGit(["config", "user.name", "Test User"], in: localRepoDir.path)
-        try runSyncGit(["config", "user.email", "test@example.com"], in: localRepoDir.path)
-        try "hello ai\n".write(to: localRepoDir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
-        try runSyncGit(["add", "README.md"], in: localRepoDir.path)
-        try runSyncGit(["commit", "-m", "initial commit"], in: localRepoDir.path)
-
-        try runSyncGit(["init", "--bare"], in: bareRemoteDir.path)
-
-        let customStore = AISessionStore(baseDirectory: storeDir)
-        let state = AppState(aiSessionStore: customStore)
-        await state.addRepo(at: localRepoDir.path, selectAfterAdd: true, persist: false)
-
-        // 1. Trigger Push -> fails because no `origin` remote exists
-        await state.pushActiveRepo()
-        #expect(state.errorMessage != nil)
-        #expect(state.errorInfo != nil)
-
-        // 2. Click "AI 解决" -> should immediately produce the single-question 2-option card (Create Remote vs Push to Existing URL)
-        state.resolveCurrentErrorWithAI()
-        await state.waitForActiveAITask()
-
-        #expect(state.showAIDrawer == true)
-        let session = try #require(state.activeAISession)
-        #expect(session.status == .awaitingChoice)
-        let assistantMsg = try #require(session.messages.last { $0.choicePrompt != nil })
-        let prompt = try #require(assistantMsg.choicePrompt)
-        #expect(prompt.options.count == 2)
-        #expect(prompt.options.contains { $0.id == "create_remote_repo" })
-        let bindOption = try #require(prompt.options.first { $0.id == "bind_existing_remote" })
-
-        // 3. Select "推送到指定已有仓库" with bareRemoteDir URL -> binds origin, pushes branch, clears error, marks session resolved
-        state.submitAIChoiceSelection(
-            sessionID: session.id,
-            messageID: assistantMsg.id,
-            option: bindOption,
-            remoteURLInput: bareRemoteDir.path
-        )
-        await state.waitForActiveAITask()
-
-        #expect(state.errorMessage == nil)
-        #expect(state.activeAISession?.status == .resolved)
-
-        // Verify bare remote received the commit and history index is persisted on disk
-        let runner = GitRunner()
-        let remotes = await runner.listRemotes(at: localRepoDir.path)
-        #expect(remotes.contains { $0.name == "origin" && $0.pushURL == bareRemoteDir.path })
-        let bareCommits = try await runner.log(at: bareRemoteDir.path, limit: 10)
-        #expect(bareCommits.count == 1)
-        #expect(bareCommits[0].subject == "initial commit")
-
-        // 4. Collapsing drawer releases activeAISession from memory, and re-opening from history reloads full context
-        let sessionID = session.id
-        state.setAIDrawerVisible(false)
-        #expect(state.activeAISession == nil)
-        #expect(state.aiSessionSummaries.contains { $0.id == sessionID && $0.status == .resolved })
-
-        await state.openAISession(id: sessionID)
-        #expect(state.showAIDrawer == true)
-        #expect(state.activeAISession?.id == sessionID)
-        #expect((state.activeAISession?.messages.count ?? 0) >= 3)
-    }
-
-    @Test("AIPromptOperation defaults, AIConfig promptOverrides persistence, and prompt builders work as expected")
-    func aiPromptManagementAndPersistence() throws {
-        // 1. Default prompts reflect language & Conventional Commits and exclude locked format constraints
-        let zhConv = AIPromptOperation.commitMessage.defaultPrompt(language: .zh, useConventionalCommits: true)
-        let enNoConv = AIPromptOperation.commitMessage.defaultPrompt(language: .en, useConventionalCommits: false)
-        #expect(zhConv.contains("Simplified Chinese"))
-        #expect(zhConv.contains("Conventional Commits"))
-        #expect(!zhConv.contains("Output ONLY the commit message text."))
-        #expect(enNoConv.contains("Write the commit message in English."))
-        #expect(!enNoConv.contains("Conventional Commits"))
-
-        let agentDefault = AIPromptOperation.gitAgent.defaultPrompt(language: .zh, useConventionalCommits: false)
-        #expect(!agentDefault.contains("Output STRICTLY a single JSON object"))
-        #expect(AIPromptOperation.commitMessage.builtInFormatPrompt != nil)
-        #expect(AIPromptOperation.gitAgent.builtInFormatPrompt != nil)
-        #expect(AIPromptOperation.errorAnalysis.builtInFormatPrompt == nil)
-
-        // 2. Save & load roundtrip in an isolated UserDefaults suite
-        let suiteName = "vibegit.test.prompts.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let configToSave = AIConfig(
-            baseURL: "https://api.openai.com/v1",
-            model: "gpt-4o-mini",
-            apiKey: "",
-            language: .zh,
-            useConventionalCommits: true,
-            customPrompt: "",
-            promptOverrides: [
-                .commitMessage: "Custom commit system prompt",
-                .gitAgent: "Custom agent core prompt"
-            ]
-        )
-        configToSave.save(to: defaults)
-
-        let loaded = AIConfig.load(from: defaults)
-        #expect(loaded.isPromptCustomized(for: .commitMessage) == true)
-        #expect(loaded.isPromptCustomized(for: .gitAgent) == true)
-        #expect(loaded.isPromptCustomized(for: .errorAnalysis) == false)
-        #expect(loaded.effectivePrompt(for: .commitMessage) == "Custom commit system prompt")
-        #expect(loaded.effectivePrompt(for: .gitAgent) == "Custom agent core prompt")
-        #expect(loaded.effectivePrompt(for: .errorAnalysis) == AIPromptOperation.errorAnalysis.defaultPrompt(language: .zh, useConventionalCommits: false))
-
-        // 3. Prompt builders respect overrides while keeping locked built-in format rules intact
-        let commitBuilt = CommitMessageGenerator.buildPrompt(
-            diffContext: "+let x = 1",
-            language: .zh,
-            useConventionalCommits: true,
-            customPrompt: "",
-            amendMessage: nil,
-            systemPromptOverride: loaded.promptOverrides[.commitMessage]
-        )
-        #expect(commitBuilt.system.hasPrefix("Custom commit system prompt"))
-        #expect(commitBuilt.system.contains(AIPromptOperation.commitMessage.builtInFormatPrompt ?? ""))
-
-        let errorBuilt = CommitMessageGenerator.buildErrorAnalysisPrompt(
-            title: "Push failed",
-            detail: "fatal: rejected",
-            language: .zh,
-            systemPromptOverride: "Custom error analyzer"
-        )
-        #expect(errorBuilt.system == "Custom error analyzer")
-
-        let agentSystem = AIGitAgentService.buildSystemPrompt(
-            language: .zh,
-            repoName: "vibegit",
-            capabilities: [:],
-            customCorePrompt: loaded.promptOverrides[.gitAgent]
-        )
-        #expect(agentSystem.hasPrefix("Custom agent core prompt"))
-        #expect(agentSystem.contains(AIPromptOperation.gitAgent.builtInFormatPrompt ?? ""))
-        #expect(agentSystem.contains("Environment capabilities:"))
-        #expect(agentSystem.contains("JSON Schema:"))
     }
 
     @Test("SideBySideDiffView scrolls asymmetric panes to bottom without snap-back or jitter")
@@ -1792,7 +1507,7 @@ struct VibeGitTests {
             try runSyncGit(["commit", "-m", "init"], in: dir.path)
         }
 
-        let state = AppState()
+        let state = AppState(autoLoadSavedRepos: false)
         let repoAPath = try #require(await state.addRepo(at: repoADir.path, selectAfterAdd: true, persist: false))
         let repoBPath = try #require(await state.addRepo(at: repoBDir.path, selectAfterAdd: false, persist: false))
 
@@ -2098,7 +1813,7 @@ struct VibeGitTests {
                 )
             ),
             triggers: RunTriggerConfig(watchPaths: ["backend/"], watchAction: .prompt, onGitCommit: true, onBranchSwitch: false),
-            source: .ai
+            source: .agent
         )
 
         let doc = RunConfigFileDocument(schemaVersion: 2, configurations: [v2Config])
@@ -2321,142 +2036,6 @@ struct VibeGitTests {
         let medWarnings = RunCommandSafetyChecker.inspect(medRiskConfig, workspaceRoot: "/repo/app")
         #expect(medWarnings.count == 2)
         #expect(medWarnings.allSatisfy { $0.level == .medium })
-    }
-
-    @Test("ProjectContextCollector gathers manifests, ignores heavy dirs, and honors maxBytes")
-    func projectContextCollectorBehavior() throws {
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-ctx-\(UUID().uuidString)")
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempDir) }
-
-        try fm.createDirectory(at: tempDir.appendingPathComponent("node_modules/pkg"), withIntermediateDirectories: true)
-        try fm.createDirectory(at: tempDir.appendingPathComponent(".build/debug"), withIntermediateDirectories: true)
-        try fm.createDirectory(at: tempDir.appendingPathComponent("Sources"), withIntermediateDirectories: true)
-        try "{\"name\":\"demo\",\"scripts\":{\"dev\":\"vite\"}}".write(
-            to: tempDir.appendingPathComponent("package.json"),
-            atomically: true,
-            encoding: .utf8
-        )
-        try "all:\n\techo hi\n".write(
-            to: tempDir.appendingPathComponent("Makefile"),
-            atomically: true,
-            encoding: .utf8
-        )
-
-        let existing = [
-            RunConfiguration(name: "API", mode: .service, steps: [RunStep(name: "Run", command: "go run .")], lifecycle: RunLifecycleConfig(port: 8080))
-        ]
-        let ctx = ProjectContextCollector.collect(at: tempDir.path, existingConfigs: existing, maxBytes: 4000)
-        #expect(ctx.contains("package.json"))
-        #expect(ctx.contains("Makefile"))
-        #expect(ctx.contains("Sources/"))
-        #expect(ctx.contains("API"))
-        #expect(!ctx.contains("node_modules/"))
-        #expect(!ctx.contains(".build/"))
-
-        let truncated = ProjectContextCollector.collect(at: tempDir.path, existingConfigs: existing, maxBytes: 120)
-        #expect(truncated.utf8.count <= 140)
-        #expect(truncated.contains("truncated"))
-    }
-
-    @Test("AIGitAgentService parses propose_run_configs for create and update with diff and safety warnings")
-    func aiGitAgentServiceParsesRunConfigProposals() {
-        let existingID = UUID()
-        let existing = RunConfiguration(
-            id: existingID,
-            name: "Backend API",
-            mode: .service,
-            steps: [RunStep(name: "Run", command: "go run .")],
-            lifecycle: RunLifecycleConfig(port: 8080),
-            source: .manual
-        )
-
-        let rawJSON = """
-        ```json
-        {
-          "mode": "propose_run_configs",
-          "explanation": "已为你生成更新与新增提案",
-          "runConfigProposal": {
-            "summary": "调整端口并新增清理任务",
-            "warnings": ["请确保本机已安装 go"],
-            "configurations": [
-              {
-                "action": "update",
-                "targetConfigID": "\(existingID.uuidString)",
-                "name": "Backend API",
-                "mode": "service",
-                "steps": [{ "name": "Build & Run", "command": "go run . --port ${PORT}" }],
-                "lifecycle": { "port": 9090, "restartPolicy": "gracefulPortKill" }
-              },
-              {
-                "action": "create",
-                "name": "Force Clean",
-                "mode": "oneshot",
-                "steps": [{ "name": "Clean", "command": "rm -rf /tmp/demo-cache" }]
-              }
-            ]
-          }
-        }
-        ```
-        """
-
-        let decision = AIGitAgentService.parseModelDecision(
-            rawJSON,
-            defaultRepoName: "demo",
-            existingRunConfigs: [existing],
-            workspaceRoot: "/repo/demo"
-        )
-
-        guard case let .proposeRunConfigs(explanation, proposal) = decision else {
-            Issue.record("Expected proposeRunConfigs decision")
-            return
-        }
-        #expect(explanation == "已为你生成更新与新增提案")
-        #expect(proposal.warnings == ["请确保本机已安装 go"])
-        #expect(proposal.items.count == 2)
-
-        let updateItem = proposal.items[0]
-        #expect(updateItem.action == .update)
-        #expect(updateItem.configuration.id == existingID)
-        #expect(updateItem.previousConfiguration?.targetPort == 8080)
-        #expect(updateItem.configuration.targetPort == 9090)
-
-        let createItem = proposal.items[1]
-        #expect(createItem.action == .create)
-        #expect(createItem.configuration.source == .ai)
-        let hasHighWarning = createItem.warnings.contains { $0.level == .high }
-        #expect(hasHighWarning)
-    }
-
-    @Test("AISessionMessage decodes legacy JSON without runConfigProposal and round-trips proposals")
-    func aiSessionMessageProposalCodable() throws {
-        let legacyJSON = """
-        {
-          "id": "\(UUID().uuidString)",
-          "role": "assistant",
-          "content": "hello",
-          "createdAt": 0,
-          "executions": []
-        }
-        """.data(using: .utf8)!
-        let legacyMsg = try JSONDecoder().decode(AISessionMessage.self, from: legacyJSON)
-        #expect(legacyMsg.runConfigProposal == nil)
-
-        let proposal = AIRunConfigProposal(
-            summary: "Test",
-            items: [
-                AIRunConfigProposalItem(
-                    action: .create,
-                    configuration: RunConfiguration(name: "Dev", command: "npm run dev", source: .ai)
-                )
-            ]
-        )
-        let msgWithProposal = AISessionMessage(role: .assistant, content: "proposal", runConfigProposal: proposal)
-        let encoded = try JSONEncoder().encode(msgWithProposal)
-        let decoded = try JSONDecoder().decode(AISessionMessage.self, from: encoded)
-        #expect(decoded.runConfigProposal?.items.count == 1)
-        #expect(decoded.runConfigProposal?.items[0].configuration.name == "Dev")
     }
 
     @Test("RunTriggerConfig matchesWatchPaths handles prefixes, exact files, and globs")
@@ -3127,7 +2706,7 @@ struct VibeGitTests {
         try "initial\nupdated line\n".write(to: fileURL, atomically: true, encoding: .utf8)
 
         let generatedMessage = "feat: update hello.txt content"
-        let state = AppState(commitMessageGenerateHandler: { diffContext, _, _ in
+        let state = AppState(commitMessageGenerateHandler: { diffContext, _, _, _ in
             #expect(diffContext.contains("updated line"))
             return generatedMessage
         })
@@ -3149,16 +2728,16 @@ struct VibeGitTests {
         #expect(state.commitMessage.isEmpty)
         #expect(state.canCommit == true)
 
-        // When AI config is not ready, clicking commit with empty message prompts AI settings and does not commit
-        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "")
+        // When Agent config is not configured, clicking commit with empty message prompts Settings and does not commit
+        state.agentConfig = AgentConfig(preset: .none)
         let blocked = await state.performCommit()
         #expect(blocked == false)
-        #expect(state.showAISettingsSheet == true)
-        #expect(state.statusBanner == "请先配置 AI 接口参数")
+        #expect(state.showSettingsSheet == true)
+        #expect(state.statusBanner == "请先输入提交信息，或在「设置 → Agent 集成」中配置自动生成")
 
-        // When AI config is ready, clicking commit with empty message auto-generates and commits
-        state.showAISettingsSheet = false
-        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "sk-test")
+        // When Agent config is ready, clicking commit with empty message auto-generates and commits
+        state.showSettingsSheet = false
+        state.agentConfig = AgentConfig(preset: .claudeCode)
         let committed = await state.performCommit()
         #expect(committed == true)
         #expect(state.commitMessage.isEmpty)
@@ -3172,7 +2751,7 @@ struct VibeGitTests {
         // When commit message is already provided, commit succeeds even without AI config
         try "initial\nupdated line\nmanual line\n".write(to: fileURL, atomically: true, encoding: .utf8)
         await state.refreshActiveRepo(forceReloadLog: true)
-        state.aiConfig = AIConfig(baseURL: "https://api.openai.com/v1", model: "", apiKey: "")
+        state.agentConfig = AgentConfig(preset: .none)
         state.commitMessage = "docs: manual commit message"
         let manualCommitted = await state.performCommit()
         #expect(manualCommitted == true)
@@ -3368,7 +2947,7 @@ struct VibeGitTests {
 
         let resolvedHearth = hearthDir.resolvingSymlinksInPath().standardizedFileURL.path
 
-        let state = AppState(repoDefaults: isolatedDefaults)
+        let state = AppState(repoDefaults: isolatedDefaults, autoLoadSavedRepos: false)
         await state.addRepos(urls: [standaloneRepo, hearthDir])
 
         #expect(state.repos.count == 4)
@@ -3400,7 +2979,7 @@ struct VibeGitTests {
         }
 
         // Reload in a fresh AppState to verify workspace hierarchy persists
-        let reloaded = AppState(repoDefaults: isolatedDefaults)
+        let reloaded = AppState(repoDefaults: isolatedDefaults, autoLoadSavedRepos: false)
         await reloaded.loadSavedRepos()
         #expect(reloaded.repos.count == 4)
         #expect(reloaded.repos.first(where: { $0.name == "core" })?.workspaceRootPath == resolvedHearth)
@@ -3710,7 +3289,7 @@ struct VibeGitTests {
         state.showRunTerminalPane = false
         state.showCommitDetailPane = false
         state.showCommandPalette = false
-        state.showAISettingsSheet = false
+        state.showSettingsSheet = false
         state.showRunConfigEditorSheet = false
         state.showCherryPickSheet = false
         state.showErrorDetailSheet = false
@@ -3720,22 +3299,22 @@ struct VibeGitTests {
 
         // 1. Command Palette & sheets take highest priority
         state.showCommandPalette = true
-        state.showAISettingsSheet = true
+        state.showSettingsSheet = true
         #expect(state.canExecute(.closeActivePanel) == true)
 
         state.executeShortcutAction(.closeActivePanel)
         #expect(state.showCommandPalette == false)
-        #expect(state.showAISettingsSheet == true)
+        #expect(state.showSettingsSheet == true)
 
         // While recording a shortcut, closeActivePanel must not fire
         state.shortcutManager.isRecordingShortcut = true
         #expect(state.canExecute(.closeActivePanel) == false)
         state.closeActivePanel()
-        #expect(state.showAISettingsSheet == true)
+        #expect(state.showSettingsSheet == true)
         state.shortcutManager.isRecordingShortcut = false
 
         state.executeShortcutAction(.closeActivePanel)
-        #expect(state.showAISettingsSheet == false)
+        #expect(state.showSettingsSheet == false)
 
         // 2. Open a diff preview tab + a source editor tab
         let diffFile = FileChange(path: "Sources/Diff.swift", status: .modified, isChecked: true)
@@ -4070,91 +3649,98 @@ struct VibeGitTests {
         #expect(state.activeWorkspaceTabID == tabBID)
     }
 
-    @Test("AIConfig supports multiple model profiles, legacy migration, and active profile switching")
-    func aiConfigMultiProfilePersistenceAndMigration() throws {
-        let suiteName = "vibegit.test.multiprofile.\(UUID().uuidString)"
+    @Test("RunConfigurationSource decodes legacy 'ai' value as .agent")
+    func runConfigurationSourceDecodesLegacyAI() throws {
+        let legacyJSON = Data("\"ai\"".utf8)
+        let decoded = try JSONDecoder().decode(RunConfigurationSource.self, from: legacyJSON)
+        #expect(decoded == .agent)
+
+        let agentJSON = Data("\"agent\"".utf8)
+        #expect(try JSONDecoder().decode(RunConfigurationSource.self, from: agentJSON) == .agent)
+    }
+
+    @Test("AgentConfig round-trips settings without storing any API keys or tokens")
+    func agentConfigPersistenceAndNoKeys() throws {
+        let suiteName = "vibegit.test.agentconfig.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        // 1. Legacy single-profile keys migrate cleanly into one inferred profile
-        defaults.set("https://api.deepseek.com/v1", forKey: "vibegit.ai.baseURL")
-        defaults.set("deepseek-chat", forKey: "vibegit.ai.model")
-        defaults.set("sk-legacy", forKey: "vibegit.ai.apiKey")
-
-        let migrated = AIConfig.load(from: defaults)
-        #expect(migrated.profiles.count == 1)
-        #expect(migrated.activeProfile.name == "DeepSeek")
-        #expect(migrated.baseURL == "https://api.deepseek.com/v1")
-        #expect(migrated.model == "deepseek-chat")
-        #expect(migrated.apiKey == "sk-legacy")
-        #expect(migrated.isReadyForRequest == true)
-
-        // 2. Saving multiple profiles persists all profiles, active selection, and syncs legacy keys
-        let openAI = AIModelProfile(
-            name: "  OpenAI Work  ",
-            baseURL: " https://api.openai.com/v1 ",
-            model: " gpt-4o-mini ",
-            apiKey: " sk-openai "
+        let config = AgentConfig(
+            preset: .custom,
+            customHeadlessCommand: "my-agent -p",
+            customInteractiveCommand: "my-agent {prompt_quoted}",
+            language: .en,
+            useConventionalCommits: false,
+            promptOverrides: [.commitMessage: "Custom commit rule"]
         )
-        let ollama = AIModelProfile(
-            name: "Local Ollama",
-            baseURL: "http://localhost:11434/v1",
-            model: "qwen2.5-coder:7b",
-            apiKey: ""
-        )
-        let deepSeek = AIModelProfile(
-            name: "DeepSeek",
-            baseURL: "https://api.deepseek.com/v1",
-            model: "deepseek-reasoner",
-            apiKey: ""
-        )
+        config.save(to: defaults)
 
-        let multi = AIConfig(
-            profiles: [openAI, ollama, deepSeek],
-            activeProfileID: ollama.id
-        )
-        multi.save(to: defaults)
+        let loaded = AgentConfig.load(from: defaults)
+        #expect(loaded == config)
+        #expect(loaded.isHeadlessConfigured == true)
+        #expect(loaded.isInteractiveConfigured == true)
+        #expect(loaded.isPromptCustomized(for: .commitMessage) == true)
+        #expect(loaded.effectivePrompt(for: .commitMessage) == "Custom commit rule")
 
-        let loaded = AIConfig.load(from: defaults)
-        #expect(loaded.profiles.count == 3)
-        #expect(loaded.activeProfileID == ollama.id)
-        #expect(loaded.activeProfile.displayName == "Local Ollama")
-        #expect(loaded.baseURL == "http://localhost:11434/v1")
-        #expect(loaded.model == "qwen2.5-coder:7b")
-        #expect(loaded.apiKey == "")
-        #expect(loaded.isReadyForRequest == true)
+        let allKeys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("vibegit.") }
+        for key in allKeys {
+            let lower = key.lowercased()
+            #expect(!lower.contains("apikey"))
+            #expect(!lower.contains("token"))
+            #expect(!lower.contains("baseurl"))
+        }
+    }
 
-        // Legacy keys are synced to the active profile
-        #expect(defaults.string(forKey: "vibegit.ai.baseURL") == "http://localhost:11434/v1")
-        #expect(defaults.string(forKey: "vibegit.ai.model") == "qwen2.5-coder:7b")
-        #expect(defaults.string(forKey: "vibegit.ai.apiKey") == "")
+    @Test("AgentPromptBuilder.sanitizeCommitMessage strips preambles, fences, and quotes")
+    func agentPromptBuilderSanitizesCommitMessage() {
+        let fenced = """
+        Here is the commit message:
+        ```text
+        feat(cli): 添加 Agent CLI 桥接
+        ```
+        """
+        #expect(AgentPromptBuilder.sanitizeCommitMessage(fenced) == "feat(cli): 添加 Agent CLI 桥接")
 
-        // Saved non-active profiles are trimmed and preserved
-        let loadedOpenAI = try #require(loaded.profiles.first(where: { $0.id == openAI.id }))
-        #expect(loadedOpenAI.name == "OpenAI Work")
-        #expect(loadedOpenAI.baseURL == "https://api.openai.com/v1")
-        #expect(loadedOpenAI.model == "gpt-4o-mini")
-        #expect(loadedOpenAI.apiKey == "sk-openai")
+        let singleLine = "提交信息：fix: 修复冲突标记解析"
+        #expect(AgentPromptBuilder.sanitizeCommitMessage(singleLine) == "fix: 修复冲突标记解析")
 
-        // 3. Switching activeProfileID updates computed accessors and readiness
-        var switched = loaded
-        switched.activeProfileID = deepSeek.id
-        #expect(switched.baseURL == "https://api.deepseek.com/v1")
-        #expect(switched.model == "deepseek-reasoner")
-        #expect(switched.isReadyForRequest == false)
+        let quoted = "\"chore: clean up legacy AI files\""
+        #expect(AgentPromptBuilder.sanitizeCommitMessage(quoted) == "chore: clean up legacy AI files")
+    }
 
-        switched.activeProfileID = openAI.id
-        #expect(switched.baseURL == "https://api.openai.com/v1")
-        #expect(switched.apiKey == "sk-openai")
-        #expect(switched.isReadyForRequest == true)
+    @Test("GitErrorRuleBook matches common Git errors offline and returns nil for unknown errors")
+    func gitErrorRuleBookMatching() {
+        #expect(GitErrorRuleBook.match(title: "Push", detail: "fatal: No configured push destination.", currentBranch: "main", hasRemotes: false) != nil)
+        #expect(GitErrorRuleBook.match(title: "Push", detail: "fatal: The current branch feat has no upstream branch.", currentBranch: "feat", hasRemotes: true)?.markdown.contains("git push -u origin feat") == true)
+        #expect(GitErrorRuleBook.match(title: "Push", detail: "! [rejected] main -> main (non-fast-forward)", currentBranch: "main", hasRemotes: true)?.markdown.contains("git pull --rebase") == true)
+        #expect(GitErrorRuleBook.match(title: "Commit", detail: "fatal: Unable to create '.git/index.lock': File exists.", currentBranch: "main", hasRemotes: true)?.markdown.contains("index.lock") == true)
+        #expect(GitErrorRuleBook.match(title: "Pull", detail: "Permission denied (publickey).", currentBranch: "main", hasRemotes: true) != nil)
+        #expect(GitErrorRuleBook.match(title: "Switch", detail: "You are in 'detached HEAD' state.", currentBranch: "HEAD", hasRemotes: true) != nil)
+        #expect(GitErrorRuleBook.match(title: "Pull", detail: "error: Your local changes to the following files would be overwritten by merge", currentBranch: "main", hasRemotes: true) != nil)
+        #expect(GitErrorRuleBook.match(title: "Merge", detail: "CONFLICT (content): Merge conflict in foo.swift. Automatic merge failed; fix conflicts", currentBranch: "main", hasRemotes: true) != nil)
+        #expect(GitErrorRuleBook.match(title: "LFS", detail: "git-lfs filter-process: smudge filter lfs failed", currentBranch: "main", hasRemotes: true) != nil)
+        #expect(GitErrorRuleBook.match(title: "Custom", detail: "fatal: completely unknown proprietary hook error XYZ-999", currentBranch: "main", hasRemotes: true) == nil)
+    }
 
-        // 4. Empty profiles or invalid activeProfileID falls back safely
-        let fallbackEmpty = AIConfig(profiles: [], activeProfileID: UUID())
-        #expect(fallbackEmpty.profiles.count == 1)
-        #expect(fallbackEmpty.activeProfileID == fallbackEmpty.profiles[0].id)
+    @Test("AppState.analyzeCurrentError resolves offline-matched errors without invoking Agent handler")
+    @MainActor
+    func analyzeCurrentErrorUsesOfflineRuleBookFirst() async throws {
+        final class FlagBox: @unchecked Sendable { var invoked = false }
+        let flag = FlagBox()
+        let state = AppState(errorAnalysisHandler: { _, _, _ in
+            flag.invoked = true
+            return "agent response"
+        })
+        defer { state.terminateAllTerminals() }
 
-        let fallbackInvalid = AIConfig(profiles: [openAI, ollama], activeProfileID: UUID())
-        #expect(fallbackInvalid.activeProfileID == openAI.id)
+        state.agentConfig = AgentConfig(preset: .claudeCode)
+        state.errorInfo = RepoErrorInfo(title: "Push 失败", detail: "fatal: The current branch main has no upstream branch.")
+        state.analyzeCurrentError()
+
+        #expect(flag.invoked == false)
+        #expect(state.errorAnalysisFailure == nil)
+        #expect(state.errorAnalysisResult?.contains("git push -u origin") == true)
+        #expect(state.errorAnalysisResult?.contains("本地规则离线诊断") == true)
     }
 
     @Test("WorkingFileDragPayload round-trips JSON and rejects non-prefixed strings")

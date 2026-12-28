@@ -31,16 +31,43 @@ enum LegacyPreferencesMigration {
     }
 
     /// 把 `legacyDomain` 中、`defaults` 尚不存在的键补进去，随后写入一次性标记。
+    /// 跳过已废弃的 `vibegit.ai.*` 和 `vibegit.showAIDrawer` 键，确保旧 API Key 不会被迁移。
     static func migrate(into defaults: UserDefaults, fromLegacyDomain legacyDomain: String) {
         guard !defaults.bool(forKey: migratedFlagKey) else { return }
 
         if let legacy = defaults.persistentDomain(forName: legacyDomain) {
             for (key, value) in legacy where key != migratedFlagKey {
+                if isLegacyAIKey(key) { continue }
                 if defaults.object(forKey: key) == nil {
                     defaults.set(value, forKey: key)
                 }
             }
         }
         defaults.set(true, forKey: migratedFlagKey)
+    }
+
+    static func isLegacyAIKey(_ key: String) -> Bool {
+        key.hasPrefix("vibegit.ai.") || key == "vibegit.showAIDrawer"
+    }
+
+    /// 主动清除旧版本遗留的 AI 配置（含 API Key、Token）与本地 AI 会话目录。
+    static func purgeLegacyAIKeys(
+        from defaults: UserDefaults = .standard,
+        appSupportDirectory: URL? = nil
+    ) {
+        for key in defaults.dictionaryRepresentation().keys where isLegacyAIKey(key) {
+            defaults.removeObject(forKey: key)
+        }
+
+        let resolvedAppSupport = appSupportDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        if let resolvedAppSupport {
+            let sessionsDir = resolvedAppSupport
+                .appendingPathComponent("VibeGit", isDirectory: true)
+                .appendingPathComponent("ai_sessions", isDirectory: true)
+            if FileManager.default.fileExists(atPath: sessionsDir.path) {
+                try? FileManager.default.removeItem(at: sessionsDir)
+            }
+        }
     }
 }

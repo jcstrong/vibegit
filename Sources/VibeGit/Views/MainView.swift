@@ -97,8 +97,8 @@ struct MainView: View {
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }
-        .sheet(isPresented: $state.showAISettingsSheet) {
-            AISettingsView()
+        .sheet(isPresented: $state.showSettingsSheet) {
+            AppSettingsView()
         }
         .sheet(isPresented: $state.showSSHConnectSheet) {
             SSHRepoConnectSheet()
@@ -249,9 +249,6 @@ struct MainView: View {
                 case .git:
                     CommitPanelView()
                         .environment(appState)
-                case .ai:
-                    AIAssistantDrawerView()
-                        .environment(appState)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -321,7 +318,7 @@ struct MainView: View {
             MainActor.assumeIsolated {
                 guard appState.shortcutManager.doubleShiftEnabled,
                       !appState.shortcutManager.isRecordingShortcut,
-                      !appState.showAISettingsSheet,
+                      !appState.showSettingsSheet,
                       !appState.showRunConfigEditorSheet,
                       !appState.showErrorDetailSheet else {
                     doubleShiftTracker.handleKeyDown()

@@ -180,14 +180,14 @@ private struct RunConfigurationPopoverView: View {
                 Spacer()
                 Button {
                     isPresented = false
-                    appState.discoverRunConfigurationsWithAI()
+                    appState.discoverRunConfigurationsWithAgent()
                 } label: {
-                    Label("AI 扫描", systemImage: "sparkles")
+                    Label("Agent 扫描", systemImage: "sparkles")
                         .font(XcodeTheme.sidebarSecondary)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help("在 AI 助手中扫描项目并推荐常用运行配置")
+                .help("调用 Agent 扫描项目并推荐常用运行配置")
 
                 Button {
                     appState.redetectRunConfigurationsForActiveRepo()
@@ -295,8 +295,8 @@ private struct RunConfigurationPopoverView: View {
 
                     if config.source == .detected {
                         badge("自动", color: .secondary)
-                    } else if config.source == .ai {
-                        badge("AI", color: .purple)
+                    } else if config.source == .agent {
+                        badge("Agent", color: .purple)
                     }
                 }
 

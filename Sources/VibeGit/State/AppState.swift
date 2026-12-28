@@ -11,7 +11,6 @@ enum PrimarySidebarTab: String, Sendable {
     case files
     case search
     case git
-    case ai
 }
 
 enum DiffTarget: Equatable {
@@ -77,17 +76,22 @@ struct WorkspaceTab: Identifiable, Equatable {
 final class AppState {
     typealias CommitMessageGenerationHandler = @Sendable (
         _ diffContext: String,
-        _ config: AIConfig,
+        _ workingDirectory: String,
+        _ config: AgentConfig,
         _ amendMessage: String?
+    ) async throws -> String
+
+    typealias ErrorAnalysisHandler = @Sendable (
+        _ prompt: String,
+        _ workingDirectory: String,
+        _ config: AgentConfig
     ) async throws -> String
 
     private let git = GitRunner()
     private let sshTransport = SSHTransport()
-    private let commitMessageGenerator: CommitMessageGenerator
+    private let agentBridge = AgentBridge()
     private let commitMessageGenerateHandler: CommitMessageGenerationHandler
-    private let aiAgentService = AIGitAgentService()
-    private let remoteHostingService = RemoteHostingService()
-    private let aiSessionStore: AISessionStore
+    private let errorAnalysisHandler: ErrorAnalysisHandler
     private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaults: UserDefaults
@@ -96,7 +100,6 @@ final class AppState {
     private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
     private let excludedVersionPathsDefaultsKey = "vibegit.excludedVersionPathsByRepoID"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
-    private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
     private let showPerfMetricsDefaultsKey = "vibegit.showPerfMetrics"
     private let leftSidebarWidthDefaultsKey = "vibegit.layout.leftSidebarWidth"
@@ -112,7 +115,6 @@ final class AppState {
     var showBranchPopover: Bool = false
     var showBottomPanel: Bool = true
     var activeBottomPanel: BottomPanelMode = .gitLog
-    var showAIDrawer: Bool = false
     var showPerfMetrics: Bool = false
     var layoutResetToken: Int = 0
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize
@@ -200,10 +202,12 @@ final class AppState {
     var commitMessage: String = ""
     var isAmend: Bool = false
     private var commitDraftsByRepoID: [String: RepoCommitDraft] = [:]
-    var aiConfig: AIConfig = AIConfig.load()
+    var agentConfig: AgentConfig = AgentConfig.load()
+    var agentAvailability: [AgentPreset: AgentAvailability] = [:]
+    var isDetectingAgents: Bool = false
     var isGeneratingCommitMessage: Bool = false
     var isCommitting: Bool = false
-    var showAISettingsSheet: Bool = false
+    var showSettingsSheet: Bool = false
     private var generateMessageTask: Task<String, Error>?
 
     // External Editor Settings
@@ -271,18 +275,11 @@ final class AppState {
     private var analyzeErrorTask: Task<Void, Never>?
     var statusBanner: String?
 
-    // AI Git Assistant & History Drawer State (only summaries + active session detail stay in memory)
-    var aiSessionSummaries: [AISessionSummary] = []
-    var activeAISession: AISessionDetail?
-    var showAllReposAIHistory: Bool = false
-    var isAISessionOperating: Bool = false
-    var hostingCapabilities: [RemoteHostingProvider: CLIHostingCapability] = [:]
-    private var aiSessionTask: Task<Void, Never>?
-
     private var memoryTimer: Timer?
     private var lastAutoRefreshTime: Date = .distantPast
     private var suppressFileWatcherUntil: Date = .distantPast
     private var lastKnownHeadHash: String?
+    private var isLoadingSavedRepos: Bool = false
     private var diffLoadTask: Task<Void, Never>?
     private var commitDetailTask: Task<Void, Never>?
 
@@ -309,37 +306,46 @@ final class AppState {
     }
 
     init(
-        aiSessionStore: AISessionStore = AISessionStore(),
         runConfigStore: RunConfigurationStore = RunConfigurationStore(),
         shortcutManager: ShortcutManager = ShortcutManager(),
         repoDefaults: UserDefaults = .standard,
-        commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil
+        autoLoadSavedRepos: Bool = true,
+        commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil,
+        errorAnalysisHandler: ErrorAnalysisHandler? = nil
     ) {
         self.repoDefaults = repoDefaults
         if let data = repoDefaults.data(forKey: excludedVersionPathsDefaultsKey),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             self.excludedVersionPathsByRepoID = decoded.mapValues { Set($0) }
         }
-        let generator = CommitMessageGenerator()
-        self.commitMessageGenerator = generator
-        self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, config, amendMessage in
-            try await generator.generate(
+        let bridge = self.agentBridge
+        self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, workingDirectory, config, amendMessage in
+            let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
                 diffContext: diffContext,
-                config: config,
-                amendMessage: amendMessage
+                amendMessage: amendMessage,
+                config: config
+            )
+            let raw = try await bridge.runHeadless(
+                prompt: prompt,
+                workingDirectory: workingDirectory,
+                config: config
+            )
+            return AgentPromptBuilder.sanitizeCommitMessage(raw)
+        }
+        self.errorAnalysisHandler = errorAnalysisHandler ?? { prompt, workingDirectory, config in
+            try await bridge.runHeadless(
+                prompt: prompt,
+                workingDirectory: workingDirectory,
+                config: config
             )
         }
-        self.aiSessionStore = aiSessionStore
         self.runConfigStore = runConfigStore
         self.shortcutManager = shortcutManager
         if UserDefaults.standard.object(forKey: showLogPanelDefaultsKey) != nil {
             showBottomPanel = UserDefaults.standard.bool(forKey: showLogPanelDefaultsKey)
         }
-        if UserDefaults.standard.object(forKey: showAIDrawerDefaultsKey) != nil {
-            showAIDrawer = UserDefaults.standard.bool(forKey: showAIDrawerDefaultsKey)
-        }
-        activeSidebarTab = showAIDrawer ? .ai : .git
-        lastSidebarTab = activeSidebarTab ?? .git
+        activeSidebarTab = .git
+        lastSidebarTab = .git
         if let savedSidebarWidth = UserDefaults.standard.object(forKey: leftSidebarWidthDefaultsKey) as? Double {
             leftSidebarWidth = min(max(CGFloat(savedSidebarWidth), 240), 480)
         }
@@ -375,8 +381,10 @@ final class AppState {
             startMemoryMonitor()
         }
         Task {
-            await loadAISessionIndexAndCapabilities()
-            await loadSavedRepos()
+            await refreshAgentAvailability(autoSelectIfUnset: true)
+            if autoLoadSavedRepos {
+                await loadSavedRepos()
+            }
         }
     }
 
@@ -425,9 +433,9 @@ final class AppState {
 
     func openSettings(tab: AppSettingsTab = .general) {
         refreshInstalledEditors()
-        Task { await refreshHostingCapabilities() }
+        Task { await refreshAgentAvailability(autoSelectIfUnset: false) }
         settingsInitialTab = tab
-        showAISettingsSheet = true
+        showSettingsSheet = true
     }
 
     func openBranchPopover() {
@@ -474,13 +482,6 @@ final class AppState {
     func openGlobalSearch() {
         activeSidebarTab = .search
         lastSidebarTab = .search
-        if showAIDrawer {
-            showAIDrawer = false
-            UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
-            if !isAISessionOperating {
-                activeAISession = nil
-            }
-        }
         if let selected = selectedSingleLineTextFromActiveEditor(), !selected.isEmpty {
             searchState.options.query = selected
         }
@@ -594,13 +595,6 @@ final class AppState {
     func selectSidebarTab(_ tab: PrimarySidebarTab) {
         if activeSidebarTab == tab {
             activeSidebarTab = nil
-            if tab == .ai {
-                showAIDrawer = false
-                UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
-                if !isAISessionOperating {
-                    activeAISession = nil
-                }
-            }
             return
         }
 
@@ -611,16 +605,6 @@ final class AppState {
         }
         if tab == .git {
             showRunPanel = false
-        }
-        if tab == .ai {
-            showAIDrawer = true
-            UserDefaults.standard.set(true, forKey: showAIDrawerDefaultsKey)
-        } else if showAIDrawer {
-            showAIDrawer = false
-            UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
-            if !isAISessionOperating {
-                activeAISession = nil
-            }
         }
     }
 
@@ -673,7 +657,7 @@ final class AppState {
             return false
         }
         return showCommandPalette
-            || showAISettingsSheet
+            || showSettingsSheet
             || showRunConfigEditorSheet
             || showCherryPickSheet
             || showErrorDetailSheet
@@ -711,8 +695,8 @@ final class AppState {
             showCommandPalette = false
             return
         }
-        if showAISettingsSheet {
-            showAISettingsSheet = false
+        if showSettingsSheet {
+            showSettingsSheet = false
             return
         }
         if showRunConfigEditorSheet {
@@ -903,7 +887,7 @@ final class AppState {
     func canExecute(_ action: ShortcutAction) -> Bool {
         switch action {
         case .findAction, .switchRepo, .searchFiles, .searchLog, .openRepo, .openSettings, .openKeymap,
-             .toggleGitLog, .toggleTerminal, .toggleAIDrawer,
+             .toggleGitLog, .toggleTerminal,
              .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout,
              .newTerminalTab:
             return true
@@ -1010,8 +994,6 @@ final class AppState {
             toggleBottomPanel(.gitLog)
         case .toggleTerminal:
             toggleBottomPanel(.terminal)
-        case .toggleAIDrawer:
-            toggleAIDrawer()
         case .increaseFontSize:
             increaseEditorFontSize()
         case .decreaseFontSize:
@@ -1332,8 +1314,6 @@ final class AppState {
         showRunTerminalPane = false
         showTerminalOverlay = false
         showCommitDetailPane = false
-        showAIDrawer = false
-        UserDefaults.standard.set(false, forKey: showAIDrawerDefaultsKey)
         showBottomPanel = true
         activeBottomPanel = .gitLog
         UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
@@ -1560,6 +1540,10 @@ final class AppState {
     }
 
     func loadSavedRepos() async {
+        guard !isLoadingSavedRepos else { return }
+        isLoadingSavedRepos = true
+        defer { isLoadingSavedRepos = false }
+
         let saved = repoDefaults.stringArray(forKey: repoDefaultsKey) ?? []
         let workspaceMap = repoDefaults.dictionary(forKey: repoWorkspaceMapDefaultsKey) as? [String: String] ?? [:]
         let savedSSHRecords = loadSavedSSHRepoRecords()
@@ -2223,10 +2207,6 @@ final class AppState {
         editedRightContent = ""
         hasUnsavedDiffEdits = false
         diffClearToken += 1
-        // Release open AI session detail when switching repositories unless viewing cross-repo history
-        if let openSession = activeAISession, !showAllReposAIHistory, openSession.repoPath != activeRepoID {
-            activeAISession = nil
-        }
     }
 
     func closeDiff() {
@@ -2240,10 +2220,6 @@ final class AppState {
         editedRightContent = ""
         hasUnsavedDiffEdits = false
         diffClearToken += 1
-        // Release open AI session detail when switching repositories unless viewing cross-repo history
-        if let openSession = activeAISession, !showAllReposAIHistory, openSession.repoPath != activeRepoID {
-            activeAISession = nil
-        }
     }
 
     // MARK: - Refresh Active Repository
@@ -2889,20 +2865,28 @@ final class AppState {
         }
     }
 
-    func saveAIConfig(_ config: AIConfig) {
-        aiConfig = config
+    func saveAgentConfig(_ config: AgentConfig) {
+        agentConfig = config
         config.save()
-        statusBanner = "已保存 AI 配置"
+        statusBanner = "已保存 Agent 配置"
     }
 
-    func selectActiveAIModelProfile(id: UUID) {
-        guard let target = aiConfig.profiles.first(where: { $0.id == id }) else { return }
-        guard aiConfig.activeProfileID != id else { return }
-        var updated = aiConfig
-        updated.activeProfileID = id
-        aiConfig = updated
-        updated.save()
-        statusBanner = "已切换 AI 模型配置：\(target.displayName)"
+    func refreshAgentAvailability(autoSelectIfUnset: Bool = false) async {
+        isDetectingAgents = true
+        defer { isDetectingAgents = false }
+
+        let detected = await AgentBridge.detectInstalledAgents()
+        agentAvailability = detected
+
+        if autoSelectIfUnset && !AgentConfig.hasSavedPreset() {
+            let priority: [AgentPreset] = [.claudeCode, .codex, .gemini]
+            if let first = priority.first(where: { detected[$0]?.isInstalled == true }) {
+                var updated = agentConfig
+                updated.preset = first
+                agentConfig = updated
+                updated.save()
+            }
+        }
     }
 
     func cancelAnalyzeError() {
@@ -2917,21 +2901,50 @@ final class AppState {
             return
         }
         guard let info = errorInfo else { return }
-        if !aiConfig.isReadyForRequest {
-            showErrorDetailSheet = false
-            showAISettingsSheet = true
-            statusBanner = "请先配置 AI 接口参数"
+
+        let errorID = info.id
+        let title = info.title
+        let detail = info.detail
+        let branch = activeRepo?.branch
+        let repoPath = activeRepo?.path
+        let hasRemotes = branches.contains { $0.isRemote }
+
+        // Step 1: Deterministic offline rulebook first (instant, zero Agent invocation)
+        if let matched = GitErrorRuleBook.match(
+            title: title,
+            detail: detail,
+            currentBranch: branch,
+            hasRemotes: hasRemotes
+        ) {
+            errorAnalysisFailure = nil
+            errorAnalysisResult = matched.markdown + "\n\n---\n_由本地规则离线诊断_"
+            return
+        }
+
+        // Step 2: Build prompt for Agent CLI
+        let config = agentConfig
+        let prompt = AgentPromptBuilder.buildErrorAnalysisPrompt(
+            title: title,
+            detail: detail,
+            branch: branch,
+            repoPath: repoPath,
+            config: config
+        )
+
+        // Step 3: Copy-prompt fallback when no Agent CLI is configured
+        guard config.isHeadlessConfigured else {
+            copyTextToPasteboard(prompt)
+            errorAnalysisFailure = nil
+            errorAnalysisResult = "未配置 Agent CLI，已将报错分析 Prompt 复制到剪贴板，可直接粘贴给任意 Agent。也可在「设置 → Agent 集成」中配置本机 Agent CLI。"
+            statusBanner = "已复制报错分析 Prompt"
             return
         }
 
         isAnalyzingError = true
         errorAnalysisResult = nil
         errorAnalysisFailure = nil
-
-        let errorID = info.id
-        let title = info.title
-        let detail = info.detail
-        let config = aiConfig
+        let handler = self.errorAnalysisHandler
+        let workDir = repoPath ?? NSHomeDirectory()
 
         analyzeErrorTask = Task { [weak self] in
             guard let self else { return }
@@ -2940,11 +2953,7 @@ final class AppState {
                 self.analyzeErrorTask = nil
             }
             do {
-                let analysis = try await self.commitMessageGenerator.analyzeError(
-                    title: title,
-                    detail: detail,
-                    config: config
-                )
+                let analysis = try await handler(prompt, workDir, config)
                 try Task.checkCancellation()
                 guard self.errorInfo?.id == errorID else { return }
                 self.errorAnalysisResult = analysis
@@ -2969,7 +2978,7 @@ final class AppState {
         repoPath: String,
         checkedFiles: [FileChange],
         amend: Bool,
-        config: AIConfig,
+        config: AgentConfig,
         statusText: String
     ) async throws -> String {
         isGeneratingCommitMessage = true
@@ -2988,6 +2997,7 @@ final class AppState {
             try Task.checkCancellation()
             let generated = try await generateHandler(
                 context.diffText,
+                repoPath,
                 config,
                 context.previousMessage
             )
@@ -3010,26 +3020,79 @@ final class AppState {
         return generated
     }
 
+    func copyCommitMessagePrompt() {
+        guard let repo = activeRepo else { return }
+        let repoPath = repo.path
+        let checkedFiles = workingChanges.filter(\.isChecked)
+        let amend = isAmend
+        let config = agentConfig
+        guard !checkedFiles.isEmpty || amend else {
+            errorMessage = "请先勾选要提交的文件"
+            return
+        }
+        let git = gitRunner(for: repo)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let context = try await git.commitDiffContext(
+                    at: repoPath,
+                    files: checkedFiles,
+                    amend: amend
+                )
+                let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
+                    diffContext: context.diffText,
+                    amendMessage: context.previousMessage,
+                    config: config
+                )
+                self.copyTextToPasteboard(prompt)
+                self.statusBanner = "已复制提交信息 Prompt（可直接粘贴给任意 Agent）"
+            } catch {
+                self.reportError(error, title: "生成 Prompt 失败")
+            }
+        }
+    }
+
     func generateCommitMessage() {
         if isGeneratingCommitMessage {
             cancelGenerateCommitMessage()
             return
         }
         guard let repo = activeRepo else { return }
-        if !aiConfig.isReadyForRequest {
-            showAISettingsSheet = true
-            statusBanner = "请先配置 AI 接口参数"
-            return
-        }
 
         let repoID = repo.id
         let repoPath = repo.path
         let checkedFiles = workingChanges.filter(\.isChecked)
         let amend = isAmend
-        let config = aiConfig
+        let config = agentConfig
 
         guard !checkedFiles.isEmpty || amend else {
             errorMessage = "请先勾选要提交的文件"
+            return
+        }
+
+        if !config.isHeadlessConfigured {
+            let git = gitRunner(for: repo)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let context = try await git.commitDiffContext(
+                        at: repoPath,
+                        files: checkedFiles,
+                        amend: amend
+                    )
+                    let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
+                        diffContext: context.diffText,
+                        amendMessage: context.previousMessage,
+                        config: config
+                    )
+                    guard self.activeRepoID == repoID else { return }
+                    self.copyTextToPasteboard(prompt)
+                    self.statusBanner = "已复制提交信息 Prompt（可在设置 → Agent 集成中配置自动生成）"
+                } catch {
+                    guard self.activeRepoID == repoID else { return }
+                    self.reportError(error, title: "生成 Prompt 失败")
+                }
+            }
             return
         }
 
@@ -3082,9 +3145,9 @@ final class AppState {
         defer { isCommitting = false }
 
         if commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if !aiConfig.isReadyForRequest {
-                showAISettingsSheet = true
-                statusBanner = "请先配置 AI 接口参数"
+            if !agentConfig.isHeadlessConfigured {
+                showSettingsSheet = true
+                statusBanner = "请先输入提交信息，或在「设置 → Agent 集成」中配置自动生成"
                 return false
             }
 
@@ -3094,13 +3157,13 @@ final class AppState {
                     repoPath: repoPath,
                     checkedFiles: checkedFiles,
                     amend: amend,
-                    config: aiConfig,
+                    config: agentConfig,
                     statusText: "正在生成提交信息并提交..."
                 )
                 let trimmed = generated.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
                     statusBanner = nil
-                    reportError(CommitMessageError.invalidResponse("AI 返回了空的提交信息"), title: "生成提交信息失败")
+                    reportError(AgentBridgeError.emptyOutput, title: "生成提交信息失败")
                     return false
                 }
                 commitMessage = generated
@@ -3850,642 +3913,142 @@ final class AppState {
         }
     }
 
-    // MARK: - AI Assistant Drawer, Unified Trigger & Multi-Turn Context
+    // MARK: - Local Agent CLI Interactive Actions
 
-    var visibleAISessionSummaries: [AISessionSummary] {
-        if showAllReposAIHistory {
-            return aiSessionSummaries
-        }
-        guard let repoPath = activeRepo?.path else {
-            return aiSessionSummaries
-        }
-        return aiSessionSummaries.filter { $0.repoPath == repoPath }
-    }
-
-    var pendingChoiceSessionCount: Int {
-        visibleAISessionSummaries.filter { $0.status == .awaitingChoice }.count
-    }
-
-    func loadAISessionIndexAndCapabilities() async {
-        async let indexTask = aiSessionStore.loadIndex()
-        async let capsTask = remoteHostingService.detectAllCapabilities()
-        aiSessionSummaries = await indexTask
-        hostingCapabilities = await capsTask
-    }
-
-    func refreshHostingCapabilities() async {
-        hostingCapabilities = await remoteHostingService.detectAllCapabilities()
-    }
-
-    func toggleAIDrawer() {
-        setAIDrawerVisible(!showAIDrawer)
-    }
-
-    func setAIDrawerVisible(_ visible: Bool) {
-        showAIDrawer = visible
-        UserDefaults.standard.set(visible, forKey: showAIDrawerDefaultsKey)
-        if visible {
-            activeSidebarTab = .ai
-            lastSidebarTab = .ai
-        } else {
-            if activeSidebarTab == .ai {
-                activeSidebarTab = nil
-            }
-            if !isAISessionOperating {
-                // Release full session message history from RAM when drawer is collapsed
-                activeAISession = nil
-            }
-        }
-    }
-
-    func openAISession(id: UUID) async {
-        if let loaded = await aiSessionStore.loadDetail(id: id) {
-            activeAISession = loaded
-            if !showAIDrawer {
-                setAIDrawerVisible(true)
-            }
-        }
-    }
-
-    func closeActiveAISessionToHistory() {
-        activeAISession = nil
-    }
-
-    func deleteAISession(id: UUID) async {
-        if activeAISession?.id == id {
-            activeAISession = nil
-        }
-        if let updated = try? await aiSessionStore.deleteSession(id: id) {
-            aiSessionSummaries = updated
-        }
-    }
-
-    func clearDisplayedAIHistory() async {
-        let targetRepoPath = showAllReposAIHistory ? nil : activeRepo?.path
-        if let open = activeAISession, (targetRepoPath == nil || open.repoPath == targetRepoPath) {
-            activeAISession = nil
-        }
-        if let updated = try? await aiSessionStore.clearSessions(forRepoPath: targetRepoPath) {
-            aiSessionSummaries = updated
-        }
-    }
-
-    func startNewAIChatSession() async {
+    func copyConflictResolutionPrompt() {
         guard let repo = activeRepo else { return }
-        let snapshot = repo.isGitRepo
-            ? await git.collectAIDiagnosticSnapshot(at: repo.path)
-            : "Repo directory: \(repo.name) (Not initialized as a Git repository yet)"
-        let now = Date()
-        let session = AISessionDetail(
-            id: UUID(),
+        let prompt = AgentPromptBuilder.buildConflictResolutionPrompt(
+            conflictPaths: unmergedConflictPaths,
+            branch: repo.branch,
             repoPath: repo.path,
-            repoName: repo.name,
-            source: .manualChat,
-            title: "Git 助手对话",
-            status: .chat,
-            createdAt: now,
-            updatedAt: now,
-            initialRepoSnapshot: snapshot,
-            messages: []
+            config: agentConfig
         )
-        activeAISession = session
-        if !showAIDrawer {
-            setAIDrawerVisible(true)
-        }
+        copyTextToPasteboard(prompt)
+        statusBanner = "已复制冲突解决 Prompt（可直接粘贴给任意 Agent）"
     }
 
-    func cancelActiveAITask() {
-        aiSessionTask?.cancel()
-        aiSessionTask = nil
-        isAISessionOperating = false
+    func resolveConflictsWithAgent() {
+        guard let repo = activeRepo else { return }
+        let prompt = AgentPromptBuilder.buildConflictResolutionPrompt(
+            conflictPaths: unmergedConflictPaths,
+            branch: repo.branch,
+            repoPath: repo.path,
+            config: agentConfig
+        )
+        launchInteractiveAgentOrCopy(
+            prompt: prompt,
+            title: "Agent · 解决冲突",
+            copyFallbackBanner: "已复制冲突解决 Prompt（请粘贴给 Agent）"
+        )
     }
 
-    func waitForActiveAITask() async {
-        await aiSessionTask?.value
+    func copyErrorFixPrompt() {
+        guard let repo = activeRepo, let info = errorInfo else { return }
+        let prompt = AgentPromptBuilder.buildErrorFixPrompt(
+            title: info.title,
+            detail: info.detail,
+            branch: repo.branch,
+            repoPath: repo.path,
+            config: agentConfig
+        )
+        copyTextToPasteboard(prompt)
+        statusBanner = "已复制报错修复 Prompt（可直接粘贴给任意 Agent）"
     }
 
-    /// Convenience entrypoint for resolving the currently displayed top-bar / detail error via AI.
-    func resolveCurrentErrorWithAI() {
-        guard let info = errorInfo else { return }
-        showErrorDetailSheet = false
-        triggerAIAction(.commandError(title: info.title, detail: info.detail))
+    func fixCurrentErrorWithAgent() {
+        guard let repo = activeRepo, let info = errorInfo else { return }
+        let prompt = AgentPromptBuilder.buildErrorFixPrompt(
+            title: info.title,
+            detail: info.detail,
+            branch: repo.branch,
+            repoPath: repo.path,
+            config: agentConfig
+        )
+        launchInteractiveAgentOrCopy(
+            prompt: prompt,
+            title: "Agent · 修复报错",
+            copyFallbackBanner: "已复制报错修复 Prompt（请粘贴给 Agent）"
+        )
     }
 
-    /// Resolve Cherry-Pick / merge conflicts via AI Agent without auto-committing.
-    func resolveConflictsWithAI() {
-        showErrorDetailSheet = false
-        activeSidebarTab = .ai
-        let conflictPaths = unmergedConflictPaths
-        let summary = conflictPaths.isEmpty ? "当前工作区冲突" : conflictPaths.joined(separator: ", ")
-        let instruction = "请帮我解决当前 Cherry-Pick 产生的文件冲突（仅解决冲突并保留更改在工作区，不要自动提交）：\(summary)"
-        if let info = errorInfo {
-            triggerAIAction(.commandError(title: info.title, detail: info.detail), customUserInstruction: instruction)
-        } else {
-            triggerAIAction(.conflictFile(path: summary), customUserInstruction: instruction)
-        }
-    }
-
-    /// Unified entrypoint for all AI buttons across VibeGit (errors, branches, conflicts, commits, hunks).
-    func triggerAIAction(_ source: AIActionSource, customUserInstruction: String? = nil) {
-        if isAISessionOperating {
-            cancelActiveAITask()
-            return
-        }
+    func discoverRunConfigurationsWithAgent() {
         guard let repo = activeRepo else { return }
         ensureRunConfigurationsLoaded(for: repo.path)
-
-        isAISessionOperating = true
-        let repoPath = repo.path
-        let repoName = repo.name
-        let runner = gitRunner(for: repo)
-
-        aiSessionTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                self.isAISessionOperating = false
-                self.aiSessionTask = nil
-            }
-
-            // Collect fresh diagnostics & CLI capabilities concurrently
-            let cachedCaps = self.hostingCapabilities
-            let remoteService = self.remoteHostingService
-            async let snapshotTask = repo.isGitRepo
-                ? runner.collectAIDiagnosticSnapshot(at: repoPath)
-                : "Folder not initialized as Git repo: \(repoPath)"
-            async let branchTask = repo.isGitRepo ? runner.currentBranch(at: repoPath) : "unborn"
-            async let remotesTask = repo.isGitRepo ? runner.listRemotes(at: repoPath) : []
-            async let capsTask: [RemoteHostingProvider: CLIHostingCapability] = cachedCaps.isEmpty
-                ? await remoteService.detectAllCapabilities()
-                : cachedCaps
-
-            let snapshot = await snapshotTask
-            let branch = await branchTask
-            let remotes = await remotesTask
-            let caps = await capsTask
-            self.hostingCapabilities = caps
-
-            let userPromptText = Self.composeInitialUserMessage(for: source, customInstruction: customUserInstruction)
-            let now = Date()
-            var session = AISessionDetail(
-                id: UUID(),
-                repoPath: repoPath,
-                repoName: repoName,
-                source: source,
-                title: source.badgeTitle,
-                status: .running,
-                createdAt: now,
-                updatedAt: now,
-                initialRepoSnapshot: snapshot,
-                messages: [
-                    AISessionMessage(role: .user, content: userPromptText, createdAt: now)
-                ]
-            )
-            await self.persistAISession(session, makeActiveIfVisible: true)
-
-            // 1. Check zero-latency deterministic fast path first (works even before LLM roundtrip)
-            if let fastDecision = AIGitAgentService.deterministicFastDecision(
-                for: source,
-                repoName: repoName,
-                currentBranch: branch,
-                remotes: remotes,
-                capabilities: caps
-            ) {
-                let guarded = AIGitAgentService.enforceSafetyGuardrails(fastDecision)
-                await self.applyAIDecision(guarded, to: &session, isFromErrorTrigger: Self.isErrorSource(source))
-                return
-            }
-
-            // 2. Otherwise consult configured LLM
-            guard self.aiConfig.isReadyForRequest else {
-                self.showAISettingsSheet = true
-                self.statusBanner = "请先配置 AI 接口参数"
-                session.status = .failed
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "尚未配置 AI 接口参数（Base URL / Model / API Key），请在设置完成后重试，或在下方继续提问。"
-                ))
-                await self.persistAISession(session, makeActiveIfVisible: true)
-                return
-            }
-
-            self.statusBanner = "✨ AI 正在诊断并处理..."
-            let existingConfigs = self.runConfigurationsByRepo[repoPath] ?? []
-            let attachProjectContext = Self.shouldAttachProjectContext(for: userPromptText, source: source)
-            let projectContext = attachProjectContext && !repo.isRemote
-                ? ProjectContextCollector.collect(at: repoPath, existingConfigs: existingConfigs)
-                : nil
-            do {
-                let decision = try await self.aiAgentService.evaluateSessionTurn(
-                    session: session,
-                    latestSnapshot: snapshot,
-                    capabilities: caps,
-                    config: self.aiConfig,
-                    projectContext: projectContext,
-                    existingRunConfigs: existingConfigs
-                )
-                try Task.checkCancellation()
-                await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: Self.isErrorSource(source))
-            } catch is CancellationError {
-                self.statusBanner = "已取消 AI 处理"
-            } catch {
-                self.statusBanner = nil
-                session.status = .failed
-                session.updatedAt = Date()
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "AI 请求失败：\(error.localizedDescription)"
-                ))
-                await self.persistAISession(session, makeActiveIfVisible: true)
-                self.activeAISession = session
-                self.setAIDrawerVisible(true)
-            }
-        }
-    }
-
-    /// Sends a follow-up message in the currently open AI session, carrying full prior conversation + latest Git state.
-    func sendFollowUpAIMessage(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isAISessionOperating else { return }
-
-        if !aiConfig.isReadyForRequest {
-            showAISettingsSheet = true
-            statusBanner = "请先配置 AI 接口参数"
-            return
-        }
-
-        isAISessionOperating = true
-        aiSessionTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                self.isAISessionOperating = false
-                self.aiSessionTask = nil
-            }
-
-            if self.activeAISession == nil {
-                await self.startNewAIChatSession()
-            }
-            guard var session = self.activeAISession else { return }
-
-            if session.messages.isEmpty && session.source == .manualChat {
-                session.title = String(trimmed.prefix(28))
-            }
-            session.messages.append(AISessionMessage(role: .user, content: trimmed))
-            session.status = .running
-            session.updatedAt = Date()
-            await self.persistAISession(session, makeActiveIfVisible: true)
-
-            let latestSnapshot = await self.git.collectAIDiagnosticSnapshot(at: session.repoPath)
-            self.ensureRunConfigurationsLoaded(for: session.repoPath)
-            let existingConfigs = self.runConfigurationsByRepo[session.repoPath] ?? []
-            let attachProjectContext = Self.shouldAttachProjectContext(for: trimmed, source: session.source)
-            let projectContext = attachProjectContext && !session.repoPath.hasPrefix("ssh://")
-                ? ProjectContextCollector.collect(at: session.repoPath, existingConfigs: existingConfigs)
-                : nil
-            do {
-                let decision = try await self.aiAgentService.evaluateSessionTurn(
-                    session: session,
-                    latestSnapshot: latestSnapshot,
-                    capabilities: self.hostingCapabilities,
-                    config: self.aiConfig,
-                    projectContext: projectContext,
-                    existingRunConfigs: existingConfigs
-                )
-                try Task.checkCancellation()
-                await self.applyAIDecision(decision, to: &session, isFromErrorTrigger: false)
-            } catch is CancellationError {
-                // Cancelled
-            } catch {
-                session.status = .failed
-                session.updatedAt = Date()
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "AI 回复失败：\(error.localizedDescription)"
-                ))
-                await self.persistAISession(session, makeActiveIfVisible: true)
-            }
-        }
-    }
-
-    /// Executes the single-question option chosen by the user (including inline form inputs like new repo name or remote URL).
-    func submitAIChoiceSelection(
-        sessionID: UUID,
-        messageID: UUID,
-        option: AIChoiceOption,
-        repoNameInput: String = "",
-        visibilityInput: RemoteRepoVisibility = .private,
-        providerInput: RemoteHostingProvider = .github,
-        remoteURLInput: String = "",
-        inlineTokenInput: String = ""
-    ) {
-        guard !isAISessionOperating else { return }
-        isAISessionOperating = true
-
-        aiSessionTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                self.isAISessionOperating = false
-                self.aiSessionTask = nil
-            }
-
-            let loaded: AISessionDetail? = if self.activeAISession?.id == sessionID {
-                self.activeAISession
-            } else {
-                await self.aiSessionStore.loadDetail(id: sessionID)
-            }
-            guard var session = loaded,
-                  let msgIdx = session.messages.firstIndex(where: { $0.id == messageID }) else {
-                return
-            }
-
-            // Build concrete operations from option + user form inputs
-            var operationsToRun: [AIGitOperation] = []
-            switch option.inputKind {
-            case .none:
-                operationsToRun = option.operations
-            case .createRemoteRepo:
-                let finalName = repoNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                operationsToRun = [
-                    .createRemoteAndPush(
-                        provider: providerInput,
-                        repoName: finalName.isEmpty ? session.repoName : finalName,
-                        visibility: visibilityInput,
-                        remoteName: "origin"
-                    )
-                ] + option.operations
-            case let .existingRemoteURL(_, defaultRemoteName):
-                let finalURL = remoteURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !finalURL.isEmpty else {
-                    session.messages.append(AISessionMessage(
-                        role: .assistant,
-                        content: "请先输入有效的远端 Git 仓库地址。"
-                    ))
-                    await self.persistAISession(session, makeActiveIfVisible: true)
-                    return
-                }
-                operationsToRun = [
-                    .setRemoteAndPush(remoteName: defaultRemoteName, remoteURL: finalURL)
-                ] + option.operations
-            }
-
-            session.status = .running
-            session.updatedAt = Date()
-            self.statusBanner = "✨ 正在执行：\(option.title)..."
-            await self.persistAISession(session, makeActiveIfVisible: true)
-
-            let outcome = await self.executeAIOperations(
-                operationsToRun,
-                in: session.repoPath,
-                inlineToken: inlineTokenInput
-            )
-
-            if outcome.allSucceeded {
-                session.messages[msgIdx].choicePrompt?.selectedOptionID = option.id
-                session.messages[msgIdx].choicePrompt?.resolvedSummary = "已执行：\(option.title)"
-                session.messages[msgIdx].executions.append(contentsOf: outcome.records)
-                session.status = .resolved
-                session.updatedAt = Date()
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "已完成「\(option.title)」并刷新仓库状态。"
-                ))
-                // Clear top-bar error if it belonged to this repo, then refresh repo state without wiping the success banner
-                self.clearError()
-                if self.activeRepo?.path == session.repoPath {
-                    await self.refreshActiveRepo(forceReloadLog: true)
-                }
-                self.statusBanner = "✨ AI 已完成：\(option.title)"
-            } else {
-                // Keep option card selectable if user needs to fix token/URL and retry, while logging failure details
-                session.status = .awaitingChoice
-                session.updatedAt = Date()
-                let errDetail = outcome.failureMessage ?? "执行未成功"
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "执行「\(option.title)」时遇到问题：\(errDetail)\n你可以修正参数后重试，或直接在下方继续对话。",
-                    executions: outcome.records
-                ))
-                self.statusBanner = nil
-            }
-
-            await self.persistAISession(session, makeActiveIfVisible: true)
-        }
-    }
-
-    // MARK: - Internal AI Execution Helpers
-
-    private static func isErrorSource(_ source: AIActionSource) -> Bool {
-        if case .commandError = source { return true }
-        return false
-    }
-
-    private static func composeInitialUserMessage(for source: AIActionSource, customInstruction: String?) -> String {
-        let extra = customInstruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let suffix = extra.isEmpty ? "" : "\n\n补充说明：\(extra)"
-        switch source {
-        case let .commandError(title, detail):
-            return "Git 操作报错（\(title)），请直接帮我解决；若有多种处理路径请给我选项确认一次：\n\(detail)\(suffix)"
-        case .manualChat:
-            return extra.isEmpty ? "你好，请帮我看看当前 Git 仓库状态。" : extra
-        case let .conflictFile(path):
-            return "文件 `\(path)` 存在 Git 冲突，请帮我分析并处理。\(suffix)"
-        case let .branchAction(branch):
-            return "请帮我处理分支 `\(branch)` 的同步或变基操作。\(suffix)"
-        case let .commitEntry(hash, subject):
-            return "请针对提交 `\(String(hash.prefix(8)))`（\(subject)）协助处理。\(suffix)"
-        case let .diffHunk(path, summary):
-            return "请针对文件 `\(path)` 的变更块 `\(summary)` 协助处理。\(suffix)"
-        case .runConfigDiscovery:
-            return extra.isEmpty
-                ? "请扫描当前项目结构与构建文件，为我推荐 2–4 个最常用的开发/构建/重启运行配置，并输出 runConfigProposal 卡片。"
-                : extra
-        case .runConfigFreeze:
-            return extra.isEmpty
-                ? "请从以下终端记录中去噪并提炼可复用的运行配置步骤，输出 runConfigProposal 卡片。"
-                : extra
-        case let .runConfigDiagnose(configName):
-            return extra.isEmpty
-                ? "运行配置「\(configName)」执行失败，请诊断原因并输出可直接应用的修复提案（action: update）。"
-                : extra
-        }
-    }
-
-    private static func shouldAttachProjectContext(for message: String, source: AIActionSource) -> Bool {
-        switch source {
-        case .runConfigDiscovery, .runConfigFreeze, .runConfigDiagnose:
-            return true
-        default:
-            break
-        }
-        let lower = message.lowercased()
-        let keywords = [
-            "运行配置", "run config", "runconfig", "workflow", "工作流", "流水线",
-            "固化", "freeze", "端口", "port", "重启", "restart", "启动", "构建",
-            "编译", "部署", "deploy", "扫描项目", "服务", "service", "dev server",
-            "oneshot", "触发器", "watch"
-        ]
-        return keywords.contains { lower.contains($0) }
-    }
-
-    // MARK: - AI Run Configuration Entrypoints & Proposal Actions
-
-    func discoverRunConfigurationsWithAI() {
-        guard activeRepo != nil else { return }
-        setAIDrawerVisible(true)
-        let prompt = "请扫描当前项目的目录结构和构建配置文件（package.json / Package.swift / Makefile / go.mod / Cargo.toml / Dockerfile / README 等），推荐 2–4 个最常用的开发/构建/重启运行配置（区分 oneshot 与 service，并尽量填写目标端口与合理步骤），输出 `propose_run_configs` JSON 提案供我预览确认。"
-        triggerAIAction(.runConfigDiscovery, customUserInstruction: prompt)
+        let existingNames = (runConfigurationsByRepo[repo.path] ?? []).map(\.displayName)
+        let prompt = AgentPromptBuilder.buildRunConfigDiscoveryPrompt(
+            repoPath: repo.path,
+            existingConfigNames: existingNames
+        )
+        launchInteractiveAgentOrCopy(
+            prompt: prompt,
+            title: "Agent · 扫描运行配置",
+            copyFallbackBanner: "已复制运行配置扫描 Prompt（请粘贴给 Agent）"
+        )
     }
 
     func freezeTerminalToRunConfig(tab: TerminalTab) {
         guard activeRepo != nil else { return }
         let output = terminalManager.recentTerminalOutput(for: tab, maxLines: 140, maxChars: 7500)
-        setAIDrawerVisible(true)
-        let snippet = output.isEmpty ? "（当前终端缓冲区为空，请根据刚才对话中的命令或项目结构整理）" : output
-        let instruction = """
-        请从下面这段近期终端输出中提炼并固化一条可复用的运行配置：
-        - 剔除 `ls`、`pwd`、`cd` 试探和失败重试等噪音命令
-        - 合并整理为清晰的多步骤流程，必要时提取 `${PORT}`、`${WORKSPACE_ROOT}`、`${BRANCH}` 等变量
-        - 判断任务模式（`oneshot` 或 `service`）以及是否需要声明目标端口与重启策略
-        - 使用 `propose_run_configs` 输出提案卡片供我确认
-
-        [终端输出摘录]
-        \(snippet)
-        """
-        triggerAIAction(.runConfigFreeze, customUserInstruction: instruction)
+        let prompt = AgentPromptBuilder.buildFreezeTerminalPrompt(terminalOutput: output)
+        launchInteractiveAgentOrCopy(
+            prompt: prompt,
+            title: "Agent · 固化运行配置",
+            copyFallbackBanner: "已复制固化运行配置 Prompt（请粘贴给 Agent）"
+        )
     }
 
     func diagnoseFailedRunTab(_ tab: TerminalTab) {
-        guard let repo = activeRepo else { return }
-        ensureRunConfigurationsLoaded(for: repo.path)
-        let configName = tab.title
-        let matchedConfig = tab.runConfigID.flatMap { id in
-            activeRunConfigurations.first(where: { $0.id == id })
-        }
-        let stepDetails = tab.stepStates.map { step -> String in
-            let stateText: String
-            switch step.status {
-            case .pending: stateText = "pending"
-            case .running: stateText = "running"
-            case .succeeded(let ms): stateText = "ok (\(ms)ms)"
-            case .failed(let code, let ms): stateText = "FAILED exit=\(code) (\(ms)ms)"
-            case .skipped: stateText = "skipped"
-            }
-            return "  \(step.stepIndex + 1). \(step.name): \(stateText)"
-        }.joined(separator: "\n")
-
-        let output = terminalManager.recentTerminalOutput(for: tab, maxLines: 120, maxChars: 6500)
-        let targetIDHint = matchedConfig.map { "targetConfigID: \"\($0.id.uuidString)\"" } ?? "请按配置名匹配"
-        setAIDrawerVisible(true)
-        let instruction = """
-        运行配置「\(configName)」执行失败（exit code: \(tab.exitCode.map(String.init) ?? "unknown")，\(targetIDHint)）。
-        请结合项目上下文、步骤状态与终端错误日志诊断根因，并使用 `propose_run_configs`（`action: "update"`）输出可直接应用的配置修复提案：
-
-        [步骤状态]
-        \(stepDetails.isEmpty ? "（单步执行）" : stepDetails)
-
-        [终端错误日志]
-        \(output.isEmpty ? "（无可用终端输出）" : output)
-        """
-        triggerAIAction(.runConfigDiagnose(configName: configName), customUserInstruction: instruction)
+        guard activeRepo != nil else { return }
+        let output = terminalManager.recentTerminalOutput(for: tab, maxLines: 140, maxChars: 7500)
+        let prompt = AgentPromptBuilder.buildDiagnoseRunFailurePrompt(
+            configName: tab.title,
+            exitCode: tab.exitCode,
+            terminalOutput: output
+        )
+        launchInteractiveAgentOrCopy(
+            prompt: prompt,
+            title: "Agent · 诊断运行失败",
+            copyFallbackBanner: "已复制运行失败诊断 Prompt（请粘贴给 Agent）"
+        )
     }
 
-    func applyProposedRunConfiguration(
-        sessionID: UUID,
-        messageID: UUID,
-        itemID: UUID,
-        runImmediately: Bool
+    func launchInteractiveAgentOrCopy(
+        prompt: String,
+        title: String,
+        copyFallbackBanner: String
     ) {
         guard let repo = activeRepo else { return }
-        guard var session = activeAISession, session.id == sessionID,
-              let msgIdx = session.messages.firstIndex(where: { $0.id == messageID }),
-              var proposal = session.messages[msgIdx].runConfigProposal,
-              let itemIdx = proposal.items.firstIndex(where: { $0.id == itemID }) else {
+        if repo.isRemote {
+            copyTextToPasteboard(prompt)
+            statusBanner = "SSH 仓库暂不支持直接启动本地交互式 Agent，\(copyFallbackBanner)"
             return
         }
-
-        let item = proposal.items[itemIdx]
-        var configToSave = item.configuration
-        configToSave.source = .ai
-        ensureRunConfigurationsLoaded(for: repo.path)
-        var list = runConfigurationsByRepo[repo.path] ?? []
-
-        if item.action == .update,
-           let targetID = item.targetConfigID ?? list.first(where: {
-               $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(configToSave.name.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
-           })?.id,
-           let existingIdx = list.firstIndex(where: { $0.id == targetID }) {
-            let preservedLocal = list[existingIdx].isLocalOverride
-            let preservedLocalOnly = list[existingIdx].isLocalOnly
-            configToSave = RunConfiguration(
-                id: targetID,
-                name: configToSave.name,
-                description: configToSave.description,
-                mode: configToSave.mode,
-                steps: configToSave.steps,
-                workingDirectory: configToSave.workingDirectory,
-                environmentVariables: configToSave.environmentVariables,
-                lifecycle: configToSave.lifecycle,
-                triggers: configToSave.triggers,
-                source: .ai,
-                isLocalOverride: preservedLocal,
-                isLocalOnly: preservedLocalOnly
+        guard agentConfig.isInteractiveConfigured else {
+            copyTextToPasteboard(prompt)
+            statusBanner = "\(copyFallbackBanner)（可在设置 → Agent 集成中配置）"
+            return
+        }
+        do {
+            let cmd = try AgentBridge.buildInteractiveShellCommand(prompt: prompt, config: agentConfig)
+            showTerminalOverlay = true
+            terminalManager.launchAgentTab(
+                for: activeTerminalRepoKey,
+                workingDirectory: repo.path,
+                title: title,
+                shellCommand: cmd,
+                fontSize: editorFontSize
             )
-            list[existingIdx] = configToSave
-        } else if let sameIDIdx = list.firstIndex(where: { $0.id == configToSave.id }) {
-            list[sameIDIdx] = configToSave
-        } else {
-            list.append(configToSave)
-        }
-
-        saveRunConfigurations(list, selectedID: configToSave.id, for: repo.path)
-
-        proposal.items[itemIdx].appliedAt = Date()
-        session.messages[msgIdx].runConfigProposal = proposal
-        let allApplied = proposal.items.allSatisfy { $0.appliedAt != nil }
-        if allApplied {
-            session.status = .resolved
-        }
-        session.updatedAt = Date()
-        activeAISession = session
-        Task { await self.persistAISession(session, makeActiveIfVisible: true) }
-
-        if runImmediately {
-            statusBanner = "已保存并启动「\(configToSave.displayName)」"
-            runConfiguration(configToSave)
-        } else {
-            statusBanner = item.action == .update
-                ? "已更新运行配置「\(configToSave.displayName)」"
-                : "已添加运行配置「\(configToSave.displayName)」"
+            statusBanner = "已在终端中启动「\(title)」"
+        } catch {
+            copyTextToPasteboard(prompt)
+            statusBanner = "启动 Agent 终端失败，已改为复制 Prompt：\(error.localizedDescription)"
         }
     }
 
-    func applyAllProposedRunConfigurations(sessionID: UUID, messageID: UUID) {
-        guard let session = activeAISession, session.id == sessionID,
-              let proposal = session.messages.first(where: { $0.id == messageID })?.runConfigProposal else {
-            return
-        }
-        var appliedCount = 0
-        for item in proposal.items where item.appliedAt == nil {
-            applyProposedRunConfiguration(
-                sessionID: sessionID,
-                messageID: messageID,
-                itemID: item.id,
-                runImmediately: false
-            )
-            appliedCount += 1
-        }
-        if appliedCount > 0 {
-            statusBanner = "已批量应用 \(appliedCount) 个运行配置"
-        }
-    }
-
-    func editProposedRunConfiguration(sessionID: UUID, messageID: UUID, itemID: UUID) {
-        applyProposedRunConfiguration(
-            sessionID: sessionID,
-            messageID: messageID,
-            itemID: itemID,
-            runImmediately: false
-        )
-        showRunConfigEditorSheet = true
+    private func copyTextToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     // MARK: - Lightweight Run Configuration Triggers
@@ -4541,190 +4104,6 @@ final class AppState {
                     : "分支已切换，可运行「\(config.displayName)」"
             }
             break
-        }
-    }
-
-    private func applyAIDecision(
-        _ decision: AIDecisionResult,
-        to session: inout AISessionDetail,
-        isFromErrorTrigger: Bool
-    ) async {
-        switch decision {
-        case let .autoExecute(explanation, operations):
-            self.statusBanner = "✨ AI 正在直接执行修复..."
-            let outcome = await executeAIOperations(operations, in: session.repoPath, inlineToken: nil)
-            session.updatedAt = Date()
-
-            if outcome.allSucceeded {
-                session.status = .resolved
-                let cmdSummary = operations.map(\.displayCommandPreview).joined(separator: " && ")
-                let content = explanation.isEmpty
-                    ? "已自动执行修复：`\(cmdSummary)`"
-                    : "\(explanation)\n\n已自动完成执行。"
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: content,
-                    executions: outcome.records
-                ))
-                await persistAISession(session, makeActiveIfVisible: showAIDrawer)
-
-                if isFromErrorTrigger {
-                    clearError()
-                }
-                if activeRepo?.path == session.repoPath {
-                    await refreshActiveRepo(forceReloadLog: true)
-                }
-                let conciseCmd = operations.first?.displayCommandPreview ?? "修复完成"
-                self.statusBanner = "✨ AI 已解决（\(conciseCmd)）"
-            } else {
-                session.status = .failed
-                let errText = outcome.failureMessage ?? "命令返回非零状态码"
-                session.messages.append(AISessionMessage(
-                    role: .assistant,
-                    content: "\(explanation)\n\n自动执行遇到错误：\(errText)\n你可以在下方继续追问或调整方案。",
-                    executions: outcome.records
-                ))
-                await persistAISession(session, makeActiveIfVisible: true)
-                self.activeAISession = session
-                self.setAIDrawerVisible(true)
-                self.statusBanner = nil
-            }
-
-        case let .askOnce(explanation, prompt):
-            session.status = .awaitingChoice
-            session.updatedAt = Date()
-            session.messages.append(AISessionMessage(
-                role: .assistant,
-                content: explanation,
-                choicePrompt: prompt
-            ))
-            await persistAISession(session, makeActiveIfVisible: true)
-            self.activeAISession = session
-            self.setAIDrawerVisible(true)
-            self.statusBanner = "✨ 请在右侧 AI 面板确认处理选项"
-
-        case let .proposeRunConfigs(explanation, proposal):
-            session.status = .awaitingChoice
-            session.updatedAt = Date()
-            session.messages.append(AISessionMessage(
-                role: .assistant,
-                content: explanation,
-                runConfigProposal: proposal
-            ))
-            await persistAISession(session, makeActiveIfVisible: true)
-            self.activeAISession = session
-            self.setAIDrawerVisible(true)
-            self.statusBanner = "✨ 已生成 \(proposal.items.count) 个运行配置提案，请在 AI 助手中确认"
-
-        case let .messageOnly(reply):
-            session.status = .chat
-            session.updatedAt = Date()
-            session.messages.append(AISessionMessage(
-                role: .assistant,
-                content: reply
-            ))
-            await persistAISession(session, makeActiveIfVisible: true)
-            self.activeAISession = session
-            self.setAIDrawerVisible(true)
-            self.statusBanner = nil
-        }
-    }
-
-    private func executeAIOperations(
-        _ operations: [AIGitOperation],
-        in repoPath: String,
-        inlineToken: String?
-    ) async -> (allSucceeded: Bool, records: [AICommandExecutionRecord], failureMessage: String?) {
-        var allRecords: [AICommandExecutionRecord] = []
-        let runner: GitRunner
-        if let repo = activeRepo, repo.path == repoPath {
-            runner = gitRunner(for: repo)
-        } else if let matched = repos.first(where: { $0.path == repoPath }) {
-            runner = gitRunner(for: matched)
-        } else {
-            runner = git
-        }
-
-        for op in operations {
-            do {
-                switch op {
-                case let .git(arguments):
-                    let rec = try await runner.executeRawCommand(at: repoPath, arguments: arguments)
-                    allRecords.append(rec)
-                    if !rec.succeeded {
-                        return (false, allRecords, rec.output)
-                    }
-
-                case let .createRemoteAndPush(provider, repoName, visibility, remoteName):
-                    let recs = try await remoteHostingService.createRemoteRepositoryAndPush(
-                        in: repoPath,
-                        provider: provider,
-                        repoName: repoName,
-                        visibility: visibility,
-                        remoteName: remoteName,
-                        inlineToken: inlineToken,
-                        config: aiConfig,
-                        git: runner
-                    )
-                    allRecords.append(contentsOf: recs)
-                    // If user typed an inline token that succeeded, optionally persist it into memory/defaults for convenience
-                    let trimmedInline = inlineToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if !trimmedInline.isEmpty {
-                        var updatedConfig = aiConfig
-                        switch provider {
-                        case .github where updatedConfig.githubToken.isEmpty:
-                            updatedConfig.githubToken = trimmedInline
-                            saveAIConfig(updatedConfig)
-                        case .gitlab where updatedConfig.gitlabToken.isEmpty:
-                            updatedConfig.gitlabToken = trimmedInline
-                            saveAIConfig(updatedConfig)
-                        default:
-                            break
-                        }
-                    }
-
-                case let .setRemoteAndPush(remoteName, remoteURL):
-                    try await runner.upsertRemote(at: repoPath, name: remoteName, url: remoteURL)
-                    allRecords.append(AICommandExecutionRecord(
-                        commandDisplay: "git remote add/set-url \(remoteName) \(remoteURL)",
-                        exitCode: 0,
-                        output: "已关联远端 \(remoteName) -> \(remoteURL)",
-                        succeeded: true
-                    ))
-                    let branch = await runner.currentBranch(at: repoPath)
-                    let hasCommit = await runner.headHash(at: repoPath) != nil
-                    if hasCommit && branch != "unborn" && !branch.hasPrefix("HEAD (") {
-                        let pushRec = try await runner.executeRawCommand(
-                            at: repoPath,
-                            arguments: ["push", "-u", remoteName, branch]
-                        )
-                        allRecords.append(pushRec)
-                        if !pushRec.succeeded {
-                            return (false, allRecords, pushRec.output)
-                        }
-                    }
-                }
-            } catch {
-                let errDesc = error.localizedDescription
-                allRecords.append(AICommandExecutionRecord(
-                    commandDisplay: op.displayCommandPreview,
-                    exitCode: 1,
-                    output: errDesc,
-                    succeeded: false
-                ))
-                return (false, allRecords, errDesc)
-            }
-        }
-
-        return (true, allRecords, nil)
-    }
-
-    private func persistAISession(_ session: AISessionDetail, makeActiveIfVisible: Bool) async {
-        if let summaries = try? await aiSessionStore.saveSession(session) {
-            aiSessionSummaries = summaries
-        }
-        if makeActiveIfVisible || activeAISession?.id == session.id {
-            activeAISession = session
         }
     }
 }

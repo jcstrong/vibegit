@@ -1,27 +1,31 @@
 import SwiftUI
 
-enum AIGitButtonStyleKind: Sendable {
+enum AgentActionButtonStyleKind: Sendable {
     case standard
     case errorAction
     case subtle
 }
 
-/// Reusable AI trigger button designed to be dropped into any Git surface across VibeGit
-/// (error banners, commit composer, branch popovers, conflict files, commit log rows, diff hunks).
-struct AIGitButton: View {
+/// Reusable Agent action trigger button for Git surfaces across VibeGit
+/// (commit composer, conflict banner, error banner, error detail sheet).
+struct AgentActionButton: View {
     let title: String
     let systemImage: String
     let isRunning: Bool
-    let style: AIGitButtonStyleKind
+    let style: AgentActionButtonStyleKind
     let helpText: String
+    var onCopyPrompt: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
     let action: () -> Void
 
     init(
-        title: String = "AI",
-        systemImage: String = AIPromptOperation.gitAgent.systemImage,
+        title: String = "Agent",
+        systemImage: String = "sparkles",
         isRunning: Bool = false,
-        style: AIGitButtonStyleKind = .standard,
-        helpText: String = "使用 AI 自动处理",
+        style: AgentActionButtonStyleKind = .standard,
+        helpText: String = "交给本地 Agent 处理",
+        onCopyPrompt: (() -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) {
         self.title = title
@@ -29,29 +33,33 @@ struct AIGitButton: View {
         self.isRunning = isRunning
         self.style = style
         self.helpText = helpText
+        self.onCopyPrompt = onCopyPrompt
+        self.onOpenSettings = onOpenSettings
         self.action = action
     }
 
-    /// Convenience initializer bound directly to `AppState.triggerAIAction(_:)`.
-    init(
-        source: AIActionSource,
-        appState: AppState,
-        title: String = "AI",
-        systemImage: String = AIPromptOperation.gitAgent.systemImage,
-        style: AIGitButtonStyleKind = .standard,
-        helpText: String? = nil
-    ) {
-        self.title = title
-        self.systemImage = systemImage
-        self.isRunning = appState.isAISessionOperating
-        self.style = style
-        self.helpText = helpText ?? "使用 AI 处理\(source.badgeTitle)"
-        self.action = {
-            appState.triggerAIAction(source)
-        }
+    var body: some View {
+        baseButton
+            .contextMenu {
+                if let onCopyPrompt {
+                    Button {
+                        onCopyPrompt()
+                    } label: {
+                        Label("复制 Prompt", systemImage: "doc.on.doc")
+                    }
+                }
+                if let onOpenSettings {
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Label("Agent 集成设置...", systemImage: "gearshape")
+                    }
+                }
+            }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private var baseButton: some View {
         switch style {
         case .standard:
             Button(action: action) {
@@ -60,7 +68,7 @@ struct AIGitButton: View {
             .font(XcodeTheme.toolbarControl)
             .controlSize(.small)
             .buttonStyle(.bordered)
-            .help(isRunning ? "点击取消当前 AI 任务" : helpText)
+            .help(isRunning ? "点击取消当前任务" : helpText)
 
         case .errorAction:
             Button(action: action) {
@@ -90,7 +98,7 @@ struct AIGitButton: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(.plain)
-            .help(isRunning ? "点击取消正在执行的 AI 修复" : helpText)
+            .help(isRunning ? "点击取消正在执行的任务" : helpText)
 
         case .subtle:
             Button(action: action) {
@@ -100,7 +108,7 @@ struct AIGitButton: View {
             .controlSize(.mini)
             .buttonStyle(.borderless)
             .foregroundStyle(Color.accentColor)
-            .help(isRunning ? "点击取消当前 AI 任务" : helpText)
+            .help(isRunning ? "点击取消当前任务" : helpText)
         }
     }
 

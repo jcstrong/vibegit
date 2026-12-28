@@ -428,7 +428,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case closeActivePanel = "view.closeActivePanel"
     case toggleGitLog = "view.toggleGitLog"
     case toggleTerminal = "view.toggleTerminal"
-    case toggleAIDrawer = "view.toggleAIDrawer"
     case increaseFontSize = "view.increaseFontSize"
     case decreaseFontSize = "view.decreaseFontSize"
     case resetFontSize = "view.resetFontSize"
@@ -461,7 +460,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .rollbackFile: return "回滚当前文件更改 (Rollback)"
         case .refresh: return "刷新当前仓库"
         case .toggleAmend: return "切换 Amend 模式"
-        case .generateCommitMessage: return "AI 生成提交信息"
+        case .generateCommitMessage: return "生成提交信息"
         case .findInFile: return "文件内搜索 (Find)"
         case .saveDiff: return "保存当前编辑器修改"
         case .nextHunk: return "下一个差异块"
@@ -474,7 +473,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .closeActivePanel: return "关闭当前标签页 / 面板"
         case .toggleGitLog: return "显示/隐藏 Git 日志"
         case .toggleTerminal: return "显示/隐藏底部终端"
-        case .toggleAIDrawer: return "显示/隐藏右侧 AI 助手侧边栏"
         case .increaseFontSize: return "放大代码字号"
         case .decreaseFontSize: return "缩小代码字号"
         case .resetFontSize: return "重置代码字号"
@@ -494,7 +492,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return .git
         case .findInFile, .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder:
             return .diff
-        case .closeActivePanel, .toggleGitLog, .toggleTerminal, .toggleAIDrawer, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
+        case .closeActivePanel, .toggleGitLog, .toggleTerminal, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
             return .view
         case .runSelected, .stopSelected, .editRunConfigurations, .newTerminalTab:
             return .runAndTerminal
@@ -533,7 +531,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .closeActivePanel: return "xmark.square"
         case .toggleGitLog: return "rectangle.bottomthird.inset.filled"
         case .toggleTerminal: return "terminal"
-        case .toggleAIDrawer: return "sparkles.rectangle.stack"
         case .increaseFontSize: return "plus.magnifyingglass"
         case .decreaseFontSize: return "minus.magnifyingglass"
         case .resetFontSize: return "textformat.size"
@@ -607,8 +604,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(key: .j, modifiers: [.command])
         case .toggleTerminal:
             return KeyShortcut(key: .grave, modifiers: [.control])
-        case .toggleAIDrawer:
-            return KeyShortcut(key: .i, modifiers: [.command, .shift])
         case .increaseFontSize:
             return KeyShortcut(key: .plus, modifiers: [.command])
         case .decreaseFontSize:
@@ -647,7 +642,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .rollbackFile: return "IDEA: Rollback (⌥⌘Z)"
         case .refresh: return "IDEA: Reload / Refresh"
         case .toggleAmend: return "切换修正最近一次提交"
-        case .generateCommitMessage: return "AI 自动生成提交信息"
+        case .generateCommitMessage: return "根据已勾选的变更生成 Git 提交信息"
         case .findInFile: return "VS Code: 文件内搜索 (⌘F)"
         case .saveDiff: return "IDEA: Save All (⌘S)"
         case .nextHunk: return "IDEA: Next Change"
@@ -660,7 +655,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .closeActivePanel: return "关闭当前 Diff、源码标签页或终端窗口（不关闭应用）"
         case .toggleGitLog: return "IDEA: Git Tool Window"
         case .toggleTerminal: return "IDEA: Terminal Tool Window"
-        case .toggleAIDrawer: return "展开/收起 AI Git 助手"
         case .increaseFontSize: return "放大编辑器与 Diff 字号"
         case .decreaseFontSize: return "缩小编辑器与 Diff 字号"
         case .resetFontSize: return "重置编辑器字号"
@@ -691,7 +685,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .rollbackFile: return ["rollback", "revert", "discard", "回滚", "撤销", "丢弃"]
         case .refresh: return ["refresh", "reload", "status", "刷新"]
         case .toggleAmend: return ["amend", "修正", "修改提交"]
-        case .generateCommitMessage: return ["ai", "generate", "commit", "message", "生成", "提交信息"]
+        case .generateCommitMessage: return ["agent", "ai", "generate", "commit", "message", "生成", "提交信息"]
         case .findInFile: return ["find", "search", "file", "in-file", "replace", "文件内搜索", "查找", "替换"]
         case .saveDiff: return ["save", "editor", "保存", "修改"]
         case .nextHunk: return ["next", "hunk", "diff", "change", "下一个", "差异块"]
@@ -704,7 +698,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .closeActivePanel: return ["close", "tab", "panel", "diff", "editor", "terminal", "window", "关闭", "标签页", "面板", "终端", "源码"]
         case .toggleGitLog: return ["git", "log", "panel", "日志", "底栏"]
         case .toggleTerminal: return ["terminal", "shell", "console", "终端", "命令行"]
-        case .toggleAIDrawer: return ["ai", "assistant", "drawer", "sidebar", "助手", "侧边栏"]
         case .increaseFontSize: return ["font", "zoom", "in", "increase", "放大", "字号"]
         case .decreaseFontSize: return ["font", "zoom", "out", "decrease", "缩小", "字号"]
         case .resetFontSize: return ["font", "reset", "字号", "重置"]
@@ -735,9 +728,8 @@ extension View {
 enum AppSettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
     case keymap
-    case aiModel
+    case agent
     case prompts
-    case remoteHosting
 
     var id: String { rawValue }
 
@@ -745,9 +737,8 @@ enum AppSettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .general: return "通用与外观"
         case .keymap: return "快捷键"
-        case .aiModel: return "AI 模型"
+        case .agent: return "Agent 集成"
         case .prompts: return "提示词管理"
-        case .remoteHosting: return "远端建仓"
         }
     }
 
@@ -755,9 +746,8 @@ enum AppSettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .general: return "slider.horizontal.3"
         case .keymap: return "keyboard"
-        case .aiModel: return "cpu"
+        case .agent: return "terminal"
         case .prompts: return "text.bubble"
-        case .remoteHosting: return "icloud.and.arrow.up"
         }
     }
 }

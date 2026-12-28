@@ -194,19 +194,29 @@ struct TopBarView: View {
                     .buttonStyle(.plain)
                     .help("点击查看完整错误输出 (stderr)")
 
-                    AIGitButton(
-                        title: appState.hasMergeConflicts ? "交给 Agent 解决" : "AI 解决",
-                        systemImage: AIPromptOperation.gitAgent.systemImage,
-                        isRunning: appState.isAISessionOperating,
+                    AgentActionButton(
+                        title: appState.hasMergeConflicts ? "交给 Agent 解决" : "交给 Agent 修复",
+                        systemImage: appState.hasMergeConflicts
+                            ? AgentTaskKind.conflictResolution.systemImage
+                            : "sparkles",
+                        isRunning: false,
                         style: .errorAction,
                         helpText: appState.hasMergeConflicts
-                            ? "点击由 AI Agent 解决当前冲突（仅应用更改，不自动提交）"
-                            : "点击由 AI 直接修复该报错（若有多种处理路径会弹出单次选项卡片）"
+                            ? "在终端中调用 Agent 解决当前冲突（仅应用更改，不自动提交）"
+                            : "在终端中调用 Agent 诊断并修复该报错",
+                        onCopyPrompt: {
+                            if appState.hasMergeConflicts {
+                                appState.copyConflictResolutionPrompt()
+                            } else {
+                                appState.copyErrorFixPrompt()
+                            }
+                        },
+                        onOpenSettings: { appState.openSettings(tab: .agent) }
                     ) {
                         if appState.hasMergeConflicts {
-                            appState.resolveConflictsWithAI()
+                            appState.resolveConflictsWithAgent()
                         } else {
-                            appState.resolveCurrentErrorWithAI()
+                            appState.fixCurrentErrorWithAgent()
                         }
                     }
                 }
@@ -730,14 +740,20 @@ private struct ErrorDetailSheet: View {
                     .font(.headline)
                     .foregroundStyle(.red)
                 Spacer()
-                AIGitButton(
-                    title: "AI 直接解决",
-                    systemImage: AIPromptOperation.gitAgent.systemImage,
-                    isRunning: appState.isAISessionOperating,
+                AgentActionButton(
+                    title: "交给 Agent 修复",
+                    systemImage: "sparkles",
+                    isRunning: false,
                     style: .errorAction,
-                    helpText: "直接交由右侧 AI 助手自动修复或给出选项卡片"
+                    helpText: "在终端中启动 Agent 协助诊断并修复该报错",
+                    onCopyPrompt: { appState.copyErrorFixPrompt() },
+                    onOpenSettings: {
+                        onDismiss()
+                        appState.openSettings(tab: .agent)
+                    }
                 ) {
-                    appState.resolveCurrentErrorWithAI()
+                    onDismiss()
+                    appState.fixCurrentErrorWithAgent()
                 }
 
                 Button {
@@ -750,13 +766,13 @@ private struct ErrorDetailSheet: View {
                             Text("取消")
                         }
                     } else {
-                        Label("仅分析原因", systemImage: AIPromptOperation.errorAnalysis.systemImage)
+                        Label("解释报错", systemImage: AgentTaskKind.errorAnalysis.systemImage)
                     }
                 }
                 .font(XcodeTheme.toolbarControl)
                 .controlSize(.small)
                 .buttonStyle(.bordered)
-                .help(appState.isAnalyzingError ? "点击取消分析" : "仅生成文本原因分析，不执行任何命令")
+                .help(appState.isAnalyzingError ? "点击取消分析" : "先尝试离线规则诊断，未命中则调用 Agent CLI 生成报错解释")
             }
 
             ScrollView {
@@ -775,7 +791,7 @@ private struct ErrorDetailSheet: View {
 
             if appState.isAnalyzingError || appState.errorAnalysisResult != nil || appState.errorAnalysisFailure != nil {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("AI 分析", systemImage: AIPromptOperation.errorAnalysis.systemImage)
+                    Label("报错解释", systemImage: AgentTaskKind.errorAnalysis.systemImage)
                         .font(XcodeTheme.toolbarControl)
                         .foregroundStyle(.secondary)
 

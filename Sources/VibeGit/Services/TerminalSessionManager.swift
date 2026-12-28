@@ -263,6 +263,54 @@ final class TerminalSessionManager {
     }
 
     @discardableResult
+    func launchAgentTab(
+        for repoKey: String,
+        workingDirectory: String,
+        title: String,
+        shellCommand: String,
+        fontSize: CGFloat
+    ) -> TerminalTab {
+        let shellPath = resolveLoginShell()
+        let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
+        let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
+        let terminalView = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 240))
+        terminalView.changeScrollback(Self.maxScrollbackLines)
+        applyAppearance(to: terminalView, isDark: isDark, fontSize: fontSize)
+
+        let tab = TerminalTab(
+            repoKey: repoKey,
+            workingDirectory: workingDirectory,
+            pane: .overlay,
+            title: title,
+            terminalView: terminalView
+        )
+        let proxy = TerminalTabDelegateProxy(tab: tab, manager: self)
+        tab.delegateProxy = proxy
+        terminalView.processDelegate = proxy
+
+        var repoTabs = tabsByRepo[repoKey] ?? []
+        repoTabs.append(tab)
+        tabsByRepo[repoKey] = repoTabs
+        selectedTabIDByRepo[repoKey] = tab.id
+        selectedOverlayTabIDByRepo[repoKey] = tab.id
+        focusRequestToken += 1
+
+        let env = buildEnvironment()
+        let validDirectory = resolveWorkingDirectory(workingDirectory)
+        let quotedShell = AgentBridge.shellSingleQuoted(shellPath)
+        let wrappedCommand = "\(shellCommand); exec \(quotedShell) -l"
+        terminalView.startProcess(
+            executable: shellPath,
+            args: ["-l", "-c", wrappedCommand],
+            environment: env,
+            execName: nil,
+            currentDirectory: validDirectory
+        )
+
+        return tab
+    }
+
+    @discardableResult
     func runConfiguration(
         _ config: RunConfiguration,
         repoPath: String,

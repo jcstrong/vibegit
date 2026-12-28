@@ -98,7 +98,6 @@ struct VibeGitApp: App {
             CommandMenu("视图") {
                 shortcutMenuButton(.toggleGitLog, shortcuts: shortcuts)
                 shortcutMenuButton(.toggleTerminal, shortcuts: shortcuts)
-                shortcutMenuButton(.toggleAIDrawer, shortcuts: shortcuts)
 
                 Divider()
 

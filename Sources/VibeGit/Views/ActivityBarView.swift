@@ -42,17 +42,6 @@ struct ActivityBarView: View {
                 appState.toggleTerminalOverlay()
             }
 
-            // 5. AI Git 助手
-            ActivityIconButton(
-                systemImage: AIPromptOperation.gitAgent.systemImage,
-                isActive: appState.activeSidebarTab == .ai,
-                isLoading: appState.isAISessionOperating,
-                statusDotColor: appState.pendingChoiceSessionCount > 0 ? .orange : nil,
-                tooltip: appState.shortcutManager.tooltip("AI Git 助手", for: .toggleAIDrawer)
-            ) {
-                appState.selectSidebarTab(.ai)
-            }
-
             Spacer()
 
             // 底部: 运行配置
@@ -68,8 +57,8 @@ struct ActivityBarView: View {
             // 底部: 设置
             ActivityIconButton(
                 systemImage: "gearshape",
-                isActive: appState.showAISettingsSheet,
-                tooltip: appState.shortcutManager.tooltip("设置（快捷键、外部编辑器与 AI 配置）", for: .openSettings)
+                isActive: appState.showSettingsSheet,
+                tooltip: appState.shortcutManager.tooltip("设置（快捷键、外部编辑器与 Agent 集成）", for: .openSettings)
             ) {
                 appState.openSettings(tab: .general)
             }

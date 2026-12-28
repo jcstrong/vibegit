@@ -107,12 +107,14 @@ struct RunSidebarPanelView: View {
     private func runConfigCard(_ config: RunConfiguration) -> some View {
         let isRunning = appState.isRunConfigurationRunning(config.id)
         let isSelected = appState.selectedRunConfiguration?.id == config.id
+        let tab = appState.runTab(for: config.id)
+        let stepCount = config.effectiveSteps.count
 
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 if isRunning {
                     Circle()
-                        .fill(Color.green)
+                        .fill(tab?.portStatus == .starting ? Color.orange : Color.green)
                         .frame(width: 7, height: 7)
                 }
 
@@ -122,14 +124,22 @@ struct RunSidebarPanelView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
 
+                if config.mode == .service {
+                    metaBadge("服务", color: .blue)
+                }
+
+                if let port = config.targetPort {
+                    metaBadge(":\(port)", color: isRunning ? .green : .secondary, mono: true)
+                }
+
+                if stepCount > 1 {
+                    metaBadge("\(stepCount)步", color: .secondary)
+                }
+
                 if config.source == .detected {
-                    Text("自动")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 0.5)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                    metaBadge("自动", color: .secondary)
+                } else if config.source == .ai {
+                    metaBadge("AI", color: .purple)
                 }
 
                 Spacer(minLength: 4)
@@ -157,7 +167,7 @@ struct RunSidebarPanelView: View {
             }
 
             HStack(spacing: 6) {
-                Text(config.command)
+                Text(config.commandSummary)
                     .font(XcodeTheme.monoBadge)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -185,5 +195,15 @@ struct RunSidebarPanelView: View {
         .onTapGesture {
             appState.selectRunConfiguration(id: config.id)
         }
+    }
+
+    private func metaBadge(_ text: String, color: Color, mono: Bool = false) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .medium, design: mono ? .monospaced : .default))
+            .foregroundStyle(color)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 0.5)
+            .background(color.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 }

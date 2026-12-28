@@ -7,6 +7,7 @@ struct TerminalPanelView: View {
     var pane: TerminalPane = .overlay
     var title: String = "终端"
     var onClose: (() -> Void)? = nil
+    @State private var showStepPopover = false
 
     private var repoKey: String {
         appState.activeTerminalRepoKey
@@ -49,6 +50,33 @@ struct TerminalPanelView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                if pane == .runBottom,
+                   let tab = selectedTab,
+                   tab.isRunTab,
+                   !tab.stepStates.isEmpty,
+                   let summary = tab.stepSummaryText {
+                    Button {
+                        showStepPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            stepSummaryIcon(for: tab)
+                            Text(summary)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(stepSummaryTint(for: tab).opacity(0.14))
+                        .foregroundStyle(stepSummaryTint(for: tab))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看各步骤执行状态与耗时")
+                    .popover(isPresented: $showStepPopover, arrowEdge: .top) {
+                        RunStepsPopoverView(tab: tab)
+                    }
+                }
 
                 Button {
                     appState.createNewTerminalTab(in: pane)
@@ -112,6 +140,131 @@ struct TerminalPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func stepSummaryIcon(for tab: TerminalTab) -> some View {
+        if tab.isRunning {
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.7)
+        } else if tab.exitCode == 0 {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 10))
+        } else {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 10))
+        }
+    }
+
+    private func stepSummaryTint(for tab: TerminalTab) -> SwiftUI.Color {
+        if tab.isRunning {
+            if tab.stepStates.contains(where: {
+                if case .failed = $0.status { return true }
+                return false
+            }) {
+                return .orange
+            }
+            return .accentColor
+        }
+        return tab.exitCode == 0 ? .green : .red
+    }
+}
+
+private struct RunStepsPopoverView: View {
+    let tab: TerminalTab
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("流水线步骤")
+                    .font(XcodeTheme.panelHeader)
+                Spacer()
+                if let port = tab.runConfigPort {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(tab.portStatus == .listening(port: port) ? Color.green : (tab.isRunning ? Color.orange : Color.secondary))
+                            .frame(width: 6, height: 6)
+                        Text(":\(port)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(tab.stepStates) { step in
+                    HStack(spacing: 8) {
+                        stepIcon(step.status)
+                            .frame(width: 14)
+
+                        Text("\(step.stepIndex + 1). \(step.name)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(step.status == .skipped ? .tertiary : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 10)
+
+                        Text(stepDurationText(step.status))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+    }
+
+    @ViewBuilder
+    private func stepIcon(_ status: RunStepStatus) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.75)
+        case .succeeded:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+        case .skipped:
+            Image(systemName: "minus.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func stepDurationText(_ status: RunStepStatus) -> String {
+        switch status {
+        case .pending:
+            return "等待"
+        case .running:
+            return "运行中"
+        case let .succeeded(durationMs):
+            return formatDuration(durationMs)
+        case let .failed(exitCode, durationMs):
+            return "exit \(exitCode) · \(formatDuration(durationMs))"
+        case .skipped:
+            return "跳过"
+        }
+    }
+
+    private func formatDuration(_ ms: Int) -> String {
+        if ms < 1000 {
+            return "\(ms)ms"
+        }
+        return String(format: "%.1fs", Double(ms) / 1000.0)
     }
 }
 

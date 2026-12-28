@@ -215,6 +215,8 @@ struct TopBarView: View {
             WindowDragArea()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            RunConfigurationBarView()
+
             // Optional Performance Probe Metrics (subtle muted monochrome strip so it never steals focus)
             if appState.showPerfMetrics {
                 HStack(spacing: 8) {

@@ -27,8 +27,22 @@ final class TerminalTab: Identifiable {
     var exitCode: Int32?
     let terminalView: LocalProcessTerminalView
 
+    // Multi-step workflow & lifecycle runtime state
+    var runConfigMode: RunTaskMode?
+    var runConfigPort: Int?
+    var stepStates: [RunStepExecutionState] = []
+    var portStatus: RunPortStatus = .idle
+    var startedAt: Date?
+    var finishedAt: Date?
+    var notifyOnComplete: Bool = false
+
     fileprivate var isClosing = false
     fileprivate var delegateProxy: TerminalTabDelegateProxy?
+    fileprivate var stepEventsURL: URL?
+    fileprivate var cleanupURLs: [URL] = []
+    fileprivate var monitorTask: Task<Void, Never>?
+    fileprivate var launchPrepTask: Task<Void, Never>?
+    fileprivate var postStartTask: Task<Void, Never>?
 
     var runConfigID: UUID? {
         if case let .run(configID, _) = kind {
@@ -40,6 +54,31 @@ final class TerminalTab: Identifiable {
     var isRunTab: Bool {
         if case .run = kind { return true }
         return false
+    }
+
+    var stepSummaryText: String? {
+        guard !stepStates.isEmpty else { return nil }
+        let total = stepStates.count
+        if let running = stepStates.first(where: {
+            if case .running = $0.status { return true }
+            return false
+        }) {
+            return "\(running.stepIndex + 1)/\(total) \(running.name)"
+        }
+        if let failed = stepStates.first(where: {
+            if case .failed = $0.status { return true }
+            return false
+        }) {
+            return "失败 \(failed.stepIndex + 1)/\(total)"
+        }
+        let succeededCount = stepStates.filter {
+            if case .succeeded = $0.status { return true }
+            return false
+        }.count
+        if succeededCount == total {
+            return "完成 \(total)/\(total)"
+        }
+        return "\(succeededCount)/\(total)"
     }
 
     init(
@@ -112,6 +151,10 @@ final class TerminalSessionManager {
 
     func tabs(for repoKey: String, pane: TerminalPane) -> [TerminalTab] {
         tabs(for: repoKey).filter { $0.pane == pane }
+    }
+
+    func runTab(for configID: UUID, repoKey: String) -> TerminalTab? {
+        tabs(for: repoKey).first { $0.runConfigID == configID }
     }
 
     func selectedTab(for repoKey: String) -> TerminalTab? {
@@ -224,11 +267,11 @@ final class TerminalSessionManager {
         _ config: RunConfiguration,
         repoPath: String,
         repoKey: String,
+        branch: String = "",
+        repoName: String = "",
         sshHost: SSHHostConfig? = nil,
         fontSize: CGFloat
     ) -> TerminalTab {
-        let shellPath = resolveLoginShell()
-        let shellName = URL(fileURLWithPath: shellPath).lastPathComponent
         let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
         let isDark = XcodeTheme.isDarkAppearance(effectiveAppearance)
 
@@ -236,14 +279,39 @@ final class TerminalSessionManager {
         terminalView.changeScrollback(Self.maxScrollbackLines)
         applyAppearance(to: terminalView, isDark: isDark, fontSize: fontSize)
 
+        let context = RunVariableContext(
+            workspaceRoot: repoPath,
+            repoName: repoName,
+            branch: branch,
+            port: config.targetPort
+        )
+        let mergedEnvMap = RunVariableResolver.mergedEnvironment(
+            base: config.environmentVariables,
+            context: context
+        )
+        let resolvedWD = RunVariableResolver.resolveWorkingDirectory(
+            config.workingDirectory,
+            context: context,
+            env: mergedEnvMap
+        )
+
         let tab = TerminalTab(
             repoKey: repoKey,
-            workingDirectory: config.resolvedWorkingDirectory(repoPath: repoPath),
+            workingDirectory: resolvedWD,
             pane: .runBottom,
             kind: .run(configID: config.id, configName: config.displayName),
             title: config.displayName,
             terminalView: terminalView
         )
+        tab.runConfigMode = config.mode
+        tab.runConfigPort = config.targetPort
+        tab.notifyOnComplete = config.lifecycle?.postStart?.notifyOnComplete ?? false
+        tab.startedAt = Date()
+        tab.portStatus = config.targetPort != nil ? .starting : .idle
+        tab.stepStates = config.effectiveSteps.enumerated().map { idx, step in
+            RunStepExecutionState(id: step.id, stepIndex: idx, name: step.displayName, status: .pending)
+        }
+
         let proxy = TerminalTabDelegateProxy(tab: tab, manager: self)
         tab.delegateProxy = proxy
         terminalView.processDelegate = proxy
@@ -261,40 +329,107 @@ final class TerminalSessionManager {
         selectedRunBottomTabIDByRepo[repoKey] = tab.id
         focusRequestToken += 1
 
-        let env = buildEnvironment(extraVars: config.environmentVariables)
-        let command = config.command.trimmingCharacters(in: .whitespacesAndNewlines)
-
         if let sshHost {
-            let remoteDir = tab.workingDirectory
-            terminalView.feed(text: "\u{1B}[90m$ [SSH:\(sshHost.displayLabel)] \(command)\u{1B}[0m\r\n")
-            var remoteEnv: [String: String] = [:]
-            for item in config.environmentVariables where item.isEnabled {
-                let k = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !k.isEmpty {
-                    remoteEnv[k] = item.value
+            launchRemoteConfiguration(config, on: tab, context: context, mergedEnv: mergedEnvMap, sshHost: sshHost)
+            return tab
+        }
+
+        let needsPortCleanup = config.lifecycle?.restartPolicy == .gracefulPortKill && config.targetPort != nil
+        let processNameTarget = config.lifecycle?.processName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needsProcessCleanup = config.lifecycle?.restartPolicy == .processNameKill && !processNameTarget.isEmpty
+
+        if needsPortCleanup || needsProcessCleanup {
+            let gracefulTimeout = config.lifecycle?.gracefulTimeoutSeconds ?? 3
+            let portToFree = needsPortCleanup ? config.targetPort : nil
+            let procToFree = needsProcessCleanup ? processNameTarget : nil
+
+            let tabID = tab.id
+            let repoKey = tab.repoKey
+            tab.launchPrepTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let portToFree {
+                    await RunPortProcessManager.gracefulStopPort(
+                        portToFree,
+                        timeoutSeconds: gracefulTimeout
+                    ) { [weak self] message in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  let target = self.tabs(for: repoKey).first(where: { $0.id == tabID }),
+                                  !target.isClosing else { return }
+                            target.terminalView.feed(text: "\u{1B}[90m[\(message)]\u{1B}[0m\r\n")
+                        }
+                    }
                 }
+                if let procToFree {
+                    await RunPortProcessManager.gracefulStopProcessName(
+                        procToFree,
+                        timeoutSeconds: gracefulTimeout
+                    ) { [weak self] message in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  let target = self.tabs(for: repoKey).first(where: { $0.id == tabID }),
+                                  !target.isClosing else { return }
+                            target.terminalView.feed(text: "\u{1B}[90m[\(message)]\u{1B}[0m\r\n")
+                        }
+                    }
+                }
+                guard !Task.isCancelled,
+                      let target = self.tabs(for: repoKey).first(where: { $0.id == tabID }),
+                      !target.isClosing else { return }
+                self.launchLocalPreparedConfiguration(
+                    config,
+                    on: target,
+                    context: context,
+                    mergedEnv: mergedEnvMap
+                )
             }
-            let wrapped = SSHTransport.buildRemoteCommand(
-                "cd \(SSHTransport.remotePathExpression(remoteDir)) && \(command)",
-                extraEnv: remoteEnv
+        } else {
+            launchLocalPreparedConfiguration(
+                config,
+                on: tab,
+                context: context,
+                mergedEnv: mergedEnvMap
             )
-            let sshArgs = SSHTransport.baseSSHArguments(for: sshHost, forceTTY: true) + [wrapped]
-            terminalView.startProcess(
-                executable: "/usr/bin/ssh",
-                args: sshArgs,
+        }
+
+        return tab
+    }
+
+    private func launchLocalPreparedConfiguration(
+        _ config: RunConfiguration,
+        on tab: TerminalTab,
+        context: RunVariableContext,
+        mergedEnv: [String: String]
+    ) {
+        let env = buildEnvironment(extraMap: mergedEnv)
+        do {
+            let prepared = try RunWorkflowRunner.prepareLaunch(config: config, context: context)
+            tab.stepEventsURL = prepared.eventsURL
+            tab.cleanupURLs = prepared.cleanupURLs
+
+            let validDirectory = resolveWorkingDirectory(prepared.workingDirectory)
+            tab.terminalView.startProcess(
+                executable: "/bin/zsh",
+                args: [prepared.scriptURL.path],
                 environment: env,
                 execName: nil,
-                currentDirectory: NSHomeDirectory()
+                currentDirectory: validDirectory
             )
-        } else {
+
+            startMonitoring(tab: tab, config: config, context: context, mergedEnv: mergedEnv)
+        } catch {
+            // Fallback: execute single command directly if temp script creation fails
+            let shellPath = resolveLoginShell()
+            let shellName = URL(fileURLWithPath: shellPath).lastPathComponent
+            let command = RunVariableResolver.resolve(
+                config.command.trimmingCharacters(in: .whitespacesAndNewlines),
+                context: context,
+                env: mergedEnv
+            )
             let validDirectory = resolveWorkingDirectory(tab.workingDirectory)
-            terminalView.feed(text: "\u{1B}[90m$ \(command)\u{1B}[0m\r\n")
-
-            let args = shellName == "fish"
-                ? ["-l", "-c", command]
-                : ["-l", "-i", "-c", command]
-
-            terminalView.startProcess(
+            tab.terminalView.feed(text: "\u{1B}[90m$ \(command)\u{1B}[0m\r\n")
+            let args = shellName == "fish" ? ["-l", "-c", command] : ["-l", "-i", "-c", command]
+            tab.terminalView.startProcess(
                 executable: shellPath,
                 args: args,
                 environment: env,
@@ -302,8 +437,192 @@ final class TerminalSessionManager {
                 currentDirectory: validDirectory
             )
         }
+    }
 
-        return tab
+    private func launchRemoteConfiguration(
+        _ config: RunConfiguration,
+        on tab: TerminalTab,
+        context: RunVariableContext,
+        mergedEnv: [String: String],
+        sshHost: SSHHostConfig
+    ) {
+        let env = buildEnvironment(extraMap: mergedEnv)
+        let activeSteps = config.effectiveSteps
+        let joinedCommand = activeSteps.map { step in
+            let stepEnv = RunVariableResolver.mergedEnvironment(
+                base: config.environmentVariables,
+                stepOverrides: step.environmentVariables,
+                context: context
+            )
+            let resolvedCmd = RunVariableResolver.resolve(
+                step.command.trimmingCharacters(in: .whitespacesAndNewlines),
+                context: context,
+                env: stepEnv
+            )
+            let stepWD = step.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stepWD.isEmpty && stepWD != "." {
+                let interpolated = RunVariableResolver.resolve(stepWD, context: context, env: stepEnv)
+                return "(cd \(SSHTransport.remotePathExpression(interpolated)) && \(resolvedCmd))"
+            }
+            return resolvedCmd
+        }.joined(separator: " && ")
+
+        let remoteDir = tab.workingDirectory
+        tab.terminalView.feed(text: "\u{1B}[90m$ [SSH:\(sshHost.displayLabel)] \(joinedCommand)\u{1B}[0m\r\n")
+        let wrapped = SSHTransport.buildRemoteCommand(
+            "cd \(SSHTransport.remotePathExpression(remoteDir)) && \(joinedCommand)",
+            extraEnv: mergedEnv
+        )
+        let sshArgs = SSHTransport.baseSSHArguments(for: sshHost, forceTTY: true) + [wrapped]
+        tab.terminalView.startProcess(
+            executable: "/usr/bin/ssh",
+            args: sshArgs,
+            environment: env,
+            execName: nil,
+            currentDirectory: NSHomeDirectory()
+        )
+    }
+
+    private func startMonitoring(
+        tab: TerminalTab,
+        config: RunConfiguration,
+        context: RunVariableContext,
+        mergedEnv: [String: String]
+    ) {
+        tab.monitorTask?.cancel()
+        let port = config.mode == .service ? config.targetPort : nil
+        let postStart = config.lifecycle?.postStart
+
+        tab.monitorTask = Task { @MainActor [weak self, weak tab] in
+            var tick = 0
+            while !Task.isCancelled, let self, let tab, tab.isRunning, !tab.isClosing {
+                self.syncStepEvents(for: tab)
+                if let port, tick % 10 == 0 {
+                    let listening = await RunPortProcessManager.isPortListening(port)
+                    if !Task.isCancelled && tab.isRunning && !tab.isClosing {
+                        tab.portStatus = listening ? .listening(port: port) : .starting
+                    }
+                }
+                tick += 1
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+
+        if let postStart,
+           (postStart.healthCheckURL?.isEmpty == false || postStart.openURLOnReady?.isEmpty == false) {
+            let tabID = tab.id
+            let repoKey = tab.repoKey
+            tab.postStartTask?.cancel()
+            tab.postStartTask = Task { [weak self] in
+                await RunWorkflowRunner.runPostStartActions(
+                    postStart,
+                    context: context,
+                    env: mergedEnv,
+                    isStillRunning: { [weak self] in
+                        guard let manager = self else { return false }
+                        return await MainActor.run {
+                            guard let target = manager.tabs(for: repoKey).first(where: { $0.id == tabID }) else {
+                                return false
+                            }
+                            return target.isRunning && !target.isClosing
+                        }
+                    },
+                    onReady: { [weak self] in
+                        guard let manager = self else { return }
+                        Task { @MainActor in
+                            guard let target = manager.tabs(for: repoKey).first(where: { $0.id == tabID }),
+                                  let port = target.runConfigPort else { return }
+                            target.portStatus = .listening(port: port)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private func syncStepEvents(for tab: TerminalTab) {
+        guard let eventsURL = tab.stepEventsURL, !tab.stepStates.isEmpty else { return }
+        let events = RunWorkflowRunner.readEvents(from: eventsURL)
+        guard !events.isEmpty else { return }
+
+        var states = tab.stepStates
+        for event in events {
+            guard event.index >= 0, event.index < states.count else { continue }
+            switch event.event {
+            case "step_start":
+                if case .pending = states[event.index].status {
+                    states[event.index].status = .running(startedAt: Date())
+                }
+            case "step_end":
+                let code = event.exitCode ?? 0
+                let dur = max(0, event.durationMs ?? 0)
+                if code == 0 {
+                    states[event.index].status = .succeeded(durationMs: dur)
+                } else {
+                    states[event.index].status = .failed(exitCode: code, durationMs: dur)
+                }
+            default:
+                break
+            }
+        }
+        tab.stepStates = states
+    }
+
+    private func finalizeRunTab(_ tab: TerminalTab, exitCode: Int32?, stoppedManually: Bool) {
+        tab.launchPrepTask?.cancel()
+        tab.launchPrepTask = nil
+        tab.monitorTask?.cancel()
+        tab.monitorTask = nil
+        tab.postStartTask?.cancel()
+        tab.postStartTask = nil
+        tab.finishedAt = Date()
+
+        syncStepEvents(for: tab)
+
+        if !tab.stepStates.isEmpty {
+            var states = tab.stepStates
+            for idx in states.indices {
+                switch states[idx].status {
+                case .running(let startedAt):
+                    let elapsed = max(0, Int(Date().timeIntervalSince(startedAt) * 1000))
+                    if stoppedManually {
+                        states[idx].status = .failed(exitCode: 143, durationMs: elapsed)
+                    } else if let code = exitCode, code != 0 {
+                        states[idx].status = .failed(exitCode: code, durationMs: elapsed)
+                    } else {
+                        states[idx].status = .succeeded(durationMs: elapsed)
+                    }
+                case .pending:
+                    if stoppedManually || (exitCode ?? 0) != 0 {
+                        states[idx].status = .skipped
+                    }
+                default:
+                    break
+                }
+            }
+            tab.stepStates = states
+        }
+
+        if stoppedManually {
+            tab.portStatus = .stopped
+        } else if exitCode == 0 {
+            tab.portStatus = .stopped
+            if tab.runConfigMode == .oneshot && tab.notifyOnComplete {
+                RunWorkflowRunner.sendNotification(
+                    title: "运行完成",
+                    body: "\(tab.title) 已成功执行完成"
+                )
+            }
+        } else {
+            tab.portStatus = .failed
+        }
+
+        let urlsToClean = tab.cleanupURLs
+        tab.cleanupURLs = []
+        tab.stepEventsURL = nil
+        if !urlsToClean.isEmpty {
+            RunWorkflowRunner.cleanup(urlsToClean)
+        }
     }
 
     func stopRunConfiguration(configID: UUID, for repoKey: String) {
@@ -312,12 +631,15 @@ final class TerminalSessionManager {
             return
         }
         tab.isClosing = true
+        tab.launchPrepTask?.cancel()
+        tab.launchPrepTask = nil
         let pid = tab.terminalView.process.shellPid
         if pid > 0 {
             kill(-pid, SIGTERM)
         }
         tab.terminalView.terminate()
         tab.isRunning = false
+        finalizeRunTab(tab, exitCode: 143, stoppedManually: true)
         tab.terminalView.feed(text: "\r\n\u{1B}[33m[已手动停止进程]\u{1B}[0m\r\n")
     }
 
@@ -447,6 +769,7 @@ final class TerminalSessionManager {
 
     fileprivate func handleProcessTerminated(repoKey: String, tabID: UUID, exitCode: Int32?) {
         if let tab = tabs(for: repoKey).first(where: { $0.id == tabID }), tab.isRunTab {
+            finalizeRunTab(tab, exitCode: exitCode, stoppedManually: false)
             if let code = exitCode {
                 if code == 0 {
                     tab.terminalView.feed(text: "\r\n\u{1B}[32m[进程已完成，退出码: 0]\u{1B}[0m\r\n")
@@ -463,6 +786,12 @@ final class TerminalSessionManager {
 
     private func terminateTabProcess(_ tab: TerminalTab) {
         tab.isClosing = true
+        tab.launchPrepTask?.cancel()
+        tab.launchPrepTask = nil
+        tab.monitorTask?.cancel()
+        tab.monitorTask = nil
+        tab.postStartTask?.cancel()
+        tab.postStartTask = nil
         tab.terminalView.processDelegate = nil
         if tab.isRunning {
             let pid = tab.terminalView.process.shellPid
@@ -471,6 +800,12 @@ final class TerminalSessionManager {
             }
             tab.terminalView.terminate()
             tab.isRunning = false
+        }
+        let urlsToClean = tab.cleanupURLs
+        tab.cleanupURLs = []
+        tab.stepEventsURL = nil
+        if !urlsToClean.isEmpty {
+            RunWorkflowRunner.cleanup(urlsToClean)
         }
     }
 
@@ -492,7 +827,7 @@ final class TerminalSessionManager {
         return NSHomeDirectory()
     }
 
-    private func buildEnvironment(extraVars: [RunEnvVar] = []) -> [String] {
+    private func buildEnvironment(extraMap: [String: String] = [:]) -> [String] {
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
@@ -500,10 +835,10 @@ final class TerminalSessionManager {
         if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
             env["LANG"] = "en_US.UTF-8"
         }
-        for item in extraVars where item.isEnabled {
-            let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
-            env[key] = item.value
+        for (key, value) in extraMap {
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty else { continue }
+            env[trimmedKey] = value
         }
         return env.map { "\($0.key)=\($0.value)" }
     }

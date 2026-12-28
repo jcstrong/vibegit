@@ -9,12 +9,45 @@ struct RunConfigurationBarView: View {
         appState.selectedRunConfiguration
     }
 
+    private var selectedTab: TerminalTab? {
+        guard let selected = selectedConfig else { return nil }
+        return appState.runTab(for: selected.id)
+    }
+
     private var isSelectedRunning: Bool {
         appState.isSelectedRunConfigurationRunning
     }
 
     private var canStop: Bool {
         appState.hasAnyRunningRunConfigurationInActiveRepo
+    }
+
+    private var statusDotColor: Color? {
+        guard let tab = selectedTab else { return nil }
+        switch tab.portStatus {
+        case .listening:
+            return .green
+        case .starting:
+            return tab.isRunning ? .orange : nil
+        case .failed:
+            return .red
+        case .idle, .stopped:
+            if tab.isRunning {
+                return .green
+            }
+            if let code = tab.exitCode, code != 0 {
+                return .red
+            }
+            return nil
+        }
+    }
+
+    private var activePortLabel: String? {
+        guard let config = selectedConfig, let port = config.targetPort else { return nil }
+        if isSelectedRunning {
+            return ":\(port)"
+        }
+        return nil
     }
 
     var body: some View {
@@ -25,22 +58,28 @@ struct RunConfigurationBarView: View {
                     showPopover.toggle()
                 } label: {
                     HStack(spacing: 5) {
-                        if isSelectedRunning {
+                        if let dotColor = statusDotColor {
                             Circle()
-                                .fill(Color.green)
-                                .frame(width: 7, height: 7)
+                                .fill(dotColor)
+                                .frame(width: 6.5, height: 6.5)
                         } else {
-                            Image(systemName: "play.square")
+                            Image(systemName: selectedConfig?.mode == .service ? "server.rack" : "play.square")
                                 .font(.system(size: 11))
-                                .foregroundStyle(selectedConfig == nil ? Color.secondary : Color.accentColor)
+                                .foregroundStyle(selectedConfig == nil ? Color.secondary : XcodeTheme.brandAccent)
                         }
 
-                        Text(selectedConfig?.displayName ?? "添加运行配置")
+                        Text(selectedConfig?.displayName ?? "运行配置")
                             .font(XcodeTheme.toolbarControl)
                             .foregroundStyle(selectedConfig == nil ? .secondary : .primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .frame(maxWidth: 160, alignment: .leading)
+                            .frame(maxWidth: 148, alignment: .leading)
+
+                        if let portLabel = activePortLabel {
+                            Text(portLabel)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(statusDotColor == .green ? Color.green : Color.secondary)
+                        }
 
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
@@ -48,7 +87,7 @@ struct RunConfigurationBarView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(isHoveringSelector || showPopover ? Color.secondary.opacity(0.14) : Color.clear)
+                    .background(isHoveringSelector || showPopover ? XcodeTheme.controlHoverFill : Color.clear)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -56,8 +95,14 @@ struct RunConfigurationBarView: View {
                     isHoveringSelector = hovering
                 }
                 .help(
-                    selectedConfig.map { "\($0.displayName)\n命令: \($0.command)\n点击切换或编辑运行配置" }
-                        ?? "点击选择或添加运行配置"
+                    selectedConfig.map { cfg in
+                        var lines = [cfg.displayName, cfg.commandSummary]
+                        if let port = cfg.targetPort {
+                            lines.append("端口: :\(port)")
+                        }
+                        lines.append("点击切换或编辑运行配置")
+                        return lines.joined(separator: "\n")
+                    } ?? "点击选择或添加运行配置"
                 )
                 .popover(isPresented: $showPopover, arrowEdge: .bottom) {
                     RunConfigurationPopoverView(isPresented: $showPopover)
@@ -67,12 +112,12 @@ struct RunConfigurationBarView: View {
                 Divider()
                     .frame(height: 14)
 
-                // Middle: Run / Rerun
+                // Middle: Run / Restart
                 Button {
                     appState.runSelectedConfiguration()
                 } label: {
                     Image(systemName: isSelectedRunning ? "arrow.clockwise" : "play.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Color.green)
                         .frame(width: 24, height: 22)
                         .contentShape(Rectangle())
@@ -81,7 +126,7 @@ struct RunConfigurationBarView: View {
                 .help(
                     selectedConfig.map {
                         appState.shortcutManager.tooltip(
-                            isSelectedRunning ? "重新运行 \($0.displayName)" : "运行 \($0.displayName)",
+                            isSelectedRunning ? "重启 \($0.displayName)" : "运行 \($0.displayName)",
                             for: .runSelected
                         )
                     } ?? appState.shortcutManager.tooltip("添加并运行配置", for: .runSelected)
@@ -95,7 +140,7 @@ struct RunConfigurationBarView: View {
                     appState.stopSelectedRunConfiguration()
                 } label: {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(canStop ? Color.red : Color.secondary.opacity(0.45))
                         .frame(width: 24, height: 22)
                         .contentShape(Rectangle())
@@ -105,14 +150,15 @@ struct RunConfigurationBarView: View {
                 .help(canStop ? appState.shortcutManager.tooltip("停止运行", for: .stopSelected) : "当前没有正在运行的进程")
             }
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.secondary.opacity(0.08))
+                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                    .fill(XcodeTheme.islandSurface.opacity(0.75))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+                RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                    .strokeBorder(showPopover ? XcodeTheme.selectionBorder : XcodeTheme.controlBorder, lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .clipShape(RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous))
+            .fixedSize()
         }
     }
 }
@@ -166,7 +212,7 @@ private struct RunConfigurationPopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 260)
+                .frame(maxHeight: 280)
             }
 
             Divider()
@@ -188,19 +234,21 @@ private struct RunConfigurationPopoverView: View {
                     "\(appState.shortcutManager.displayString(for: .runSelected)) 运行 · " +
                     "\(appState.shortcutManager.displayString(for: .stopSelected)) 停止"
                 )
-                    .font(XcodeTheme.sidebarSecondary)
-                    .foregroundStyle(.tertiary)
+                .font(XcodeTheme.sidebarSecondary)
+                .foregroundStyle(.tertiary)
             }
         }
         .padding(12)
-        .frame(width: 320)
+        .frame(width: 340)
     }
 
     @ViewBuilder
     private func configRow(_ config: RunConfiguration) -> some View {
         let isSelected = appState.selectedRunConfiguration?.id == config.id
         let isRunning = appState.isRunConfigurationRunning(config.id)
+        let tab = appState.runTab(for: config.id)
         let isHovered = hoveredID == config.id
+        let stepCount = config.effectiveSteps.count
 
         HStack(spacing: 7) {
             Image(systemName: isSelected ? "checkmark" : "")
@@ -210,7 +258,7 @@ private struct RunConfigurationPopoverView: View {
 
             if isRunning {
                 Circle()
-                    .fill(Color.green)
+                    .fill(tab?.portStatus == .starting ? Color.orange : Color.green)
                     .frame(width: 7, height: 7)
             }
 
@@ -222,19 +270,27 @@ private struct RunConfigurationPopoverView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
+                    if config.mode == .service {
+                        badge("服务", color: .blue)
+                    }
+
+                    if let port = config.targetPort {
+                        badge(":\(port)", color: isRunning ? .green : .secondary, mono: true)
+                    }
+
+                    if stepCount > 1 {
+                        badge("\(stepCount)步", color: .secondary)
+                    }
+
                     if config.source == .detected {
-                        Text("自动")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 0.5)
-                            .background(Color.secondary.opacity(0.14))
-                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                        badge("自动", color: .secondary)
+                    } else if config.source == .ai {
+                        badge("AI", color: .purple)
                     }
                 }
 
                 HStack(spacing: 6) {
-                    Text(config.command)
+                    Text(config.commandSummary)
                         .font(XcodeTheme.monoBadge)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -299,5 +355,15 @@ private struct RunConfigurationPopoverView: View {
             appState.selectRunConfiguration(id: config.id)
             isPresented = false
         }
+    }
+
+    private func badge(_ text: String, color: Color, mono: Bool = false) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .medium, design: mono ? .monospaced : .default))
+            .foregroundStyle(color)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 0.5)
+            .background(color.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 }

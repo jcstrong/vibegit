@@ -1150,6 +1150,20 @@ final class AppState {
         return terminalManager.isRunConfigurationRunning(configID: selected.id, for: repoID)
     }
 
+    var selectedRunConfigurationPortStatus: RunPortStatus {
+        guard let repoID = activeRepoID,
+              let selected = selectedRunConfiguration,
+              let tab = terminalManager.runTab(for: selected.id, repoKey: repoID) else {
+            return .idle
+        }
+        return tab.portStatus
+    }
+
+    func runTab(for configID: UUID) -> TerminalTab? {
+        guard let repoID = activeRepoID else { return nil }
+        return terminalManager.runTab(for: configID, repoKey: repoID)
+    }
+
     var hasAnyRunningRunConfigurationInActiveRepo: Bool {
         guard let repoID = activeRepoID else { return false }
         return terminalManager.hasRunningRunConfiguration(for: repoID)
@@ -1187,10 +1201,7 @@ final class AppState {
         let configs = runConfigurationsByRepo[repoID] ?? []
         guard configs.contains(where: { $0.id == id }) else { return }
         selectedRunConfigIDByRepo[repoID] = id
-        runConfigStore.saveState(
-            RepoRunConfigurationState(configurations: configs, selectedConfigurationID: id),
-            for: repoID
-        )
+        runConfigStore.saveSelectedConfigurationID(id, for: repoID)
     }
 
     func saveRunConfigurations(_ configs: [RunConfiguration], selectedID: UUID?, for repoPath: String) {
@@ -1202,10 +1213,20 @@ final class AppState {
         }
         runConfigurationsByRepo[repoPath] = configs
         selectedRunConfigIDByRepo[repoPath] = resolvedSelectedID
-        runConfigStore.saveState(
-            RepoRunConfigurationState(configurations: configs, selectedConfigurationID: resolvedSelectedID),
-            for: repoPath
-        )
+
+        var isDir: ObjCBool = false
+        let isLocalDir = !repoPath.hasPrefix("ssh://")
+            && FileManager.default.fileExists(atPath: repoPath, isDirectory: &isDir)
+            && isDir.boolValue
+        if isLocalDir {
+            runConfigStore.saveProjectConfigurations(configs, for: repoPath)
+            runConfigStore.saveSelectedConfigurationID(resolvedSelectedID, for: repoPath)
+        } else {
+            runConfigStore.saveState(
+                RepoRunConfigurationState(configurations: configs, selectedConfigurationID: resolvedSelectedID),
+                for: repoPath
+            )
+        }
     }
 
     func redetectRunConfigurationsForActiveRepo() {
@@ -1236,8 +1257,7 @@ final class AppState {
 
     func runConfiguration(_ config: RunConfiguration) {
         guard let repo = activeRepo else { return }
-        let trimmedCmd = config.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCmd.isEmpty else {
+        guard config.hasExecutableSteps else {
             showRunConfigEditorSheet = true
             return
         }
@@ -1256,6 +1276,8 @@ final class AppState {
             config,
             repoPath: repo.path,
             repoKey: repo.id,
+            branch: repo.branch,
+            repoName: repo.name,
             sshHost: repo.sshHost,
             fontSize: editorFontSize
         )

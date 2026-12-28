@@ -2053,6 +2053,233 @@ struct VibeGitTests {
         #expect(appState.hasAnyRunningRunConfigurationInActiveRepo == false)
     }
 
+    @Test("RunConfiguration decodes legacy v1 JSON and round-trips v2 multi-step schema")
+    func runConfigurationV1V2Codable() throws {
+        let legacyID = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(legacyID.uuidString)",
+          "name": "Legacy Dev",
+          "command": "npm run dev",
+          "workingDirectory": "web",
+          "environmentVariables": [{ "key": "NODE_ENV", "value": "development", "isEnabled": true }],
+          "source": "manual"
+        }
+        """.data(using: .utf8)!
+
+        let decodedLegacy = try JSONDecoder().decode(RunConfiguration.self, from: legacyJSON)
+        #expect(decodedLegacy.id == legacyID)
+        #expect(decodedLegacy.mode == .oneshot)
+        #expect(decodedLegacy.steps.count == 1)
+        #expect(decodedLegacy.command == "npm run dev")
+        #expect(decodedLegacy.steps[0].command == "npm run dev")
+        #expect(decodedLegacy.environmentVariables.first?.key == "NODE_ENV")
+
+        let v2Config = RunConfiguration(
+            name: "Deploy Local",
+            description: "Build and restart API",
+            mode: .service,
+            steps: [
+                RunStep(name: "Build", command: "go build .", onFailure: .abort, timeoutSeconds: 60),
+                RunStep(name: "Serve", command: "./app --port ${PORT}", onFailure: .continue)
+            ],
+            workingDirectory: "backend",
+            environmentVariables: [RunEnvVar(key: "GIN_MODE", value: "debug")],
+            lifecycle: RunLifecycleConfig(
+                port: 8080,
+                processName: "app",
+                restartPolicy: .gracefulPortKill,
+                gracefulTimeoutSeconds: 4,
+                postStart: RunPostStartAction(
+                    healthCheckURL: "http://127.0.0.1:${PORT}/health",
+                    healthCheckTimeoutSeconds: 15,
+                    openURLOnReady: "http://127.0.0.1:${PORT}",
+                    notifyOnComplete: true
+                )
+            ),
+            triggers: RunTriggerConfig(watchPaths: ["backend/"], watchAction: .prompt, onGitCommit: true, onBranchSwitch: false),
+            source: .ai
+        )
+
+        let doc = RunConfigFileDocument(schemaVersion: 2, configurations: [v2Config])
+        let encoded = try JSONEncoder().encode(doc)
+        let decodedDoc = try JSONDecoder().decode(RunConfigFileDocument.self, from: encoded)
+        #expect(decodedDoc.schemaVersion == 2)
+        #expect(decodedDoc.configurations.count == 1)
+        #expect(decodedDoc.configurations[0].lifecycle?.port == 8080)
+        #expect(decodedDoc.configurations[0].steps.count == 2)
+        #expect(decodedDoc.configurations[0].triggers?.watchPaths == ["backend/"])
+    }
+
+    @Test("RunVariableResolver interpolates variables and enforces PORT single source of truth")
+    func runVariableResolverBehavior() {
+        let context = RunVariableContext(
+            workspaceRoot: "/repo/demo",
+            repoName: "demo",
+            branch: "feat/run",
+            port: 8080,
+            stepIndex: 2
+        )
+
+        // Default PORT falls back to lifecycle.port
+        let envDefault = RunVariableResolver.mergedEnvironment(
+            base: [RunEnvVar(key: "API_URL", value: "http://localhost:${PORT}")],
+            context: context
+        )
+        #expect(envDefault["PORT"] == "8080")
+        #expect(envDefault["API_URL"] == "http://localhost:8080")
+
+        // Explicit env PORT overrides lifecycle.port
+        let envOverride = RunVariableResolver.mergedEnvironment(
+            base: [
+                RunEnvVar(key: "PORT", value: "9090"),
+                RunEnvVar(key: "API_URL", value: "http://localhost:${PORT}")
+            ],
+            context: context
+        )
+        #expect(envOverride["PORT"] == "9090")
+        #expect(envOverride["API_URL"] == "http://localhost:9090")
+
+        let cmd = RunVariableResolver.resolve(
+            "echo ${WORKSPACE_ROOT} ${REPO_NAME} ${BRANCH} ${PORT} ${STEP_INDEX}",
+            context: context,
+            env: envOverride
+        )
+        #expect(cmd == "echo /repo/demo demo feat/run 9090 2")
+
+        let wd = RunVariableResolver.resolveWorkingDirectory("services/${REPO_NAME}", context: context, env: envDefault)
+        #expect(wd == "/repo/demo/services/demo")
+    }
+
+    @Test("RunConfigurationStore handles project JSON, local overrides, .git/info/exclude, and stays git-clean on read/select")
+    func runConfigurationStoreProjectAndLocalOverrides() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("vibegit-projstore-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let gitInfoDir = tempDir.appendingPathComponent(".git/info", isDirectory: true)
+        try fm.createDirectory(at: gitInfoDir, withIntermediateDirectories: true)
+
+        let store = RunConfigurationStore(fileURL: tempDir.appendingPathComponent("app-support.json"))
+        let vibegitDir = tempDir.appendingPathComponent(".vibegit", isDirectory: true)
+
+        // Read & select must NEVER create .vibegit/
+        #expect(store.state(for: tempDir.path) == nil)
+        store.saveSelectedConfigurationID(UUID(), for: tempDir.path)
+        #expect(!fm.fileExists(atPath: vibegitDir.path))
+
+        // Save shared project configs -> creates .vibegit/run-configs.json
+        let shared = RunConfiguration(
+            name: "Backend",
+            mode: .service,
+            steps: [RunStep(name: "Run", command: "echo port=${PORT}")],
+            lifecycle: RunLifecycleConfig(port: 8080),
+            source: .manual
+        )
+        store.saveProjectConfigurations([shared], for: tempDir.path)
+        #expect(fm.fileExists(atPath: RunConfigurationStore.projectConfigURL(for: tempDir.path).path))
+
+        // Save local override -> writes .local.json and registers in .git/info/exclude (not .gitignore)
+        let extra = RunConfiguration(name: "Local Only", command: "echo local", source: .manual)
+        let localDoc = RunLocalOverrideDocument(
+            overrides: [RunLocalOverrideEntry(id: shared.id, port: 9999, environmentVariables: [RunEnvVar(key: "DEBUG", value: "1")])],
+            extraConfigurations: [extra]
+        )
+        store.saveLocalOverrideDocument(localDoc, for: tempDir.path)
+        #expect(fm.fileExists(atPath: RunConfigurationStore.localOverrideURL(for: tempDir.path).path))
+        #expect(!fm.fileExists(atPath: tempDir.appendingPathComponent(".gitignore").path))
+
+        let excludeContent = try String(contentsOf: gitInfoDir.appendingPathComponent("exclude"), encoding: .utf8)
+        #expect(excludeContent.contains(".vibegit/run-configs.local.json"))
+
+        // Idempotent exclude write
+        store.saveLocalOverrideDocument(localDoc, for: tempDir.path)
+        let excludeLines = try String(contentsOf: gitInfoDir.appendingPathComponent("exclude"), encoding: .utf8)
+            .components(separatedBy: .newlines)
+            .filter { $0.trimmingCharacters(in: .whitespaces) == ".vibegit/run-configs.local.json" }
+        #expect(excludeLines.count == 1)
+
+        // Merged load reflects local port override + extra config
+        let merged = try #require(store.loadProjectConfigurations(for: tempDir.path))
+        #expect(merged.count == 2)
+        #expect(merged[0].lifecycle?.port == 9999)
+        #expect(merged[0].environmentVariables.contains(where: { $0.key == "DEBUG" && $0.value == "1" }))
+        #expect(merged[0].isLocalOverride == true)
+        #expect(merged[0].isLocalOnly == false)
+        #expect(merged[1].name == "Local Only")
+        #expect(merged[1].isLocalOverride == true)
+        #expect(merged[1].isLocalOnly == true)
+
+        // Re-saving shared configs keeps overridden shared configs and excludes local-only extras
+        store.saveProjectConfigurations(merged, for: tempDir.path)
+        let sharedRaw = try Data(contentsOf: RunConfigurationStore.projectConfigURL(for: tempDir.path))
+        let sharedDoc = try JSONDecoder().decode(RunConfigFileDocument.self, from: sharedRaw)
+        #expect(sharedDoc.configurations.count == 1)
+        #expect(sharedDoc.configurations[0].id == shared.id)
+    }
+
+    @Test("RunWorkflowRunner executes multi-step pipelines honoring abort vs continue and cleans up temp files")
+    func runWorkflowRunnerMultiStepExecution() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("vibegit-wf-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let context = RunVariableContext(workspaceRoot: tempDir.path, repoName: "wf", branch: "main", port: 4321)
+
+        // 1. Continue policy executes step 2 even when step 1 fails
+        let continueConfig = RunConfiguration(
+            name: "Continue Test",
+            mode: .oneshot,
+            steps: [
+                RunStep(name: "Fail OK", command: "exit 7", onFailure: .continue),
+                RunStep(name: "After Fail", command: "echo ${PORT} > out.txt", onFailure: .abort)
+            ]
+        )
+        let contLaunch = try RunWorkflowRunner.prepareLaunch(config: continueConfig, context: context)
+        let contProc = Process()
+        contProc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        contProc.arguments = [contLaunch.scriptURL.path]
+        try contProc.run()
+        contProc.waitUntilExit()
+
+        #expect(contProc.terminationStatus == 0)
+        let outText = try String(contentsOf: tempDir.appendingPathComponent("out.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(outText == "4321")
+        let contEvents = RunWorkflowRunner.readEvents(from: contLaunch.eventsURL)
+        let hasStep0Fail = contEvents.contains { event in
+            event.event == "step_end" && event.index == 0 && event.exitCode == 7
+        }
+        let hasStep1OK = contEvents.contains { event in
+            event.event == "step_end" && event.index == 1 && event.exitCode == 0
+        }
+        #expect(hasStep0Fail)
+        #expect(hasStep1OK)
+        RunWorkflowRunner.cleanup(contLaunch.cleanupURLs)
+        #expect(!FileManager.default.fileExists(atPath: contLaunch.scriptURL.path))
+        #expect(!FileManager.default.fileExists(atPath: contLaunch.eventsURL.path))
+
+        // 2. Abort policy stops immediately after step 1 fails
+        let abortConfig = RunConfiguration(
+            name: "Abort Test",
+            mode: .oneshot,
+            steps: [
+                RunStep(name: "Boom", command: "exit 9", onFailure: .abort),
+                RunStep(name: "Never", command: "echo bad > never.txt", onFailure: .abort)
+            ]
+        )
+        let abortLaunch = try RunWorkflowRunner.prepareLaunch(config: abortConfig, context: context)
+        defer { RunWorkflowRunner.cleanup(abortLaunch.cleanupURLs) }
+        let abortProc = Process()
+        abortProc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        abortProc.arguments = [abortLaunch.scriptURL.path]
+        try abortProc.run()
+        abortProc.waitUntilExit()
+
+        #expect(abortProc.terminationStatus == 9)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("never.txt").path))
+    }
+
     // MARK: - Shortcut / Keymap System Tests
 
     @Test("Default IDEA shortcuts have zero conflicts and match IDEA macOS conventions")

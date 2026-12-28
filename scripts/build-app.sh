@@ -67,18 +67,27 @@ case "$APP_NAME$BUNDLE_ID$VERSION$BUILD_NUMBER$MIN_OS" in
     ;;
 esac
 
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_ROOT="${TMP_ROOT%/}"
+
 SWIFT_FLAGS=()
 read -r -a SWIFT_FLAGS <<< "${SWIFT_BUILD_FLAGS:-}"
 # 在 DSH 等已受限的环境里，SwiftPM 无法再嵌套一层 manifest 沙箱
 if ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
   SWIFT_FLAGS+=(--disable-sandbox)
 fi
+# 同样受限时，clang 默认的模块缓存目录（~/Library/Caches 下）可能不可写，manifest 编译会因此失败
+user_cache_dir="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+probe="$user_cache_dir.vibegit-write-probe"
+if [ -z "${CLANG_MODULE_CACHE_PATH:-}" ] && [ -n "$user_cache_dir" ] && ! touch "$probe" 2>/dev/null; then
+  export CLANG_MODULE_CACHE_PATH="$TMP_ROOT/vibegit-clang-module-cache"
+  mkdir -p "$CLANG_MODULE_CACHE_PATH"
+fi
+rm -f "$probe"
 
 # ---- 1. 构建 -----------------------------------------------------------
 BUILD_ROOT="$ROOT"
 if [ "$STAGED" -eq 1 ]; then
-  TMP_ROOT="${TMPDIR:-/tmp}"
-  TMP_ROOT="${TMP_ROOT%/}"
   STAGE_DIR="${STAGE_DIR:-$TMP_ROOT/vibegit-app-stage}"
   case "$STAGE_DIR" in
     /*/*/*) ;;

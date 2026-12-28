@@ -125,6 +125,125 @@ enum AIPromptOperation: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+struct AIModelProfile: Identifiable, Equatable, Codable, Sendable {
+    var id: UUID
+    var name: String
+    var baseURL: String
+    var model: String
+    var apiKey: String
+
+    init(
+        id: UUID = UUID(),
+        name: String = "",
+        baseURL: String = AIConfig.defaultBaseURL,
+        model: String = AIConfig.defaultModel,
+        apiKey: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.model = model
+        self.apiKey = apiKey
+    }
+
+    var displayName: String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty {
+            return trimmedModel
+        }
+        return "未命名配置"
+    }
+
+    var hostSummary: String {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
+            if let port = url.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+        return trimmed
+    }
+
+    var effectiveAPIKey: String {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var isReadyForRequest: Bool {
+        guard let url = try? CommitMessageGenerator.buildChatCompletionsURL(from: baseURL) else {
+            return false
+        }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else {
+            return false
+        }
+        return !effectiveAPIKey.isEmpty || CommitMessageGenerator.isLocalEndpoint(url)
+    }
+
+    func trimmed() -> AIModelProfile {
+        AIModelProfile(
+            id: id,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    static func inferredName(baseURL: String, model: String) -> String {
+        let lowerURL = baseURL.lowercased()
+        if lowerURL.contains("deepseek.com") {
+            return "DeepSeek"
+        } else if lowerURL.contains("localhost:11434") || lowerURL.contains("127.0.0.1:11434") {
+            return "Ollama"
+        } else if lowerURL.contains("api.openai.com") {
+            return "OpenAI"
+        } else if lowerURL.contains("anthropic.com") {
+            return "Anthropic"
+        } else if lowerURL.contains("openrouter.ai") {
+            return "OpenRouter"
+        }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedModel.isEmpty ? "默认配置" : trimmedModel
+    }
+
+    static func presetOpenAI() -> AIModelProfile {
+        AIModelProfile(
+            name: "OpenAI",
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            apiKey: ""
+        )
+    }
+
+    static func presetDeepSeek() -> AIModelProfile {
+        AIModelProfile(
+            name: "DeepSeek",
+            baseURL: "https://api.deepseek.com/v1",
+            model: "deepseek-chat",
+            apiKey: ""
+        )
+    }
+
+    static func presetOllama() -> AIModelProfile {
+        AIModelProfile(
+            name: "Ollama",
+            baseURL: "http://localhost:11434/v1",
+            model: "qwen2.5-coder:7b",
+            apiKey: ""
+        )
+    }
+}
+
 struct AIConfig: Equatable, Sendable {
     static let defaultBaseURL = "https://api.openai.com/v1"
     static let defaultModel = "gpt-4o-mini"
@@ -133,6 +252,8 @@ struct AIConfig: Equatable, Sendable {
         static let baseURL = "vibegit.ai.baseURL"
         static let model = "vibegit.ai.model"
         static let apiKey = "vibegit.ai.apiKey"
+        static let profiles = "vibegit.ai.profiles"
+        static let activeProfileID = "vibegit.ai.activeProfileID"
         static let language = "vibegit.ai.language"
         static let useConventionalCommits = "vibegit.ai.useConventionalCommits"
         static let customPrompt = "vibegit.ai.customPrompt"
@@ -142,9 +263,8 @@ struct AIConfig: Equatable, Sendable {
         static let gitlabHost = "vibegit.ai.gitlabHost"
     }
 
-    var baseURL: String
-    var model: String
-    var apiKey: String
+    var profiles: [AIModelProfile]
+    var activeProfileID: UUID
     var language: CommitMessageLanguage
     var useConventionalCommits: Bool
     var customPrompt: String
@@ -152,6 +272,74 @@ struct AIConfig: Equatable, Sendable {
     var githubToken: String
     var gitlabToken: String
     var gitlabHost: String
+
+    var activeProfile: AIModelProfile {
+        if let matched = profiles.first(where: { $0.id == activeProfileID }) {
+            return matched
+        }
+        if let first = profiles.first {
+            return first
+        }
+        return AIModelProfile(name: "OpenAI")
+    }
+
+    var baseURL: String {
+        get { activeProfile.baseURL }
+        set { updateActiveProfile { $0.baseURL = newValue } }
+    }
+
+    var model: String {
+        get { activeProfile.model }
+        set { updateActiveProfile { $0.model = newValue } }
+    }
+
+    var apiKey: String {
+        get { activeProfile.apiKey }
+        set { updateActiveProfile { $0.apiKey = newValue } }
+    }
+
+    private mutating func updateActiveProfile(_ mutate: (inout AIModelProfile) -> Void) {
+        if let index = profiles.firstIndex(where: { $0.id == activeProfileID }) {
+            mutate(&profiles[index])
+        } else if !profiles.isEmpty {
+            activeProfileID = profiles[0].id
+            mutate(&profiles[0])
+        } else {
+            var created = AIModelProfile(name: "默认配置")
+            mutate(&created)
+            profiles = [created]
+            activeProfileID = created.id
+        }
+    }
+
+    init(
+        profiles: [AIModelProfile],
+        activeProfileID: UUID? = nil,
+        language: CommitMessageLanguage = .zh,
+        useConventionalCommits: Bool = true,
+        customPrompt: String = "",
+        promptOverrides: [AIPromptOperation: String] = [:],
+        githubToken: String = "",
+        gitlabToken: String = "",
+        gitlabHost: String = "https://gitlab.com"
+    ) {
+        let normalizedProfiles = profiles.isEmpty ? [AIModelProfile.presetOpenAI()] : profiles
+        let resolvedActiveID: UUID
+        if let activeProfileID, normalizedProfiles.contains(where: { $0.id == activeProfileID }) {
+            resolvedActiveID = activeProfileID
+        } else {
+            resolvedActiveID = normalizedProfiles[0].id
+        }
+        self.profiles = normalizedProfiles
+        self.activeProfileID = resolvedActiveID
+        self.language = language
+        self.useConventionalCommits = useConventionalCommits
+        self.customPrompt = customPrompt
+        self.promptOverrides = promptOverrides
+        self.githubToken = githubToken
+        self.gitlabToken = gitlabToken
+        self.gitlabHost = gitlabHost
+    }
 
     init(
         baseURL: String = AIConfig.defaultBaseURL,
@@ -165,16 +353,23 @@ struct AIConfig: Equatable, Sendable {
         gitlabToken: String = "",
         gitlabHost: String = "https://gitlab.com"
     ) {
-        self.baseURL = baseURL
-        self.model = model
-        self.apiKey = apiKey
-        self.language = language
-        self.useConventionalCommits = useConventionalCommits
-        self.customPrompt = customPrompt
-        self.promptOverrides = promptOverrides
-        self.githubToken = githubToken
-        self.gitlabToken = gitlabToken
-        self.gitlabHost = gitlabHost
+        let profile = AIModelProfile(
+            name: AIModelProfile.inferredName(baseURL: baseURL, model: model),
+            baseURL: baseURL,
+            model: model,
+            apiKey: apiKey
+        )
+        self.init(
+            profiles: [profile],
+            activeProfileID: profile.id,
+            language: language,
+            useConventionalCommits: useConventionalCommits,
+            customPrompt: customPrompt,
+            promptOverrides: promptOverrides,
+            githubToken: githubToken,
+            gitlabToken: gitlabToken,
+            gitlabHost: gitlabHost
+        )
     }
 
     func isPromptCustomized(for operation: AIPromptOperation) -> Bool {
@@ -209,29 +404,42 @@ struct AIConfig: Equatable, Sendable {
     }
 
     var effectiveAPIKey: String {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return trimmed
-        }
-        return ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        activeProfile.effectiveAPIKey
     }
 
     var isReadyForRequest: Bool {
-        guard let url = try? CommitMessageGenerator.buildChatCompletionsURL(from: baseURL) else {
-            return false
-        }
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedModel.isEmpty else {
-            return false
-        }
-        return !effectiveAPIKey.isEmpty || CommitMessageGenerator.isLocalEndpoint(url)
+        activeProfile.isReadyForRequest
     }
 
     static func load(from defaults: UserDefaults = .standard) -> AIConfig {
-        let baseURL = defaults.string(forKey: Keys.baseURL) ?? defaultBaseURL
-        let model = defaults.string(forKey: Keys.model) ?? defaultModel
-        let apiKey = defaults.string(forKey: Keys.apiKey) ?? ""
+        var loadedProfiles: [AIModelProfile] = []
+        if let data = defaults.data(forKey: Keys.profiles),
+           let decoded = try? JSONDecoder().decode([AIModelProfile].self, from: data),
+           !decoded.isEmpty {
+            loadedProfiles = decoded
+        }
+
+        let resolvedActiveID: UUID?
+        if loadedProfiles.isEmpty {
+            let baseURL = defaults.string(forKey: Keys.baseURL) ?? defaultBaseURL
+            let model = defaults.string(forKey: Keys.model) ?? defaultModel
+            let apiKey = defaults.string(forKey: Keys.apiKey) ?? ""
+            let migrated = AIModelProfile(
+                name: AIModelProfile.inferredName(baseURL: baseURL, model: model),
+                baseURL: baseURL,
+                model: model,
+                apiKey: apiKey
+            )
+            loadedProfiles = [migrated]
+            resolvedActiveID = migrated.id
+        } else if let rawID = defaults.string(forKey: Keys.activeProfileID),
+                  let parsedID = UUID(uuidString: rawID),
+                  loadedProfiles.contains(where: { $0.id == parsedID }) {
+            resolvedActiveID = parsedID
+        } else {
+            resolvedActiveID = loadedProfiles.first?.id
+        }
+
         let languageRaw = defaults.string(forKey: Keys.language) ?? CommitMessageLanguage.zh.rawValue
         let language = CommitMessageLanguage(rawValue: languageRaw) ?? .zh
         let useConventionalCommits: Bool
@@ -266,9 +474,8 @@ struct AIConfig: Equatable, Sendable {
         let gitlabToken = defaults.string(forKey: Keys.gitlabToken) ?? ""
         let gitlabHost = defaults.string(forKey: Keys.gitlabHost) ?? "https://gitlab.com"
         return AIConfig(
-            baseURL: baseURL,
-            model: model,
-            apiKey: apiKey,
+            profiles: loadedProfiles,
+            activeProfileID: resolvedActiveID,
             language: language,
             useConventionalCommits: useConventionalCommits,
             customPrompt: customPrompt,
@@ -280,9 +487,19 @@ struct AIConfig: Equatable, Sendable {
     }
 
     func save(to defaults: UserDefaults = .standard) {
-        defaults.set(baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.baseURL)
-        defaults.set(model.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.model)
-        defaults.set(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.apiKey)
+        let normalizedProfiles = (profiles.isEmpty ? [AIModelProfile.presetOpenAI()] : profiles)
+            .map { $0.trimmed() }
+        let resolvedActive = normalizedProfiles.first(where: { $0.id == activeProfileID }) ?? normalizedProfiles[0]
+
+        if let encoded = try? JSONEncoder().encode(normalizedProfiles) {
+            defaults.set(encoded, forKey: Keys.profiles)
+        }
+        defaults.set(resolvedActive.id.uuidString, forKey: Keys.activeProfileID)
+
+        // Keep legacy single-profile keys synced with active profile for backward compatibility
+        defaults.set(resolvedActive.baseURL, forKey: Keys.baseURL)
+        defaults.set(resolvedActive.model, forKey: Keys.model)
+        defaults.set(resolvedActive.apiKey, forKey: Keys.apiKey)
         defaults.set(language.rawValue, forKey: Keys.language)
         defaults.set(useConventionalCommits, forKey: Keys.useConventionalCommits)
 

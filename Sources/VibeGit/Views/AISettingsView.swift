@@ -7,9 +7,9 @@ struct AISettingsView: View {
     @State private var selectedTab: AppSettingsTab = .general
 
     // AI Model & Prompt states
-    @State private var baseURL: String = AIConfig.defaultBaseURL
-    @State private var model: String = AIConfig.defaultModel
-    @State private var apiKey: String = ""
+    @State private var profiles: [AIModelProfile] = [AIModelProfile.presetOpenAI()]
+    @State private var activeProfileID: UUID = UUID()
+    @State private var selectedProfileID: UUID = UUID()
     @State private var showAPIKey: Bool = false
     @State private var language: CommitMessageLanguage = .zh
     @State private var useConventionalCommits: Bool = true
@@ -85,7 +85,15 @@ struct AISettingsView: View {
 
                         Spacer()
 
-                        if tab == .prompts && customizedPromptCount > 0 {
+                        if tab == .aiModel && profiles.count > 1 {
+                            Text("\(profiles.count)")
+                                .font(XcodeTheme.monoBadgeBold)
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16))
+                                .clipShape(Capsule())
+                        } else if tab == .prompts && customizedPromptCount > 0 {
                             Text("\(customizedPromptCount)")
                                 .font(XcodeTheme.monoBadgeBold)
                                 .foregroundStyle(Color.accentColor)
@@ -188,55 +196,200 @@ struct AISettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var selectedProfileIndex: Int? {
+        profiles.firstIndex(where: { $0.id == selectedProfileID }) ?? (profiles.isEmpty ? nil : 0)
+    }
+
     private var aiModelTabView: some View {
         Form {
             Section {
-                TextField("Base URL", text: $baseURL, prompt: Text("https://api.openai.com/v1"))
-                    .textFieldStyle(.roundedBorder)
+                VStack(spacing: 6) {
+                    ForEach(profiles) { profile in
+                        let isActive = profile.id == activeProfileID
+                        let isSelected = profile.id == selectedProfileID
+                        HStack(spacing: 8) {
+                            Button {
+                                activeProfileID = profile.id
+                                selectedProfileID = profile.id
+                                showAPIKey = false
+                            } label: {
+                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(isActive ? "当前正在使用的配置" : "设为当前使用")
 
-                TextField("Model", text: $model, prompt: Text("gpt-4o-mini"))
-                    .textFieldStyle(.roundedBorder)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(profile.displayName)
+                                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                        .lineLimit(1)
 
-                HStack {
-                    if showAPIKey {
-                        TextField("API Key", text: $apiKey, prompt: Text("sk-..."))
-                            .textFieldStyle(.roundedBorder)
-                    } else {
-                        SecureField("API Key", text: $apiKey, prompt: Text("sk-..."))
-                            .textFieldStyle(.roundedBorder)
+                                    if isActive {
+                                        Text("当前使用")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.14))
+                                            .clipShape(Capsule())
+                                    }
+
+                                    if !profile.isReadyForRequest {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.orange)
+                                            .help("配置尚未完整（缺少有效的 Base URL、Model 或 API Key）")
+                                    }
+                                }
+
+                                let modelText = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let hostText = profile.hostSummary
+                                let subtitle = [modelText, hostText].filter { !$0.isEmpty }.joined(separator: " · ")
+                                Text(subtitle.isEmpty ? "未填写接口信息" : subtitle)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            HStack(spacing: 6) {
+                                Button {
+                                    duplicateProfile(profile)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("复制此配置")
+
+                                Button {
+                                    deleteProfile(id: profile.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(profiles.count > 1 ? Color.secondary : Color.secondary.opacity(0.35))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(profiles.count <= 1)
+                                .help(profiles.count > 1 ? "删除此配置" : "至少保留一个配置")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isSelected ? Color.accentColor.opacity(0.11) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.16), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedProfileID = profile.id
+                            showAPIKey = false
+                        }
                     }
-                    Button {
-                        showAPIKey.toggle()
-                    } label: {
-                        Image(systemName: showAPIKey ? "eye.slash" : "eye")
-                    }
-                    .buttonStyle(.borderless)
-                    .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
                 }
-
-                Text("本地 Ollama 接口可留空 API Key；未填写时也会自动回退读取环境变量 OPENAI_API_KEY。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             } header: {
                 HStack {
                     Text("模型与接口配置")
                     Spacer()
-                    HStack(spacing: 6) {
-                        Button("OpenAI") {
-                            baseURL = "https://api.openai.com/v1"
-                            model = "gpt-4o-mini"
+                    Menu {
+                        Button("OpenAI (gpt-4o-mini)") {
+                            addProfile(.presetOpenAI())
                         }
-                        .controlSize(.small)
-                        Button("DeepSeek") {
-                            baseURL = "https://api.deepseek.com/v1"
-                            model = "deepseek-chat"
+                        Button("DeepSeek (deepseek-chat)") {
+                            addProfile(.presetDeepSeek())
                         }
-                        .controlSize(.small)
-                        Button("Ollama") {
-                            baseURL = "http://localhost:11434/v1"
-                            model = "qwen2.5-coder:7b"
+                        Button("Ollama (本地模型)") {
+                            addProfile(.presetOllama())
                         }
-                        .controlSize(.small)
+                        Divider()
+                        Button("空白配置") {
+                            addProfile(AIModelProfile(name: "新配置", baseURL: "", model: "", apiKey: ""))
+                        }
+                    } label: {
+                        Label("新增配置", systemImage: "plus")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .controlSize(.small)
+                }
+            }
+
+            if let index = selectedProfileIndex {
+                let isSelectedActive = profiles[index].id == activeProfileID
+                Section {
+                    TextField(
+                        "配置名称",
+                        text: $profiles[index].name,
+                        prompt: Text("例如：OpenAI / DeepSeek / 公司网关")
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    TextField(
+                        "Base URL",
+                        text: $profiles[index].baseURL,
+                        prompt: Text("https://api.openai.com/v1")
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    TextField(
+                        "Model",
+                        text: $profiles[index].model,
+                        prompt: Text("gpt-4o-mini")
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    HStack {
+                        if showAPIKey {
+                            TextField("API Key", text: $profiles[index].apiKey, prompt: Text("sk-..."))
+                                .textFieldStyle(.roundedBorder)
+                        } else {
+                            SecureField("API Key", text: $profiles[index].apiKey, prompt: Text("sk-..."))
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        Button {
+                            showAPIKey.toggle()
+                        } label: {
+                            Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+                    }
+
+                    Text("本地 Ollama 接口可留空 API Key；未填写时也会自动回退读取环境变量 OPENAI_API_KEY。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    HStack {
+                        Text("配置详情")
+                        if !isSelectedActive {
+                            Button("设为当前使用") {
+                                activeProfileID = profiles[index].id
+                            }
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Button("OpenAI") {
+                                applyPreset(.presetOpenAI(), to: index)
+                            }
+                            .controlSize(.small)
+                            Button("DeepSeek") {
+                                applyPreset(.presetDeepSeek(), to: index)
+                            }
+                            .controlSize(.small)
+                            Button("Ollama") {
+                                applyPreset(.presetOllama(), to: index)
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
             }
@@ -505,12 +658,62 @@ struct AISettingsView: View {
         )
     }
 
+    private func addProfile(_ profile: AIModelProfile) {
+        profiles.append(profile)
+        selectedProfileID = profile.id
+        showAPIKey = false
+    }
+
+    private func duplicateProfile(_ profile: AIModelProfile) {
+        let copy = AIModelProfile(
+            name: "\(profile.displayName) 副本",
+            baseURL: profile.baseURL,
+            model: profile.model,
+            apiKey: profile.apiKey
+        )
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles.insert(copy, at: idx + 1)
+        } else {
+            profiles.append(copy)
+        }
+        selectedProfileID = copy.id
+        showAPIKey = false
+    }
+
+    private func deleteProfile(id: UUID) {
+        guard profiles.count > 1 else { return }
+        profiles.removeAll { $0.id == id }
+        if activeProfileID == id, let first = profiles.first {
+            activeProfileID = first.id
+        }
+        if selectedProfileID == id {
+            selectedProfileID = activeProfileID
+        }
+        showAPIKey = false
+    }
+
+    private func applyPreset(_ preset: AIModelProfile, to index: Int) {
+        guard profiles.indices.contains(index) else { return }
+        let currentName = profiles[index].name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replaceableNames: Set<String> = ["", "OpenAI", "DeepSeek", "Ollama", "新配置", "默认配置"]
+        if replaceableNames.contains(currentName) {
+            profiles[index].name = preset.name
+        }
+        profiles[index].baseURL = preset.baseURL
+        profiles[index].model = preset.model
+    }
+
     private func loadInitialState() {
         selectedTab = appState.settingsInitialTab
         let current = appState.aiConfig
-        baseURL = current.baseURL
-        model = current.model
-        apiKey = current.apiKey
+        profiles = current.profiles.isEmpty ? [AIModelProfile.presetOpenAI()] : current.profiles
+        if profiles.contains(where: { $0.id == current.activeProfileID }) {
+            activeProfileID = current.activeProfileID
+        } else {
+            activeProfileID = profiles[0].id
+        }
+        selectedProfileID = activeProfileID
+        showAPIKey = false
         language = current.language
         useConventionalCommits = current.useConventionalCommits
         promptOverrides = current.promptOverrides
@@ -526,9 +729,8 @@ struct AISettingsView: View {
 
     private func saveAndDismiss() {
         let updated = AIConfig(
-            baseURL: baseURL,
-            model: model,
-            apiKey: apiKey,
+            profiles: profiles,
+            activeProfileID: activeProfileID,
             language: language,
             useConventionalCommits: useConventionalCommits,
             customPrompt: "",

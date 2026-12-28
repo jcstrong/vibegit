@@ -71,6 +71,8 @@ struct AIAssistantDrawerView: View {
                 }
             }
 
+            modelProfileSwitcherMenu
+
             Button {
                 Task { await appState.startNewAIChatSession() }
             } label: {
@@ -93,6 +95,51 @@ struct AIAssistantDrawerView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var modelProfileSwitcherMenu: some View {
+        let active = appState.aiConfig.activeProfile
+        return Menu {
+            ForEach(appState.aiConfig.profiles) { profile in
+                Button {
+                    appState.selectActiveAIModelProfile(id: profile.id)
+                } label: {
+                    let subtitle = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let labelText = subtitle.isEmpty || subtitle == profile.displayName
+                        ? profile.displayName
+                        : "\(profile.displayName) (\(subtitle))"
+                    if profile.id == active.id {
+                        Label(labelText, systemImage: "checkmark")
+                    } else {
+                        Text(labelText)
+                    }
+                }
+            }
+            Divider()
+            Button {
+                appState.openSettings(tab: .aiModel)
+            } label: {
+                Label("管理模型配置…", systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10))
+                    .foregroundStyle(active.isReadyForRequest ? Color.accentColor : Color.orange)
+                Text(active.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: 120, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.secondary.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("当前 AI 模型配置：\(active.displayName)（\(active.model)），点击可快速切换")
     }
 
     // MARK: - Level 1: Session History List

@@ -2700,6 +2700,16 @@ final class AppState {
         statusBanner = "已保存 AI 配置"
     }
 
+    func selectActiveAIModelProfile(id: UUID) {
+        guard let target = aiConfig.profiles.first(where: { $0.id == id }) else { return }
+        guard aiConfig.activeProfileID != id else { return }
+        var updated = aiConfig
+        updated.activeProfileID = id
+        aiConfig = updated
+        updated.save()
+        statusBanner = "已切换 AI 模型配置：\(target.displayName)"
+    }
+
     func cancelAnalyzeError() {
         analyzeErrorTask?.cancel()
         analyzeErrorTask = nil

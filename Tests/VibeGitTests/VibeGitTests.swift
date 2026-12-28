@@ -4070,6 +4070,93 @@ struct VibeGitTests {
         #expect(state.activeWorkspaceTabID == tabBID)
     }
 
+    @Test("AIConfig supports multiple model profiles, legacy migration, and active profile switching")
+    func aiConfigMultiProfilePersistenceAndMigration() throws {
+        let suiteName = "vibegit.test.multiprofile.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Legacy single-profile keys migrate cleanly into one inferred profile
+        defaults.set("https://api.deepseek.com/v1", forKey: "vibegit.ai.baseURL")
+        defaults.set("deepseek-chat", forKey: "vibegit.ai.model")
+        defaults.set("sk-legacy", forKey: "vibegit.ai.apiKey")
+
+        let migrated = AIConfig.load(from: defaults)
+        #expect(migrated.profiles.count == 1)
+        #expect(migrated.activeProfile.name == "DeepSeek")
+        #expect(migrated.baseURL == "https://api.deepseek.com/v1")
+        #expect(migrated.model == "deepseek-chat")
+        #expect(migrated.apiKey == "sk-legacy")
+        #expect(migrated.isReadyForRequest == true)
+
+        // 2. Saving multiple profiles persists all profiles, active selection, and syncs legacy keys
+        let openAI = AIModelProfile(
+            name: "  OpenAI Work  ",
+            baseURL: " https://api.openai.com/v1 ",
+            model: " gpt-4o-mini ",
+            apiKey: " sk-openai "
+        )
+        let ollama = AIModelProfile(
+            name: "Local Ollama",
+            baseURL: "http://localhost:11434/v1",
+            model: "qwen2.5-coder:7b",
+            apiKey: ""
+        )
+        let deepSeek = AIModelProfile(
+            name: "DeepSeek",
+            baseURL: "https://api.deepseek.com/v1",
+            model: "deepseek-reasoner",
+            apiKey: ""
+        )
+
+        let multi = AIConfig(
+            profiles: [openAI, ollama, deepSeek],
+            activeProfileID: ollama.id
+        )
+        multi.save(to: defaults)
+
+        let loaded = AIConfig.load(from: defaults)
+        #expect(loaded.profiles.count == 3)
+        #expect(loaded.activeProfileID == ollama.id)
+        #expect(loaded.activeProfile.displayName == "Local Ollama")
+        #expect(loaded.baseURL == "http://localhost:11434/v1")
+        #expect(loaded.model == "qwen2.5-coder:7b")
+        #expect(loaded.apiKey == "")
+        #expect(loaded.isReadyForRequest == true)
+
+        // Legacy keys are synced to the active profile
+        #expect(defaults.string(forKey: "vibegit.ai.baseURL") == "http://localhost:11434/v1")
+        #expect(defaults.string(forKey: "vibegit.ai.model") == "qwen2.5-coder:7b")
+        #expect(defaults.string(forKey: "vibegit.ai.apiKey") == "")
+
+        // Saved non-active profiles are trimmed and preserved
+        let loadedOpenAI = try #require(loaded.profiles.first(where: { $0.id == openAI.id }))
+        #expect(loadedOpenAI.name == "OpenAI Work")
+        #expect(loadedOpenAI.baseURL == "https://api.openai.com/v1")
+        #expect(loadedOpenAI.model == "gpt-4o-mini")
+        #expect(loadedOpenAI.apiKey == "sk-openai")
+
+        // 3. Switching activeProfileID updates computed accessors and readiness
+        var switched = loaded
+        switched.activeProfileID = deepSeek.id
+        #expect(switched.baseURL == "https://api.deepseek.com/v1")
+        #expect(switched.model == "deepseek-reasoner")
+        #expect(switched.isReadyForRequest == false)
+
+        switched.activeProfileID = openAI.id
+        #expect(switched.baseURL == "https://api.openai.com/v1")
+        #expect(switched.apiKey == "sk-openai")
+        #expect(switched.isReadyForRequest == true)
+
+        // 4. Empty profiles or invalid activeProfileID falls back safely
+        let fallbackEmpty = AIConfig(profiles: [], activeProfileID: UUID())
+        #expect(fallbackEmpty.profiles.count == 1)
+        #expect(fallbackEmpty.activeProfileID == fallbackEmpty.profiles[0].id)
+
+        let fallbackInvalid = AIConfig(profiles: [openAI, ollama], activeProfileID: UUID())
+        #expect(fallbackInvalid.activeProfileID == openAI.id)
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

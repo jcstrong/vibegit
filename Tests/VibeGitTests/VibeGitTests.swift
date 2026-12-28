@@ -4157,6 +4157,195 @@ struct VibeGitTests {
         #expect(fallbackInvalid.activeProfileID == openAI.id)
     }
 
+    @Test("WorkingFileDragPayload round-trips JSON and rejects non-prefixed strings")
+    func workingFileDragPayloadRoundTrip() {
+        let payload = WorkingFileDragPayload(
+            sourceZone: .tracked,
+            paths: ["Sources/A.swift", "Sources/中文 文件.swift"]
+        )
+        let encoded = payload.encodedString()
+        #expect(encoded != nil)
+        #expect(encoded?.hasPrefix(WorkingFileDragPayload.prefix) == true)
+
+        let decoded = encoded.flatMap { WorkingFileDragPayload.decode(from: $0) }
+        #expect(decoded == payload)
+
+        #expect(WorkingFileDragPayload.decode(from: "plain text") == nil)
+        #expect(WorkingFileDragPayload.decode(from: "{\"sourceZone\":\"tracked\",\"paths\":[]}") == nil)
+        #expect(WorkingFileDragPayload.decode(from: WorkingFileDragPayload.prefix + "not-json") == nil)
+    }
+
+    @Test("GitRunner.status merges D and ?? entries after git rm --cached")
+    func gitRunnerStatusMergesCachedDeletion() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-unversioned-status-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let trackedURL = tempDir.appendingPathComponent("keep-local.txt")
+        try "local content\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "keep-local.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial"], in: repoPath)
+        try runSyncGit(["rm", "--cached", "keep-local.txt"], in: repoPath)
+
+        let runner = GitRunner()
+        let status = try await runner.status(at: repoPath)
+        let matching = status.filter { $0.path == "keep-local.txt" }
+        #expect(matching.count == 1)
+        #expect(matching[0].status == .deleted)
+        #expect(matching[0].hasUntrackedLocalCopy == true)
+        #expect(FileManager.default.fileExists(atPath: trackedURL.path) == true)
+    }
+
+    @Test("GitRunner.commit handles removeCachedFiles and preserves uncheckedCachedDeletions")
+    func gitRunnerCommitCachedDeletions() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-unversioned-commit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let aURL = tempDir.appendingPathComponent("a.txt")
+        let bURL = tempDir.appendingPathComponent("b.txt")
+        let cURL = tempDir.appendingPathComponent("c.txt")
+        try "a\n".write(to: aURL, atomically: true, encoding: .utf8)
+        try "b\n".write(to: bURL, atomically: true, encoding: .utf8)
+        try "c\n".write(to: cURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial"], in: repoPath)
+
+        // Modify c.txt, cache-delete a.txt and b.txt
+        try "c updated\n".write(to: cURL, atomically: true, encoding: .utf8)
+        let runner = GitRunner()
+        try await runner.removeFromIndexCached(at: repoPath, paths: ["a.txt", "b.txt"])
+
+        // Commit c.txt and a.txt while leaving b.txt unchecked
+        try await runner.commit(
+            at: repoPath,
+            files: ["c.txt"],
+            removeCachedFiles: ["a.txt"],
+            uncheckedCachedDeletions: ["b.txt"],
+            message: "remove a and update c",
+            amend: false
+        )
+
+        // a.txt removed from HEAD, kept on disk
+        let headFiles = try runSyncGitOutput(["ls-tree", "--name-only", "HEAD"], in: repoPath)
+            .split(separator: "\n").map(String.init)
+        #expect(!headFiles.contains("a.txt"))
+        #expect(headFiles.contains("b.txt"))
+        #expect(headFiles.contains("c.txt"))
+        #expect(FileManager.default.fileExists(atPath: aURL.path) == true)
+
+        // b.txt remains pending cached deletion with local copy
+        let statusAfter = try await runner.status(at: repoPath)
+        let bEntry = try #require(statusAfter.first(where: { $0.path == "b.txt" }))
+        #expect(bEntry.status == .deleted)
+        #expect(bEntry.hasUntrackedLocalCopy == true)
+        #expect(FileManager.default.fileExists(atPath: bURL.path) == true)
+    }
+
+    @Test("AppState moves files across tracked, untracked, and unversioned zones with persistence")
+    @MainActor
+    func appStateUnversionedZoneFlow() async throws {
+        let suiteName = "vibegit.test.unversioned.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-unversioned-app-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let tracked1 = tempDir.appendingPathComponent("tracked1.txt")
+        let tracked2 = tempDir.appendingPathComponent("tracked2.txt")
+        let untracked = tempDir.appendingPathComponent("scratch.log")
+        try "t1\n".write(to: tracked1, atomically: true, encoding: .utf8)
+        try "t2\n".write(to: tracked2, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "tracked1.txt", "tracked2.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial"], in: repoPath)
+        try "temp\n".write(to: untracked, atomically: true, encoding: .utf8)
+
+        let state = AppState(repoDefaults: defaults)
+        let repoID = await state.addRepo(at: repoPath, selectAfterAdd: true, persist: true)
+        let id = try #require(repoID)
+        await state.selectRepo(id: id)
+
+        // 1. Move untracked file to unversioned
+        await state.moveWorkingFiles(["scratch.log"], from: .untracked, to: .unversioned)
+        #expect(state.excludedVersionPaths.contains("scratch.log"))
+        #expect(!state.committableWorkingChanges.contains(where: { $0.path == "scratch.log" }))
+
+        state.setAllChecked(true)
+        let scratchEntry = try #require(state.workingChanges.first(where: { $0.path == "scratch.log" }))
+        #expect(scratchEntry.isChecked == false)
+
+        // Persistence check
+        let reloaded = AppState(repoDefaults: defaults)
+        #expect(reloaded.excludedVersionPathsByRepoID[id]?.contains("scratch.log") == true)
+
+        // Move untracked back and forth
+        await state.moveWorkingFiles(["scratch.log"], from: .unversioned, to: .untracked)
+        #expect(!state.excludedVersionPaths.contains("scratch.log"))
+        #expect(state.committableWorkingChanges.contains(where: { $0.path == "scratch.log" }))
+
+        await state.moveWorkingFiles(["scratch.log"], from: .untracked, to: .unversioned)
+        #expect(state.excludedVersionPaths.contains("scratch.log"))
+
+        // 2. Move tracked1.txt to unversioned -> staged deletion with local copy
+        try "t1 modified\n".write(to: tracked1, atomically: true, encoding: .utf8)
+        await state.refreshWorkingStatusOnly()
+        await state.moveWorkingFiles(["tracked1.txt"], from: .tracked, to: .unversioned)
+
+        #expect(state.excludedVersionPaths.contains("tracked1.txt"))
+        let t1Pending = try #require(state.workingChanges.first(where: { $0.path == "tracked1.txt" }))
+        #expect(t1Pending.status == .deleted)
+        #expect(t1Pending.hasUntrackedLocalCopy == true)
+        #expect(FileManager.default.fileExists(atPath: tracked1.path) == true)
+
+        // Commit deletes tracked1.txt from HEAD, keeps local file, remains in unversioned
+        state.commitMessage = "stop versioning tracked1"
+        let committed = await state.performCommit()
+        #expect(committed == true)
+
+        let headFilesAfter = try runSyncGitOutput(["ls-tree", "--name-only", "HEAD"], in: repoPath)
+            .split(separator: "\n").map(String.init)
+        #expect(!headFilesAfter.contains("tracked1.txt"))
+        #expect(headFilesAfter.contains("tracked2.txt"))
+        #expect(!headFilesAfter.contains("scratch.log"))
+        #expect(FileManager.default.fileExists(atPath: tracked1.path) == true)
+        #expect(state.excludedVersionPaths.contains("tracked1.txt"))
+        #expect(!state.committableWorkingChanges.contains(where: { $0.path == "tracked1.txt" }))
+
+        // 3. Move tracked2.txt to unversioned, then back to tracked before commit -> restored without deletion
+        try "t2 modified\n".write(to: tracked2, atomically: true, encoding: .utf8)
+        await state.refreshWorkingStatusOnly()
+        await state.moveWorkingFiles(["tracked2.txt"], from: .tracked, to: .unversioned)
+        #expect(state.excludedVersionPaths.contains("tracked2.txt"))
+
+        await state.moveWorkingFiles(["tracked2.txt"], from: .unversioned, to: .tracked)
+        #expect(!state.excludedVersionPaths.contains("tracked2.txt"))
+        let t2Restored = try #require(state.workingChanges.first(where: { $0.path == "tracked2.txt" }))
+        #expect(t2Restored.status == .modified)
+        #expect(t2Restored.isChecked == true)
+        #expect(t2Restored.hasUntrackedLocalCopy == false)
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

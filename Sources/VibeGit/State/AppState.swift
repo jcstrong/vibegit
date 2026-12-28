@@ -94,6 +94,7 @@ final class AppState {
     private let repoDefaultsKey = "vibegit.savedRepoPaths"
     private let savedSSHReposDefaultsKey = "vibegit.savedSSHRepos"
     private let repoWorkspaceMapDefaultsKey = "vibegit.savedRepoWorkspaceRoots"
+    private let excludedVersionPathsDefaultsKey = "vibegit.excludedVersionPathsByRepoID"
     private let showLogPanelDefaultsKey = "vibegit.showLogPanel"
     private let showAIDrawerDefaultsKey = "vibegit.showAIDrawer"
     private let editorFontSizeDefaultsKey = "vibegit.editorFontSize"
@@ -161,6 +162,18 @@ final class AppState {
 
     // Active repo working state (cleared on repo switch to keep memory minimal)
     var workingChanges: [FileChange] = []
+    /// Per-repository VibeGit-local paths placed in「不进行版本管理的文件」(never modifies .gitignore / .git/info/exclude).
+    var excludedVersionPathsByRepoID: [String: Set<String>] = [:]
+
+    var excludedVersionPaths: Set<String> {
+        guard let activeRepoID else { return [] }
+        return excludedVersionPathsByRepoID[activeRepoID] ?? []
+    }
+
+    var committableWorkingChanges: [FileChange] {
+        let excluded = excludedVersionPaths
+        return workingChanges.filter { !($0.status == .untracked && excluded.contains($0.path)) }
+    }
     var commits: [CommitEntry] = []
     var unpushedCommitHashes: Set<String> = []
     var hasMoreCommits: Bool = false
@@ -303,6 +316,10 @@ final class AppState {
         commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil
     ) {
         self.repoDefaults = repoDefaults
+        if let data = repoDefaults.data(forKey: excludedVersionPathsDefaultsKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            self.excludedVersionPathsByRepoID = decoded.mapValues { Set($0) }
+        }
         let generator = CommitMessageGenerator()
         self.commitMessageGenerator = generator
         self.commitMessageGenerateHandler = commitMessageGenerateHandler ?? { diffContext, config, amendMessage in
@@ -2032,7 +2049,9 @@ final class AppState {
             commitDraftsByRepoID.removeValue(forKey: removedID)
             runConfigurationsByRepo.removeValue(forKey: removedID)
             selectedRunConfigIDByRepo.removeValue(forKey: removedID)
+            excludedVersionPathsByRepoID.removeValue(forKey: removedID)
         }
+        persistExcludedVersionPaths()
         repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
         if let currentActiveID = activeRepoID, removedIDs.contains(currentActiveID) {
@@ -2060,7 +2079,9 @@ final class AppState {
             commitDraftsByRepoID.removeValue(forKey: removedID)
             runConfigurationsByRepo.removeValue(forKey: removedID)
             selectedRunConfigIDByRepo.removeValue(forKey: removedID)
+            excludedVersionPathsByRepoID.removeValue(forKey: removedID)
         }
+        persistExcludedVersionPaths()
         repos.removeAll { removedSet.contains($0.id) }
         persistRepoPaths()
 
@@ -2264,10 +2285,13 @@ final class AppState {
             async let abTask = runner.aheadBehind(at: repoPath)
             async let unpushedTask = runner.unpushedCommitHashes(at: repoPath)
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
+            let excluded = excludedVersionPathsByRepoID[repoID] ?? []
             let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
-                if let wasChecked = previousChecked[freshChanges[idx].path] {
+                if freshChanges[idx].status == .untracked && excluded.contains(freshChanges[idx].path) {
+                    freshChanges[idx].isChecked = false
+                } else if let wasChecked = previousChecked[freshChanges[idx].path] {
                     freshChanges[idx].isChecked = wasChecked
                 }
             }
@@ -2289,7 +2313,7 @@ final class AppState {
 
             if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                 repos[idx].branch = branch
-                repos[idx].dirtyCount = freshChanges.count
+                repos[idx].dirtyCount = freshChanges.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
                 repos[idx].aheadBehind = ab
             }
 
@@ -2362,10 +2386,13 @@ final class AppState {
             async let cherryPickTask = runner.isCherryPickInProgress(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
+            let excluded = excludedVersionPathsByRepoID[repoID] ?? []
             let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
-                if let wasChecked = previousChecked[freshChanges[idx].path] {
+                if freshChanges[idx].status == .untracked && excluded.contains(freshChanges[idx].path) {
+                    freshChanges[idx].isChecked = false
+                } else if let wasChecked = previousChecked[freshChanges[idx].path] {
                     freshChanges[idx].isChecked = wasChecked
                 }
             }
@@ -2413,7 +2440,7 @@ final class AppState {
 
             if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                 repos[idx].branch = branch
-                repos[idx].dirtyCount = freshChanges.count
+                repos[idx].dirtyCount = freshChanges.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
                 repos[idx].worktrees = worktrees
                 repos[idx].aheadBehind = ab
             }
@@ -2657,21 +2684,189 @@ final class AppState {
 
     // MARK: - Working Tree & Commit Actions
 
+    private func persistExcludedVersionPaths() {
+        let encodedDict = excludedVersionPathsByRepoID
+            .filter { !$0.value.isEmpty }
+            .mapValues { Array($0).sorted() }
+        if encodedDict.isEmpty {
+            repoDefaults.removeObject(forKey: excludedVersionPathsDefaultsKey)
+        } else if let data = try? JSONEncoder().encode(encodedDict) {
+            repoDefaults.set(data, forKey: excludedVersionPathsDefaultsKey)
+        }
+    }
+
+    private func isPureUnversioned(_ file: FileChange, excluded: Set<String>) -> Bool {
+        file.status == .untracked && excluded.contains(file.path)
+    }
+
     func toggleFileCheck(path: String) {
         guard let idx = workingChanges.firstIndex(where: { $0.path == path }) else { return }
+        if isPureUnversioned(workingChanges[idx], excluded: excludedVersionPaths) {
+            workingChanges[idx].isChecked = false
+            return
+        }
         workingChanges[idx].isChecked.toggle()
     }
 
     func setPathsChecked(_ paths: [String], checked: Bool) {
         let pathSet = Set(paths)
+        let excluded = excludedVersionPaths
         for idx in workingChanges.indices where pathSet.contains(workingChanges[idx].path) {
-            workingChanges[idx].isChecked = checked
+            workingChanges[idx].isChecked = isPureUnversioned(workingChanges[idx], excluded: excluded) ? false : checked
         }
     }
 
     func setAllChecked(_ checked: Bool) {
+        let excluded = excludedVersionPaths
         for idx in workingChanges.indices {
-            workingChanges[idx].isChecked = checked
+            workingChanges[idx].isChecked = isPureUnversioned(workingChanges[idx], excluded: excluded) ? false : checked
+        }
+    }
+
+    func moveWorkingFiles(
+        _ paths: [String],
+        from sourceZone: WorkingFileZone,
+        to targetZone: WorkingFileZone
+    ) async {
+        guard let repo = activeRepo,
+              repo.isGitRepo,
+              sourceZone != targetZone,
+              !paths.isEmpty else { return }
+
+        let repoID = repo.id
+        let repoPath = repo.path
+        let runner = gitRunner(for: repo)
+
+        var seen = Set<String>()
+        let uniquePaths = paths.filter { seen.insert($0).inserted }
+        let changesByPath = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0) })
+        let targetFiles = uniquePaths.compactMap { changesByPath[$0] }
+        guard !targetFiles.isEmpty else { return }
+
+        do {
+            switch targetZone {
+            case .unversioned:
+                if sourceZone == .untracked {
+                    var excluded = excludedVersionPathsByRepoID[repoID] ?? []
+                    for file in targetFiles {
+                        excluded.insert(file.path)
+                    }
+                    excludedVersionPathsByRepoID[repoID] = excluded
+                    persistExcludedVersionPaths()
+                    for idx in workingChanges.indices where seen.contains(workingChanges[idx].path) {
+                        if workingChanges[idx].status == .untracked {
+                            workingChanges[idx].isChecked = false
+                        }
+                    }
+                    if let idx = repos.firstIndex(where: { $0.id == repoID }) {
+                        repos[idx].dirtyCount = workingChanges.filter { !isPureUnversioned($0, excluded: excluded) }.count
+                    }
+                    statusBanner = targetFiles.count == 1
+                        ? "已将 \(targetFiles[0].fileName) 移至「不进行版本管理的文件」"
+                        : "已将 \(targetFiles.count) 个文件移至「不进行版本管理的文件」"
+                } else {
+                    let addedPaths = targetFiles.filter { $0.status == .added }.map(\.path)
+                    let trackedInHeadPaths = targetFiles.filter {
+                        $0.status != .untracked &&
+                        $0.status != .added &&
+                        !($0.status == .deleted && $0.hasUntrackedLocalCopy)
+                    }.map(\.path)
+
+                    if !addedPaths.isEmpty {
+                        try await runner.unstageFiles(at: repoPath, paths: addedPaths)
+                    }
+                    if !trackedInHeadPaths.isEmpty {
+                        try await runner.removeFromIndexCached(at: repoPath, paths: trackedInHeadPaths)
+                    }
+
+                    var excluded = excludedVersionPathsByRepoID[repoID] ?? []
+                    for file in targetFiles {
+                        excluded.insert(file.path)
+                    }
+                    excludedVersionPathsByRepoID[repoID] = excluded
+                    persistExcludedVersionPaths()
+
+                    await refreshWorkingStatusOnly()
+                    statusBanner = !trackedInHeadPaths.isEmpty
+                        ? "已移至「不进行版本管理的文件」，下次提交将从版本库删除并保留本地文件"
+                        : "已移至「不进行版本管理的文件」"
+                }
+
+            case .untracked:
+                if sourceZone == .unversioned {
+                    if var excluded = excludedVersionPathsByRepoID[repoID] {
+                        for file in targetFiles {
+                            excluded.remove(file.path)
+                        }
+                        if excluded.isEmpty {
+                            excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                        } else {
+                            excludedVersionPathsByRepoID[repoID] = excluded
+                        }
+                        persistExcludedVersionPaths()
+                        if let idx = repos.firstIndex(where: { $0.id == repoID }) {
+                            repos[idx].dirtyCount = workingChanges.filter { !isPureUnversioned($0, excluded: excluded) }.count
+                        }
+                    }
+                    statusBanner = targetFiles.count == 1
+                        ? "已将 \(targetFiles[0].fileName) 移至「未进行版本管理的文件」"
+                        : "已将 \(targetFiles.count) 个文件移至「未进行版本管理的文件」"
+                } else {
+                    if var excluded = excludedVersionPathsByRepoID[repoID] {
+                        for file in targetFiles {
+                            excluded.remove(file.path)
+                        }
+                        if excluded.isEmpty {
+                            excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                        } else {
+                            excludedVersionPathsByRepoID[repoID] = excluded
+                        }
+                        persistExcludedVersionPaths()
+                    }
+                    let addedPaths = targetFiles.filter { $0.status == .added }.map(\.path)
+                    let trackedInHeadPaths = targetFiles.filter {
+                        $0.status != .untracked &&
+                        $0.status != .added &&
+                        !($0.status == .deleted && $0.hasUntrackedLocalCopy)
+                    }.map(\.path)
+
+                    if !addedPaths.isEmpty {
+                        try await runner.unstageFiles(at: repoPath, paths: addedPaths)
+                    }
+                    if !trackedInHeadPaths.isEmpty {
+                        try await runner.removeFromIndexCached(at: repoPath, paths: trackedInHeadPaths)
+                    }
+                    await refreshWorkingStatusOnly()
+                    statusBanner = !trackedInHeadPaths.isEmpty
+                        ? "已移至「未进行版本管理的文件」，下次提交将从版本库删除并保留本地文件"
+                        : "已移至「未进行版本管理的文件」"
+                }
+
+            case .tracked:
+                if var excluded = excludedVersionPathsByRepoID[repoID] {
+                    for file in targetFiles {
+                        excluded.remove(file.path)
+                    }
+                    if excluded.isEmpty {
+                        excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                    } else {
+                        excludedVersionPathsByRepoID[repoID] = excluded
+                    }
+                    persistExcludedVersionPaths()
+                }
+                let pathsToStage = targetFiles.map(\.path)
+                try await runner.stageFiles(at: repoPath, paths: pathsToStage)
+                await refreshWorkingStatusOnly()
+                let stageSet = Set(pathsToStage)
+                for idx in workingChanges.indices where stageSet.contains(workingChanges[idx].path) {
+                    workingChanges[idx].isChecked = true
+                }
+                statusBanner = targetFiles.count == 1
+                    ? "已将 \(targetFiles[0].fileName) 添加到「更改」"
+                    : "已将 \(targetFiles.count) 个文件添加到「更改」"
+            }
+        } catch {
+            reportError(error, title: "移动文件失败")
         }
     }
 
@@ -2873,8 +3068,13 @@ final class AppState {
         guard let repo = activeRepo, canCommit else { return false }
         let repoID = repo.id
         let repoPath = repo.path
-        let checkedFiles = workingChanges.filter(\.isChecked)
-        let selectedFiles = checkedFiles.map(\.path)
+        let excluded = excludedVersionPaths
+        let checkedFiles = workingChanges.filter { $0.isChecked && !isPureUnversioned($0, excluded: excluded) }
+        let filesToAdd = checkedFiles.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }.map(\.path)
+        let filesToRemoveCached = checkedFiles.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }.map(\.path)
+        let uncheckedCachedDeletions = workingChanges.filter {
+            !$0.isChecked && $0.status == .deleted && $0.hasUntrackedLocalCopy
+        }.map(\.path)
         let amend = isAmend
         let messageToCommit: String
 
@@ -2922,7 +3122,9 @@ final class AppState {
         do {
             try await gitRunner(for: repo).commit(
                 at: repoPath,
-                files: selectedFiles,
+                files: filesToAdd,
+                removeCachedFiles: filesToRemoveCached,
+                uncheckedCachedDeletions: uncheckedCachedDeletions,
                 message: messageToCommit,
                 amend: amend
             )
@@ -3119,6 +3321,16 @@ final class AppState {
         guard let repo = activeRepo else { return }
         do {
             try await gitRunner(for: repo).revertFile(at: repo.path, file: file)
+            if file.status == .deleted && file.hasUntrackedLocalCopy,
+               var excluded = excludedVersionPathsByRepoID[repo.id] {
+                excluded.remove(file.path)
+                if excluded.isEmpty {
+                    excludedVersionPathsByRepoID.removeValue(forKey: repo.id)
+                } else {
+                    excludedVersionPathsByRepoID[repo.id] = excluded
+                }
+                persistExcludedVersionPaths()
+            }
             if let previewTab = workspaceTabs.first(where: {
                 $0.kind == .diffPreview && $0.target.filePath == file.path
             }) {

@@ -27,7 +27,7 @@ struct ActivityBarView: View {
             ActivityIconButton(
                 systemImage: "arrow.triangle.branch",
                 isActive: appState.activeSidebarTab == .git,
-                badgeCount: appState.workingChanges.count,
+                badgeCount: appState.committableWorkingChanges.count,
                 tooltip: "Git 源代码管理"
             ) {
                 appState.selectSidebarTab(.git)

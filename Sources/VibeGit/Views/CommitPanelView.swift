@@ -29,7 +29,7 @@ struct CommitPanelView: View {
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("提交 (\(appState.workingChanges.count))")
+                Text("提交 (\(appState.committableWorkingChanges.count))")
                     .font(XcodeTheme.panelHeader)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -190,6 +190,7 @@ struct CommitPanelView: View {
                             selectedFilePath: selectedWorkingPath,
                             installedEditors: appState.installedEditors,
                             defaultEditorName: appState.defaultExternalEditor.name,
+                            excludedPaths: appState.excludedVersionPaths,
                             onSelectFile: { file in
                                 appState.requestDiffPreviewNavigationWithUnsavedGuard(targetPath: file.path) {
                                     await appState.openWorkingDiff(for: file)
@@ -233,6 +234,11 @@ struct CommitPanelView: View {
                             },
                             onDiscardFile: { file in
                                 appState.requestDiscardFile(file)
+                            },
+                            onMoveFilesToZone: { paths, sourceZone, targetZone in
+                                Task {
+                                    await appState.moveWorkingFiles(paths, from: sourceZone, to: targetZone)
+                                }
                             }
                         )
                     }
@@ -240,7 +246,7 @@ struct CommitPanelView: View {
             } second: {
                 // Bottom: Compact resizable multiline commit composer (~160pt default)
                 VStack(alignment: .leading, spacing: 6) {
-                    let checkedCount = appState.workingChanges.filter(\.isChecked).count
+                    let checkedCount = appState.committableWorkingChanges.filter(\.isChecked).count
                     HStack(spacing: 6) {
                         Toggle("Amend", isOn: Binding(
                             get: { appState.isAmend },

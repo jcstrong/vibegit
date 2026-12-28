@@ -27,6 +27,7 @@ struct ChangeFileTreeView: View {
     let selectedFilePath: String?
     let installedEditors: [ExternalEditor]
     let defaultEditorName: String
+    var excludedPaths: Set<String> = []
 
     var onSelectFile: (FileChange) -> Void
     var onDoubleClickFile: (FileChange) -> Void
@@ -37,6 +38,7 @@ struct ChangeFileTreeView: View {
     var onSetPathsChecked: (([String], Bool) -> Void)?
     var onDiscardFile: ((FileChange) -> Void)?
     var onOpenWorkingCopy: ((FileChange) -> Void)?
+    var onMoveFilesToZone: (([String], WorkingFileZone, WorkingFileZone) -> Void)? = nil
 
     @State private var collapsedDirectoryIDs: Set<String> = []
     @State private var collapsedGroupIDs: Set<String> = []
@@ -47,19 +49,42 @@ struct ChangeFileTreeView: View {
     @State private var cachedSortedFlatFiles: [FileChange] = []
     @State private var cachedTrackedTreeNodes: [ChangeTreeNode] = []
     @State private var cachedUntrackedTreeNodes: [ChangeTreeNode] = []
+    @State private var cachedUnversionedTreeNodes: [ChangeTreeNode] = []
     @State private var cachedTrackedFlatFiles: [FileChange] = []
     @State private var cachedUntrackedFlatFiles: [FileChange] = []
-
-    private var checkedPathSet: Set<String> {
-        Set(files.filter(\.isChecked).map(\.path))
-    }
+    @State private var cachedUnversionedFlatFiles: [FileChange] = []
+    @State private var targetedDropZone: WorkingFileZone?
 
     private var trackedFiles: [FileChange] {
         files.filter { $0.status != .untracked }
     }
 
     private var untrackedFiles: [FileChange] {
-        files.filter { $0.status == .untracked }
+        files
+            .filter { ($0.status == .untracked || $0.hasUntrackedLocalCopy) && !excludedPaths.contains($0.path) }
+            .map {
+                FileChange(
+                    path: $0.path,
+                    status: .untracked,
+                    isChecked: $0.status == .untracked ? $0.isChecked : false,
+                    oldPath: nil,
+                    hasUntrackedLocalCopy: $0.hasUntrackedLocalCopy
+                )
+            }
+    }
+
+    private var unversionedFiles: [FileChange] {
+        files
+            .filter { excludedPaths.contains($0.path) && ($0.status == .untracked || $0.hasUntrackedLocalCopy) }
+            .map {
+                FileChange(
+                    path: $0.path,
+                    status: .untracked,
+                    isChecked: false,
+                    oldPath: nil,
+                    hasUntrackedLocalCopy: $0.hasUntrackedLocalCopy
+                )
+            }
     }
 
     private func sortFlatFiles(_ list: [FileChange]) -> [FileChange] {
@@ -74,10 +99,13 @@ struct ChangeFileTreeView: View {
         if isWorkingTree {
             let tracked = trackedFiles
             let untracked = untrackedFiles
+            let unversioned = unversionedFiles
             cachedTrackedTreeNodes = ChangeFileTree.build(from: tracked, compactFolders: true)
             cachedUntrackedTreeNodes = ChangeFileTree.build(from: untracked, compactFolders: true)
+            cachedUnversionedTreeNodes = ChangeFileTree.build(from: unversioned, compactFolders: true)
             cachedTrackedFlatFiles = sortFlatFiles(tracked)
             cachedUntrackedFlatFiles = sortFlatFiles(untracked)
+            cachedUnversionedFlatFiles = sortFlatFiles(unversioned)
         } else {
             cachedTreeNodes = ChangeFileTree.build(from: files, compactFolders: true)
             cachedSortedFlatFiles = sortFlatFiles(files)
@@ -86,37 +114,68 @@ struct ChangeFileTreeView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
+            LazyVStack(alignment: .leading, spacing: 4) {
                 if isWorkingTree {
-                    if !trackedFiles.isEmpty {
-                        changeGroupSection(
-                            id: "group:tracked",
-                            title: "更改",
-                            groupFiles: trackedFiles,
-                            treeNodes: cachedTrackedTreeNodes,
-                            flatFiles: cachedTrackedFlatFiles
-                        )
-                    }
-                    if !untrackedFiles.isEmpty {
-                        changeGroupSection(
-                            id: "group:untracked",
-                            title: "未进行版本管理的文件",
-                            groupFiles: untrackedFiles,
-                            treeNodes: cachedUntrackedTreeNodes,
-                            flatFiles: cachedUntrackedFlatFiles
-                        )
-                    }
+                    changeGroupSection(
+                        id: "group:tracked",
+                        zone: .tracked,
+                        title: "更改",
+                        showCheckbox: true,
+                        emptyHint: "拖拽文件到此处以添加到更改",
+                        groupFiles: trackedFiles,
+                        treeNodes: cachedTrackedTreeNodes,
+                        flatFiles: cachedTrackedFlatFiles
+                    )
+                    changeGroupSection(
+                        id: "group:untracked",
+                        zone: .untracked,
+                        title: "未进行版本管理的文件",
+                        showCheckbox: true,
+                        emptyHint: "拖拽文件到此处",
+                        groupFiles: untrackedFiles,
+                        treeNodes: cachedUntrackedTreeNodes,
+                        flatFiles: cachedUntrackedFlatFiles
+                    )
+                    changeGroupSection(
+                        id: "group:unversioned",
+                        zone: .unversioned,
+                        title: "不进行版本管理的文件",
+                        showCheckbox: false,
+                        emptyHint: "拖拽文件到此处，提交时自动排除",
+                        groupFiles: unversionedFiles,
+                        treeNodes: cachedUnversionedTreeNodes,
+                        flatFiles: cachedUnversionedFlatFiles
+                    )
                 } else if viewMode == .tree {
                     ForEach(flattenedVisibleNodes(from: cachedTreeNodes, groupID: nil, baseDepth: 0), id: \.id) { item in
                         if item.node.isDirectory {
-                            directoryRow(node: item.node, depth: item.depth, collapseKey: item.collapseKey)
+                            directoryRow(
+                                node: item.node,
+                                depth: item.depth,
+                                collapseKey: item.collapseKey,
+                                zone: nil,
+                                showCheckbox: false,
+                                zoneCheckedPaths: []
+                            )
                         } else if let file = item.node.file {
-                            fileRow(file: file, depth: item.depth, showDirectorySuffix: false)
+                            fileRow(
+                                file: file,
+                                depth: item.depth,
+                                showDirectorySuffix: false,
+                                zone: nil,
+                                showCheckbox: false
+                            )
                         }
                     }
                 } else {
                     ForEach(cachedSortedFlatFiles) { file in
-                        fileRow(file: file, depth: 0, showDirectorySuffix: true)
+                        fileRow(
+                            file: file,
+                            depth: 0,
+                            showDirectorySuffix: true,
+                            zone: nil,
+                            showCheckbox: false
+                        )
                     }
                 }
             }
@@ -128,6 +187,9 @@ struct ChangeFileTreeView: View {
             rebuildCaches()
         }
         .onChange(of: files) { _, _ in
+            rebuildCaches()
+        }
+        .onChange(of: excludedPaths) { _, _ in
             rebuildCaches()
         }
     }
@@ -168,63 +230,169 @@ struct ChangeFileTreeView: View {
     @ViewBuilder
     private func changeGroupSection(
         id: String,
+        zone: WorkingFileZone,
         title: String,
+        showCheckbox: Bool,
+        emptyHint: String,
         groupFiles: [FileChange],
         treeNodes: [ChangeTreeNode],
         flatFiles: [FileChange]
     ) -> some View {
         let isCollapsed = collapsedGroupIDs.contains(id)
+        let isDropTargeted = (targetedDropZone == zone)
+        let zoneCheckedPaths = Set(groupFiles.filter(\.isChecked).map(\.path))
         let state = groupCheckState(for: groupFiles)
 
-        HStack(spacing: 5) {
-            Button {
-                toggleGroupCollapse(id)
-            } label: {
-                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 12, height: 14)
-            }
-            .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 5) {
+                Button {
+                    toggleGroupCollapse(id)
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12, height: 14)
+                }
+                .buttonStyle(.plain)
 
-            TriStateCheckbox(state: state) {
-                let targetChecked = (state != .checked)
-                onSetPathsChecked?(groupFiles.map(\.path), targetChecked)
-            }
-
-            Text(title)
-                .font(XcodeTheme.sidebarFolder)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-
-            Text("\(groupFiles.count)")
-                .font(XcodeTheme.sidebarSecondary)
-                .foregroundStyle(.tertiary)
-
-            Spacer(minLength: 4)
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            toggleGroupCollapse(id)
-        }
-
-        if !isCollapsed {
-            if viewMode == .tree {
-                ForEach(flattenedVisibleNodes(from: treeNodes, groupID: id, baseDepth: 1)) { item in
-                    if item.node.isDirectory {
-                        directoryRow(node: item.node, depth: item.depth, collapseKey: item.collapseKey)
-                    } else if let file = item.node.file {
-                        fileRow(file: file, depth: item.depth, showDirectorySuffix: false)
+                if showCheckbox && !groupFiles.isEmpty {
+                    TriStateCheckbox(state: state) {
+                        let targetChecked = (state != .checked)
+                        onSetPathsChecked?(groupFiles.map(\.path), targetChecked)
                     }
                 }
-            } else {
-                ForEach(flatFiles) { file in
-                    fileRow(file: file, depth: 1, showDirectorySuffix: true)
+
+                Text(title)
+                    .font(XcodeTheme.sidebarFolder)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text("\(groupFiles.count)")
+                    .font(XcodeTheme.sidebarSecondary)
+                    .foregroundStyle(.tertiary)
+
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleGroupCollapse(id)
+            }
+
+            if !isCollapsed {
+                if groupFiles.isEmpty {
+                    Text(emptyHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 24)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if viewMode == .tree {
+                    ForEach(flattenedVisibleNodes(from: treeNodes, groupID: id, baseDepth: 1)) { item in
+                        if item.node.isDirectory {
+                            directoryRow(
+                                node: item.node,
+                                depth: item.depth,
+                                collapseKey: item.collapseKey,
+                                zone: zone,
+                                showCheckbox: showCheckbox,
+                                zoneCheckedPaths: zoneCheckedPaths
+                            )
+                        } else if let file = item.node.file {
+                            fileRow(
+                                file: file,
+                                depth: item.depth,
+                                showDirectorySuffix: false,
+                                zone: zone,
+                                showCheckbox: showCheckbox
+                            )
+                        }
+                    }
+                } else {
+                    ForEach(flatFiles) { file in
+                        fileRow(
+                            file: file,
+                            depth: 1,
+                            showDirectorySuffix: true,
+                            zone: zone,
+                            showCheckbox: showCheckbox
+                        )
+                    }
                 }
             }
         }
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius + 2, style: .continuous)
+                .fill(isDropTargeted ? XcodeTheme.brandAccent.opacity(0.08) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius + 2, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted ? XcodeTheme.brandAccent : Color.clear,
+                    lineWidth: 1.5
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius + 2, style: .continuous))
+        .dropDestination(for: String.self) { items, _ in
+            handleDrop(items, to: zone)
+        } isTargeted: { isTargeted in
+            if isTargeted {
+                targetedDropZone = zone
+            } else if targetedDropZone == zone {
+                targetedDropZone = nil
+            }
+        }
+    }
+
+    private func handleDrop(_ items: [String], to targetZone: WorkingFileZone) -> Bool {
+        targetedDropZone = nil
+        var movedAny = false
+        var pathsBySource: [WorkingFileZone: [String]] = [:]
+
+        for item in items {
+            guard let payload = WorkingFileDragPayload.decode(from: item),
+                  payload.sourceZone != targetZone,
+                  !payload.paths.isEmpty else {
+                continue
+            }
+            pathsBySource[payload.sourceZone, default: []].append(contentsOf: payload.paths)
+        }
+
+        for (sourceZone, paths) in pathsBySource {
+            movedAny = true
+            onMoveFilesToZone?(paths, sourceZone, targetZone)
+        }
+        return movedAny
+    }
+
+    private func dragPayloadString(zone: WorkingFileZone, paths: [String]) -> String {
+        WorkingFileDragPayload(sourceZone: zone, paths: paths).encodedString() ?? ""
+    }
+
+    @ViewBuilder
+    private func dragPreviewPill(icon: String, label: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(XcodeTheme.brandAccent)
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(XcodeTheme.islandHeaderSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(XcodeTheme.brandAccent.opacity(0.6), lineWidth: 1)
+        )
     }
 
     private let indentStep: CGFloat = 14
@@ -245,9 +413,16 @@ struct ChangeFileTreeView: View {
     }
 
     @ViewBuilder
-    private func directoryRow(node: ChangeTreeNode, depth: Int, collapseKey: String) -> some View {
+    private func directoryRow(
+        node: ChangeTreeNode,
+        depth: Int,
+        collapseKey: String,
+        zone: WorkingFileZone?,
+        showCheckbox: Bool,
+        zoneCheckedPaths: Set<String>
+    ) -> some View {
         let isCollapsed = collapsedDirectoryIDs.contains(collapseKey)
-        HStack(spacing: 5) {
+        let rowContent = HStack(spacing: 5) {
             Button {
                 toggleCollapse(collapseKey)
             } label: {
@@ -258,8 +433,8 @@ struct ChangeFileTreeView: View {
             }
             .buttonStyle(.plain)
 
-            if isWorkingTree {
-                let state = node.checkState(checkedPaths: checkedPathSet)
+            if isWorkingTree && showCheckbox {
+                let state = node.checkState(checkedPaths: zoneCheckedPaths)
                 TriStateCheckbox(state: state) {
                     let targetChecked = (state != .checked)
                     onSetPathsChecked?(node.leafPaths, targetChecked)
@@ -293,18 +468,34 @@ struct ChangeFileTreeView: View {
             toggleCollapse(collapseKey)
         }
         .help(node.fullPath)
+
+        if isWorkingTree, let zone, !node.leafPaths.isEmpty {
+            rowContent
+                .draggable(dragPayloadString(zone: zone, paths: node.leafPaths)) {
+                    dragPreviewPill(icon: "folder.fill", label: "\(node.name) (\(node.fileCount))")
+                }
+        } else {
+            rowContent
+        }
     }
 
     @ViewBuilder
-    private func fileRow(file: FileChange, depth: Int, showDirectorySuffix: Bool) -> some View {
+    private func fileRow(
+        file: FileChange,
+        depth: Int,
+        showDirectorySuffix: Bool,
+        zone: WorkingFileZone?,
+        showCheckbox: Bool
+    ) -> some View {
         let isSelected = (selectedFilePath == file.path)
         let isHovered = (hoveredFilePath == file.path)
-        HStack(spacing: 5) {
+        let isUnversioned = (zone == .unversioned)
+        let rowContent = HStack(spacing: 5) {
             if viewMode == .tree {
                 Color.clear.frame(width: 12, height: 14)
             }
 
-            if isWorkingTree {
+            if isWorkingTree && showCheckbox {
                 TriStateCheckbox(state: file.isChecked ? .checked : .unchecked) {
                     onToggleFileCheck?(file.path)
                 }
@@ -314,7 +505,7 @@ struct ChangeFileTreeView: View {
 
             Text(file.fileName)
                 .font(XcodeTheme.sidebarPrimary)
-                .foregroundStyle(file.status == .deleted ? .secondary : .primary)
+                .foregroundStyle(isUnversioned || file.status == .deleted ? .secondary : .primary)
                 .strikethrough(file.status == .deleted, color: .secondary)
                 .lineLimit(1)
                 .layoutPriority(2)
@@ -342,7 +533,7 @@ struct ChangeFileTreeView: View {
                 .instantTooltip("在编辑器中打开")
             }
 
-            if isWorkingTree, let onDiscardFile {
+            if isWorkingTree && !isUnversioned, let onDiscardFile {
                 Button {
                     onDiscardFile(file)
                 } label: {
@@ -354,9 +545,9 @@ struct ChangeFileTreeView: View {
                 .instantTooltip("回滚更改 (Discard)")
             }
 
-            Text(file.status.label)
+            Text(isUnversioned ? "—" : file.status.label)
                 .font(XcodeTheme.monoBadgeBold)
-                .foregroundStyle(statusColor(file.status))
+                .foregroundStyle(isUnversioned ? Color.secondary : statusColor(file.status))
                 .frame(width: 16, alignment: .trailing)
         }
         .padding(.leading, CGFloat(depth) * indentStep + 6)
@@ -385,12 +576,27 @@ struct ChangeFileTreeView: View {
             handleFileTap(file)
         }
         .contextMenu {
-            fileContextMenu(for: file)
+            fileContextMenu(for: file, zone: zone)
         }
-        .help(fileHelpText(for: file))
+        .help(fileHelpText(for: file, zone: zone))
+
+        if isWorkingTree, let zone {
+            rowContent
+                .draggable(dragPayloadString(zone: zone, paths: [file.path])) {
+                    dragPreviewPill(icon: "doc.text", label: file.fileName)
+                }
+        } else {
+            rowContent
+        }
     }
 
-    private func fileHelpText(for file: FileChange) -> String {
+    private func fileHelpText(for file: FileChange, zone: WorkingFileZone?) -> String {
+        if zone == .unversioned {
+            return "不进行版本管理（提交时自动排除）· \(file.path)"
+        }
+        if zone == .tracked && file.status == .deleted && file.hasUntrackedLocalCopy {
+            return "下次提交将从版本库删除，本地文件保留 · \(file.path)"
+        }
         if let oldPath = file.oldPath {
             return "\(oldPath) → \(file.path)"
         }
@@ -401,7 +607,7 @@ struct ChangeFileTreeView: View {
     }
 
     @ViewBuilder
-    private func fileContextMenu(for file: FileChange) -> some View {
+    private func fileContextMenu(for file: FileChange, zone: WorkingFileZone?) -> some View {
         if isWorkingTree {
             Button {
                 onOpenInBuiltInEditor(file)
@@ -430,6 +636,34 @@ struct ChangeFileTreeView: View {
                 .disabled(file.status == .deleted)
             }
 
+            if let zone, let onMoveFilesToZone {
+                Divider()
+
+                if zone != .tracked {
+                    Button {
+                        onMoveFilesToZone([file.path], zone, .tracked)
+                    } label: {
+                        Label("添加到更改 (git add)", systemImage: "plus.circle")
+                    }
+                }
+
+                if zone != .untracked {
+                    Button {
+                        onMoveFilesToZone([file.path], zone, .untracked)
+                    } label: {
+                        Label("移至未进行版本管理的文件", systemImage: "questionmark.folder")
+                    }
+                }
+
+                if zone != .unversioned {
+                    Button {
+                        onMoveFilesToZone([file.path], zone, .unversioned)
+                    } label: {
+                        Label("移至不进行版本管理的文件", systemImage: "eye.slash")
+                    }
+                }
+            }
+
             Divider()
 
             Button {
@@ -445,7 +679,7 @@ struct ChangeFileTreeView: View {
                 Label("复制相对路径", systemImage: "doc.on.doc")
             }
 
-            if let onDiscardFile {
+            if zone != .unversioned, let onDiscardFile {
                 Divider()
                 Button(role: .destructive) {
                     onDiscardFile(file)

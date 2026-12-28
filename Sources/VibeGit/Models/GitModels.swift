@@ -14,6 +14,34 @@ enum FileChangeStatus: String, Sendable, Equatable {
     }
 }
 
+enum WorkingFileZone: String, CaseIterable, Hashable, Sendable, Codable {
+    case tracked      // 更改
+    case untracked    // 未进行版本管理的文件
+    case unversioned  // 不进行版本管理的文件
+}
+
+struct WorkingFileDragPayload: Codable, Equatable, Sendable {
+    static let prefix = "vibegit.working-file-drag:"
+
+    let sourceZone: WorkingFileZone
+    let paths: [String]
+
+    func encodedString() -> String? {
+        guard let data = try? JSONEncoder().encode(self),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return Self.prefix + json
+    }
+
+    static func decode(from string: String) -> WorkingFileDragPayload? {
+        guard string.hasPrefix(Self.prefix) else { return nil }
+        let json = String(string.dropFirst(Self.prefix.count))
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(WorkingFileDragPayload.self, from: data)
+    }
+}
+
 struct WorktreeInfo: Identifiable, Hashable, Sendable {
     var id: String { path }
     let path: String
@@ -214,17 +242,21 @@ struct FileChange: Identifiable, Hashable, Sendable {
     let status: FileChangeStatus
     var isChecked: Bool
     var oldPath: String?
+    /// True when a tracked file was removed from the index (`git rm --cached`) while its local file remains on disk.
+    var hasUntrackedLocalCopy: Bool
 
     init(
         path: String,
         status: FileChangeStatus,
         isChecked: Bool = true,
-        oldPath: String? = nil
+        oldPath: String? = nil,
+        hasUntrackedLocalCopy: Bool = false
     ) {
         self.path = path
         self.status = status
         self.isChecked = isChecked
         self.oldPath = oldPath
+        self.hasUntrackedLocalCopy = hasUntrackedLocalCopy
     }
 
     var fileName: String {

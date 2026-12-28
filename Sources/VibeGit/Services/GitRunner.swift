@@ -659,6 +659,7 @@ struct GitRunner: Sendable {
     private func parsePorcelainStatus(_ raw: String) -> [FileChange] {
         let entries = raw.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
         var changes: [FileChange] = []
+        var indexByPath: [String: Int] = [:]
         var idx = 0
 
         while idx < entries.count {
@@ -698,12 +699,28 @@ struct GitRunner: Sendable {
                 status = .modified
             }
 
-            changes.append(FileChange(
-                path: filePath,
-                status: status,
-                isChecked: status != .untracked,
-                oldPath: oldPath
-            ))
+            if let existingIdx = indexByPath[filePath] {
+                let existing = changes[existingIdx]
+                if existing.status == .deleted && status == .untracked {
+                    changes[existingIdx].hasUntrackedLocalCopy = true
+                } else if existing.status == .untracked && status == .deleted {
+                    changes[existingIdx] = FileChange(
+                        path: filePath,
+                        status: .deleted,
+                        isChecked: true,
+                        oldPath: oldPath,
+                        hasUntrackedLocalCopy: true
+                    )
+                }
+            } else {
+                indexByPath[filePath] = changes.count
+                changes.append(FileChange(
+                    path: filePath,
+                    status: status,
+                    isChecked: status != .untracked,
+                    oldPath: oldPath
+                ))
+            }
             idx += 1
         }
         return changes
@@ -1055,8 +1072,10 @@ struct GitRunner: Sendable {
         }
 
         let trackedFiles = files.filter { $0.status != .untracked }
-        if !trackedFiles.isEmpty {
-            let paths = trackedFiles.map(\.path)
+        let cachedDeletedFiles = trackedFiles.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }
+        let standardTrackedFiles = trackedFiles.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }
+        if !standardTrackedFiles.isEmpty {
+            let paths = standardTrackedFiles.map(\.path)
             let diffArgs: [String] = if hasHEAD {
                 ["diff", "HEAD", "--no-color", "--unified=3", "--"] + paths
             } else {
@@ -1067,11 +1086,24 @@ struct GitRunner: Sendable {
             if !trimmedDiff.isEmpty {
                 sections.append(trimmedDiff)
             } else if !hasHEAD {
-                for file in trackedFiles where file.status != .deleted {
+                for file in standardTrackedFiles where file.status != .deleted {
                     sections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
                 }
             }
-        } else if files.isEmpty && amend && hasHEAD {
+        }
+        if !cachedDeletedFiles.isEmpty {
+            let paths = cachedDeletedFiles.map(\.path)
+            let cachedDiff = (try? await runString(
+                in: path,
+                arguments: ["diff", "--cached", "--no-color", "--unified=3", "--"] + paths,
+                allowNonZeroExit: true
+            )) ?? ""
+            let trimmedCachedDiff = cachedDiff.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCachedDiff.isEmpty {
+                sections.append(trimmedCachedDiff)
+            }
+        }
+        if trackedFiles.isEmpty && files.isEmpty && amend && hasHEAD {
             let headShow = (try? await runString(
                 in: path,
                 arguments: ["show", "--no-color", "--format=", "--unified=3", "HEAD"],
@@ -1115,12 +1147,37 @@ struct GitRunner: Sendable {
 
     // MARK: - Write Operations (Always via System Git CLI)
 
-    func commit(at path: String, files: [String], message: String, amend: Bool) async throws {
+    func stageFiles(at path: String, paths: [String]) async throws {
+        guard !paths.isEmpty else { return }
+        _ = try await runString(in: path, arguments: ["add", "--"] + paths)
+    }
+
+    func unstageFiles(at path: String, paths: [String]) async throws {
+        guard !paths.isEmpty else { return }
+        let resetOutput = try await run(in: path, arguments: ["reset", "HEAD", "--"] + paths)
+        if resetOutput.exitCode != 0 {
+            _ = try await runString(in: path, arguments: ["rm", "--cached", "--"] + paths)
+        }
+    }
+
+    func removeFromIndexCached(at path: String, paths: [String]) async throws {
+        guard !paths.isEmpty else { return }
+        _ = try await runString(in: path, arguments: ["rm", "--cached", "--"] + paths)
+    }
+
+    func commit(
+        at path: String,
+        files: [String],
+        removeCachedFiles: [String] = [],
+        uncheckedCachedDeletions: [String] = [],
+        message: String,
+        amend: Bool
+    ) async throws {
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedMessage.isEmpty else {
             throw GitError.invalidInput("提交信息不能为空")
         }
-        guard !files.isEmpty || amend else {
+        guard !files.isEmpty || !removeCachedFiles.isEmpty || amend else {
             throw GitError.invalidInput("请至少勾选一个要提交的文件")
         }
 
@@ -1130,12 +1187,23 @@ struct GitRunner: Sendable {
         if !files.isEmpty {
             _ = try await runString(in: path, arguments: ["add", "--"] + files)
         }
+        if !removeCachedFiles.isEmpty {
+            _ = try await runString(in: path, arguments: ["rm", "--cached", "--"] + removeCachedFiles)
+        }
 
         var args = ["commit", "-m", trimmedMessage]
         if amend {
             args.append("--amend")
         }
         _ = try await runString(in: path, arguments: args)
+
+        if !uncheckedCachedDeletions.isEmpty {
+            _ = try await runString(
+                in: path,
+                arguments: ["rm", "--cached", "--"] + uncheckedCachedDeletions,
+                allowNonZeroExit: true
+            )
+        }
     }
 
     func revertFile(at path: String, file: FileChange) async throws {

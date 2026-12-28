@@ -209,7 +209,7 @@ private struct TerminalTabPill: View {
 
 // MARK: - AppKit Host Container
 
-private struct TerminalHostRepresentable: NSViewRepresentable {
+struct TerminalHostRepresentable: NSViewRepresentable {
     let terminalView: LocalProcessTerminalView
     let focusRequestToken: Int
     let editorFontSize: CGFloat
@@ -250,7 +250,7 @@ private struct TerminalHostRepresentable: NSViewRepresentable {
 }
 
 @MainActor
-private final class TerminalHostContainerView: NSView {
+final class TerminalHostContainerView: NSView {
     weak var currentTerminalView: LocalProcessTerminalView?
     weak var terminalManager: TerminalSessionManager?
     var editorFontSize: CGFloat = XcodeTheme.defaultCodeFontSize

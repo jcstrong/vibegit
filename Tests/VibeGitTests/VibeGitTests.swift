@@ -3547,6 +3547,110 @@ struct VibeGitTests {
         #expect(state.inFileFindState.isPresented == false)
     }
 
+    @Test("Terminal tabs coexist with workspace file tabs and stay active across background refresh")
+    @MainActor
+    func terminalAndEditorTabsCoexistAcrossWindowSwitchAndRefresh() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-term-coexist-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let fileA = tempDir.appendingPathComponent("FileA.swift")
+        let fileB = tempDir.appendingPathComponent("FileB.swift")
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let b = 1\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "initial"], in: repoPath)
+
+        try "let a = 2\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: fileB, atomically: true, encoding: .utf8)
+
+        let suiteName = "vibegit.test.termCoexist.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(repoDefaults: isolatedDefaults)
+        defer { state.terminateAllTerminals() }
+        await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
+
+        let changeA = FileChange(path: "FileA.swift", status: .modified)
+        let changeB = FileChange(path: "FileB.swift", status: .modified)
+
+        // 1. Open diff preview & source editor tabs
+        await state.openWorkingDiff(for: changeA)
+        await state.openWorkingDiff(for: changeB, preferredMode: .sourceOnly, autoScrollToDiff: false)
+        #expect(state.workspaceTabs.count == 2)
+        let tabAID = state.workspaceTabs[0].id
+        let tabBID = state.workspaceTabs[1].id
+        #expect(state.activeWorkspaceTabID == tabBID)
+        #expect(state.showTerminalOverlay == false)
+
+        // 2. Open two overlay terminal tabs -> coexist with file tabs
+        state.toggleBottomPanel(.terminal)
+        state.createNewTerminalTab(in: .overlay)
+        let termTabs = state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay)
+        #expect(termTabs.count == 2)
+        #expect(state.workspaceTabs.count == 2)
+        #expect(state.showTerminalOverlay == true)
+        let term1ID = termTabs[0].id
+        let term2ID = termTabs[1].id
+        #expect(state.terminalManager.selectedTab(for: state.activeTerminalRepoKey, pane: .overlay)?.id == term2ID)
+
+        // 3. Switch to a file tab via unified tab bar -> terminal tab remains open in background
+        state.selectWorkspaceTab(id: tabBID)
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeWorkspaceTabID == tabBID)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).count == 2)
+
+        // 4. Toggling terminal via Activity Bar / shortcut re-activates terminal instead of hiding it
+        state.toggleBottomPanel(.terminal)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.selectedTab(for: state.activeTerminalRepoKey, pane: .overlay)?.id == term2ID)
+
+        // 5. Switch back to file tab, then explicitly select terminal tab 1 from unified tab bar
+        state.selectWorkspaceTab(id: tabAID)
+        #expect(state.showTerminalOverlay == false)
+        state.selectTerminalTab(id: term1ID, pane: .overlay)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.selectedTab(for: state.activeTerminalRepoKey, pane: .overlay)?.id == term1ID)
+
+        // 6. Window-switch / background refresh must NOT jump back to file editor tab
+        await state.refreshWorkingStatusOnly()
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.selectedTab(for: state.activeTerminalRepoKey, pane: .overlay)?.id == term1ID)
+
+        await state.refreshActiveRepo(forceReloadLog: false)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.terminalManager.selectedTab(for: state.activeTerminalRepoKey, pane: .overlay)?.id == term1ID)
+
+        // Also verify when a file changes on disk while terminal is active
+        try "let b = 3\n".write(to: fileB, atomically: true, encoding: .utf8)
+        await state.refreshWorkingStatusOnly()
+        #expect(state.showTerminalOverlay == true)
+
+        // 7. Closing a background file tab must NOT steal focus from active terminal tab
+        state.forceCloseWorkspaceTab(id: tabAID)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.workspaceTabs.count == 1)
+        #expect(state.activeWorkspaceTabID == tabBID)
+
+        // 8. Close other terminal tabs helper keeps only the specified tab
+        state.closeOtherTerminalTabs(keeping: term1ID, pane: .overlay)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).map(\.id) == [term1ID])
+        #expect(state.showTerminalOverlay == true)
+
+        // 9. Closing all terminal tabs leaves file tab visible again
+        state.closeAllTerminalTabs(pane: .overlay)
+        #expect(state.terminalManager.tabs(for: state.activeTerminalRepoKey, pane: .overlay).isEmpty)
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeWorkspaceTabID == tabBID)
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

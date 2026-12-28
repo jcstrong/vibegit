@@ -6,20 +6,32 @@ struct DiffWorkspaceView: View {
     @State private var scrollToken: Int = 0
     @State private var scrollTarget: SideBySideDiffScrollTarget?
 
+    private var overlayTerminalTabs: [TerminalTab] {
+        appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .overlay)
+    }
+
+    private var selectedOverlayTerminalTab: TerminalTab? {
+        appState.terminalManager.selectedTab(for: appState.activeTerminalRepoKey, pane: .overlay)
+    }
+
+    private var isActiveTerminalTab: Bool {
+        appState.showTerminalOverlay && selectedOverlayTerminalTab != nil
+    }
+
     private var isActiveSourceTab: Bool {
-        appState.activeWorkspaceTab?.kind == .sourceFile
+        !isActiveTerminalTab && appState.activeWorkspaceTab?.kind == .sourceFile
     }
 
     var body: some View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            if !appState.workspaceTabs.isEmpty {
+            if !appState.workspaceTabs.isEmpty || !overlayTerminalTabs.isEmpty {
                 workspaceTabBar
                 IslandDivider()
             }
 
-            if !isActiveSourceTab {
+            if !isActiveSourceTab && !isActiveTerminalTab {
                 // Toolbar
                 HStack(spacing: 8) {
                 if let target = appState.diffTarget {
@@ -190,7 +202,16 @@ struct DiffWorkspaceView: View {
             }
 
             // Main Content
-            if let repo = appState.activeRepo, !repo.isGitRepo {
+            if isActiveTerminalTab, let terminalTab = selectedOverlayTerminalTab {
+                TerminalHostRepresentable(
+                    terminalView: terminalTab.terminalView,
+                    focusRequestToken: appState.terminalManager.focusRequestToken,
+                    editorFontSize: appState.editorFontSize,
+                    terminalManager: appState.terminalManager
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(XcodeTheme.editorBackgroundColor)
+            } else if let repo = appState.activeRepo, !repo.isGitRepo {
                 VStack(spacing: 14) {
                     Spacer()
                     Image(systemName: "folder.badge.plus")
@@ -371,6 +392,8 @@ struct DiffWorkspaceView: View {
     private var workspaceTabBar: some View {
         let fileNameCounts = Dictionary(grouping: appState.workspaceTabs, by: \.fileName)
             .mapValues(\.count)
+        let terminalTabs = overlayTerminalTabs
+        let activeTerminalID = selectedOverlayTerminalTab?.id
 
         HStack(spacing: 6) {
             ScrollViewReader { proxy in
@@ -380,7 +403,7 @@ struct DiffWorkspaceView: View {
                             let showDisambiguator = (fileNameCounts[tab.fileName] ?? 0) > 1
                             WorkspaceTabPill(
                                 tab: tab,
-                                isSelected: tab.id == appState.activeWorkspaceTabID,
+                                isSelected: !appState.showTerminalOverlay && tab.id == appState.activeWorkspaceTabID,
                                 showParentFolder: showDisambiguator,
                                 onSelect: {
                                     appState.selectWorkspaceTab(id: tab.id)
@@ -408,37 +431,108 @@ struct DiffWorkspaceView: View {
                             )
                             .id(tab.id)
                         }
+
+                        if !appState.workspaceTabs.isEmpty && !terminalTabs.isEmpty {
+                            Divider()
+                                .frame(height: 14)
+                                .padding(.horizontal, 2)
+                        }
+
+                        ForEach(terminalTabs) { tab in
+                            WorkspaceTerminalTabPill(
+                                tab: tab,
+                                isSelected: appState.showTerminalOverlay && tab.id == activeTerminalID,
+                                onSelect: {
+                                    appState.selectTerminalTab(id: tab.id, pane: .overlay)
+                                },
+                                onClose: {
+                                    appState.closeTerminalTab(id: tab.id, pane: .overlay)
+                                },
+                                onNewTab: {
+                                    appState.createNewTerminalTab(in: .overlay)
+                                },
+                                onCloseOthers: {
+                                    appState.closeOtherTerminalTabs(keeping: tab.id, pane: .overlay)
+                                },
+                                onCloseAll: {
+                                    appState.closeAllTerminalTabs(pane: .overlay)
+                                }
+                            )
+                            .id(tab.id)
+                        }
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                 }
                 .onChange(of: appState.activeWorkspaceTabID) { _, newID in
-                    if let newID {
+                    if !appState.showTerminalOverlay, let newID {
                         withAnimation(.easeOut(duration: 0.15)) {
                             proxy.scrollTo(newID, anchor: .center)
                         }
                     }
                 }
+                .onChange(of: activeTerminalID) { _, newID in
+                    if appState.showTerminalOverlay, let newID {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+                .onChange(of: appState.showTerminalOverlay) { _, showingTerminal in
+                    let targetID = showingTerminal ? activeTerminalID : appState.activeWorkspaceTabID
+                    if let targetID {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        }
+                    }
+                }
             }
 
-            if isActiveSourceTab {
+            if isActiveTerminalTab {
                 HStack(spacing: 6) {
-                    if appState.canOpenInFileFind {
-                        IslandIconButton(
-                            systemImage: "magnifyingglass",
-                            helpText: appState.shortcutManager.tooltip("文件内搜索", for: .findInFile)
-                        ) {
-                            appState.openInFileFind()
+                    Text(appState.activeRepo?.name ?? "~")
+                        .font(XcodeTheme.sidebarSecondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    IslandIconButton(
+                        systemImage: "plus",
+                        helpText: appState.shortcutManager.tooltip("新建终端标签页", for: .newTerminalTab)
+                    ) {
+                        appState.createNewTerminalTab(in: .overlay)
+                    }
+                }
+                .padding(.trailing, 8)
+            } else if isActiveSourceTab || !terminalTabs.isEmpty {
+                HStack(spacing: 6) {
+                    if isActiveSourceTab {
+                        if appState.canOpenInFileFind {
+                            IslandIconButton(
+                                systemImage: "magnifyingglass",
+                                helpText: appState.shortcutManager.tooltip("文件内搜索", for: .findInFile)
+                            ) {
+                                appState.openInFileFind()
+                            }
+                        }
+
+                        if appState.hasUnsavedDiffEdits {
+                            Button("保存") {
+                                Task { await appState.saveEditedRightContent() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .help(appState.shortcutManager.tooltip("保存修改", for: .saveDiff))
                         }
                     }
 
-                    if appState.hasUnsavedDiffEdits {
-                        Button("保存") {
-                            Task { await appState.saveEditedRightContent() }
+                    if !terminalTabs.isEmpty {
+                        IslandIconButton(
+                            systemImage: "plus",
+                            helpText: appState.shortcutManager.tooltip("新建终端标签页", for: .newTerminalTab)
+                        ) {
+                            appState.createNewTerminalTab(in: .overlay)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .help(appState.shortcutManager.tooltip("保存修改", for: .saveDiff))
                     }
                 }
                 .padding(.trailing, 8)
@@ -667,6 +761,77 @@ private struct WorkspaceTabPill: View {
             Divider()
             Button("在外部编辑器打开", action: onOpenExternal)
             Button("在 Finder 中显示", action: onRevealInFinder)
+        }
+    }
+}
+
+private struct WorkspaceTerminalTabPill: View {
+    let tab: TerminalTab
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    let onNewTab: () -> Void
+    let onCloseOthers: () -> Void
+    let onCloseAll: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button(action: onSelect) {
+                HStack(spacing: 4) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(isSelected ? XcodeTheme.brandAccent : .secondary)
+
+                    Text(tab.title)
+                        .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 160, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isHovering || isSelected ? .secondary : .tertiary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovering || isSelected ? 1 : 0.45)
+            .help("关闭终端标签页")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                .fill(
+                    isSelected
+                        ? XcodeTheme.selectionFill
+                        : (isHovering ? XcodeTheme.rowHoverFill : XcodeTheme.islandSurface.opacity(0.7))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XcodeTheme.controlCornerRadius, style: .continuous)
+                .strokeBorder(
+                    isSelected ? XcodeTheme.selectionBorder : XcodeTheme.controlBorder.opacity(0.6),
+                    lineWidth: 1
+                )
+        )
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help(tab.title)
+        .contextMenu {
+            Button("新建终端标签页", action: onNewTab)
+            Divider()
+            Button("关闭标签页", action: onClose)
+            Button("关闭其他终端标签页", action: onCloseOthers)
+            Button("关闭全部终端标签页", action: onCloseAll)
         }
     }
 }

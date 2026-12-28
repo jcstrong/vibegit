@@ -272,23 +272,10 @@ struct MainView: View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            ZStack {
-                DiffWorkspaceView()
-                    .environment(appState)
-                    .opacity(appState.showTerminalOverlay ? 0 : 1)
-                    .allowsHitTesting(!appState.showTerminalOverlay)
-
-                if appState.showTerminalOverlay {
-                    TerminalPanelView(pane: .overlay, title: "终端") {
-                        appState.closeTerminalOverlay()
-                    }
-                    .environment(appState)
-                    .background(XcodeTheme.editorBackgroundColor)
-                    .zIndex(1)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .islandCard()
+            DiffWorkspaceView()
+                .environment(appState)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .islandCard()
 
             if appState.isRightBottomSlotVisible {
                 SynchronizedHorizontalSplitter(

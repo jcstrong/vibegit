@@ -1015,10 +1015,12 @@ final class AppState {
     func toggleBottomPanel(_ mode: BottomPanelMode) {
         switch mode {
         case .terminal:
-            if showBottomPanel && activeBottomPanel == .terminal {
-                showBottomPanel = false
+            if showTerminalOverlay {
                 showTerminalOverlay = false
-                UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+                if activeBottomPanel == .terminal {
+                    showBottomPanel = false
+                    UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
+                }
             } else {
                 activeBottomPanel = .terminal
                 showBottomPanel = true
@@ -1076,6 +1078,12 @@ final class AppState {
 
     func selectTerminalTab(id: UUID, pane: TerminalPane = .overlay) {
         terminalManager.selectTab(id: id, for: activeTerminalRepoKey, pane: pane)
+        if pane == .overlay {
+            showTerminalOverlay = true
+            activeBottomPanel = .terminal
+            showBottomPanel = true
+            UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+        }
     }
 
     func closeTerminalTab(id: UUID, pane: TerminalPane = .overlay) {
@@ -1090,6 +1098,25 @@ final class AppState {
             } else {
                 showRunTerminalPane = false
             }
+        }
+    }
+
+    func closeOtherTerminalTabs(keeping id: UUID, pane: TerminalPane = .overlay) {
+        let otherIDs = terminalManager.tabs(for: activeTerminalRepoKey, pane: pane)
+            .map(\.id)
+            .filter { $0 != id }
+        for otherID in otherIDs {
+            closeTerminalTab(id: otherID, pane: pane)
+        }
+        if pane == .overlay && showTerminalOverlay {
+            selectTerminalTab(id: id, pane: pane)
+        }
+    }
+
+    func closeAllTerminalTabs(pane: TerminalPane = .overlay) {
+        let allIDs = terminalManager.tabs(for: activeTerminalRepoKey, pane: pane).map(\.id)
+        for tabID in allIDs {
+            closeTerminalTab(id: tabID, pane: pane)
         }
     }
 
@@ -2043,7 +2070,7 @@ final class AppState {
         activeRepoID = id
         restoreCommitDraft(for: id)
         ensureRunConfigurationsLoaded(for: id)
-        if isTerminalVisible {
+        if showTerminalOverlay {
             terminalManager.ensureInitialTab(
                 for: activeTerminalRepoKey,
                 workingDirectory: activeTerminalWorkingDirectory,
@@ -2242,7 +2269,8 @@ final class AppState {
                         for: updated,
                         preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
                         forcePreview: diffResult?.isTruncatedPreview == true,
-                        autoScrollToDiff: false
+                        autoScrollToDiff: false,
+                        activateTab: false
                     )
                 } else if currentTab?.kind == .sourceFile {
                     if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
@@ -2250,7 +2278,8 @@ final class AppState {
                             for: FileChange(path: file.path, status: .modified, isChecked: false),
                             preferredMode: .sourceOnly,
                             forcePreview: diffResult?.isTruncatedPreview == true,
-                            autoScrollToDiff: false
+                            autoScrollToDiff: false,
+                            activateTab: false
                         )
                     } else if let tabID = currentTab?.id {
                         forceCloseWorkspaceTab(id: tabID)
@@ -2367,7 +2396,8 @@ final class AppState {
                             for: updated,
                             preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
                             forcePreview: diffResult?.isTruncatedPreview == true,
-                            autoScrollToDiff: false
+                            autoScrollToDiff: false,
+                            activateTab: false
                         )
                     } else if currentTab?.kind == .sourceFile {
                         if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
@@ -2375,7 +2405,8 @@ final class AppState {
                                 for: FileChange(path: file.path, status: .modified, isChecked: false),
                                 preferredMode: .sourceOnly,
                                 forcePreview: diffResult?.isTruncatedPreview == true,
-                                autoScrollToDiff: false
+                                autoScrollToDiff: false,
+                                activateTab: false
                             )
                         } else if let tabID = currentTab?.id {
                             forceCloseWorkspaceTab(id: tabID)
@@ -2387,7 +2418,7 @@ final class AppState {
                     }
                 }
             } else if diffTarget == nil, let firstChange = freshChanges.first {
-                await openWorkingDiff(for: firstChange)
+                await openWorkingDiff(for: firstChange, activateTab: false)
             }
 
             // Auto-preload the latest commit's detail & file tree into the bottom log panel
@@ -3086,14 +3117,16 @@ final class AppState {
         workspaceTabs[idx].hasUnsavedEdits = hasUnsavedDiffEdits
     }
 
-    private func applyActiveTabState(_ tab: WorkspaceTab) {
+    private func applyActiveTabState(_ tab: WorkspaceTab, activateFileView: Bool = true) {
         activeWorkspaceTabID = tab.id
         diffTarget = tab.target
         diffDisplayMode = tab.displayMode
         diffResult = tab.diffResult
         editedRightContent = tab.editedRightContent
         hasUnsavedDiffEdits = tab.hasUnsavedEdits
-        showTerminalOverlay = false
+        if activateFileView {
+            showTerminalOverlay = false
+        }
     }
 
     func selectWorkspaceTab(id: UUID) {
@@ -3182,7 +3215,7 @@ final class AppState {
                 diffClearToken += 1
             } else {
                 let nextIdx = min(idx, workspaceTabs.count - 1)
-                applyActiveTabState(workspaceTabs[nextIdx])
+                applyActiveTabState(workspaceTabs[nextIdx], activateFileView: !showTerminalOverlay)
             }
         }
     }
@@ -3244,7 +3277,8 @@ final class AppState {
         for file: FileChange,
         preferredMode: DiffDisplayMode? = nil,
         forcePreview: Bool = false,
-        autoScrollToDiff: Bool = true
+        autoScrollToDiff: Bool = true,
+        activateTab: Bool = true
     ) async {
         guard let repo = activeRepo else { return }
         let repoID = repo.id
@@ -3252,7 +3286,9 @@ final class AppState {
         let runner = gitRunner(for: repo)
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
-        showTerminalOverlay = false
+        if activateTab {
+            showTerminalOverlay = false
+        }
 
         let isSourceTabRequest = (preferredMode == .sourceOnly && file.status != .deleted)
         let initialMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
@@ -3269,7 +3305,7 @@ final class AppState {
                 if let refreshedIdx = workspaceTabs.firstIndex(where: { $0.id == existingID }) {
                     workspaceTabs[refreshedIdx].target = target
                     workspaceTabs[refreshedIdx].displayMode = .sourceOnly
-                    applyActiveTabState(workspaceTabs[refreshedIdx])
+                    applyActiveTabState(workspaceTabs[refreshedIdx], activateFileView: activateTab)
                     if workspaceTabs[refreshedIdx].hasUnsavedEdits && workspaceTabs[refreshedIdx].diffResult != nil {
                         return
                     }
@@ -3277,7 +3313,7 @@ final class AppState {
                 } else {
                     let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
                     workspaceTabs.append(newTab)
-                    applyActiveTabState(newTab)
+                    applyActiveTabState(newTab, activateFileView: activateTab)
                     tabID = newTab.id
                 }
             } else if let previewIdx = workspaceTabs.firstIndex(where: {
@@ -3293,7 +3329,7 @@ final class AppState {
                 workspaceTabs[previewIdx].kind = .sourceFile
                 workspaceTabs[previewIdx].target = target
                 workspaceTabs[previewIdx].displayMode = .sourceOnly
-                applyActiveTabState(workspaceTabs[previewIdx])
+                applyActiveTabState(workspaceTabs[previewIdx], activateFileView: activateTab)
                 if wasWorkingFile && workspaceTabs[previewIdx].hasUnsavedEdits && workspaceTabs[previewIdx].diffResult != nil {
                     return
                 }
@@ -3301,7 +3337,7 @@ final class AppState {
             } else {
                 let newTab = WorkspaceTab(kind: .sourceFile, target: target, displayMode: .sourceOnly)
                 workspaceTabs.append(newTab)
-                applyActiveTabState(newTab)
+                applyActiveTabState(newTab, activateFileView: activateTab)
                 tabID = newTab.id
             }
         } else {
@@ -3315,12 +3351,12 @@ final class AppState {
                     workspaceTabs[previewIdx].hasUnsavedEdits = false
                 }
                 tabID = workspaceTabs[previewIdx].id
-                applyActiveTabState(workspaceTabs[previewIdx])
+                applyActiveTabState(workspaceTabs[previewIdx], activateFileView: activateTab)
             } else {
                 let newTab = WorkspaceTab(kind: .diffPreview, target: target, displayMode: initialMode)
                 workspaceTabs.append(newTab)
                 tabID = newTab.id
-                applyActiveTabState(newTab)
+                applyActiveTabState(newTab, activateFileView: activateTab)
             }
         }
 

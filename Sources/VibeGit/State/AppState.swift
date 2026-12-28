@@ -11,6 +11,7 @@ enum PrimarySidebarTab: String, Sendable {
     case files
     case search
     case git
+    case agentSessions
 }
 
 enum DiffTarget: Equatable {
@@ -226,11 +227,24 @@ final class AppState {
     var showSettingsSheet: Bool = false
     private var generateMessageTask: Task<String, Error>?
 
-    // On-demand session-based working-file filter
+    // On-demand & background session-based working-file filter
+    private struct SessionScanSignature: Equatable {
+        let repoID: String
+        let headHash: String
+        let dirtyPaths: Set<String>
+    }
+
     var sessionFilterMatches: [SessionFileMatch] = []
     var isScanningSessionFilter: Bool = false
+    var isBatchCommittingBySession: Bool = false
     var activeSessionFilterTitle: String? = nil
     private var sessionFilterScanTask: Task<Void, Never>?
+    private var sessionFilterBackgroundTask: Task<Void, Never>?
+    private var lastSessionScanSignature: SessionScanSignature?
+
+    var hasMultipleUncommittedSessions: Bool {
+        sessionFilterMatches.count >= 2
+    }
 
     // External Editor Settings
     var installedEditors: [ExternalEditor] = ExternalEditorService.installedEditors()
@@ -456,7 +470,9 @@ final class AppState {
             if wasLastInPane, repoKey == self.activeTerminalRepoKey {
                 if closedPane == .overlay {
                     self.showTerminalOverlay = false
-                    self.agentSessionStore.cancelAndReleaseCache()
+                    if self.activeSidebarTab != .agentSessions {
+                        self.agentSessionStore.cancelAndReleaseCache()
+                    }
                     if self.isTerminalVisible {
                         self.showBottomPanel = false
                         UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
@@ -469,8 +485,7 @@ final class AppState {
         terminalManager.onAgentSessionTabExited = { [weak self] repoKey, _, _ in
             guard let self else { return }
             if repoKey == self.activeTerminalRepoKey,
-               self.showTerminalOverlay,
-               !self.isAgentSessionSidebarCollapsed {
+               (self.activeSidebarTab == .agentSessions || self.showTerminalOverlay) {
                 self.refreshAgentSessions(force: true)
             }
         }
@@ -565,7 +580,7 @@ final class AppState {
         if agentSessionSettings != source.agentSessionSettings {
             agentSessionSettings = source.agentSessionSettings
             agentSessionStore.updateSettings(source.agentSessionSettings)
-            if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+            if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: true)
             }
         }
@@ -843,6 +858,9 @@ final class AppState {
         if tab == .git {
             showRunPanel = false
         }
+        if tab == .agentSessions {
+            refreshAgentSessions(force: false)
+        }
     }
 
     func toggleRunPanel() {
@@ -883,7 +901,9 @@ final class AppState {
 
     func closeTerminalOverlay() {
         showTerminalOverlay = false
-        agentSessionStore.cancelAndReleaseCache()
+        if activeSidebarTab != .agentSessions {
+            agentSessionStore.cancelAndReleaseCache()
+        }
         if activeBottomPanel == .terminal {
             showBottomPanel = false
             UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -893,13 +913,7 @@ final class AppState {
     // MARK: - Agent Session Sidebar
 
     func toggleAgentSessionSidebar() {
-        isAgentSessionSidebarCollapsed.toggle()
-        repoDefaults.set(isAgentSessionSidebarCollapsed, forKey: agentSessionSidebarCollapsedDefaultsKey)
-        if isAgentSessionSidebarCollapsed {
-            agentSessionStore.cancelAndReleaseCache()
-        } else if showTerminalOverlay {
-            refreshAgentSessions(force: false)
-        }
+        selectSidebarTab(.agentSessions)
     }
 
     func setAgentSessionIncludeSubdirectories(_ enabled: Bool) {
@@ -907,13 +921,12 @@ final class AppState {
         agentSessionSettings.includeSubdirectories = enabled
         agentSessionSettings.save(to: repoDefaults)
         agentSessionStore.includeSubdirectories = enabled
-        if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+        if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: true)
         }
     }
 
     func refreshAgentSessions(force: Bool = false) {
-        guard !isAgentSessionSidebarCollapsed else { return }
         if let repo = activeRepo {
             agentSessionStore.refresh(directory: repo.path, isRemote: repo.isRemote, force: force)
         } else {
@@ -925,7 +938,7 @@ final class AppState {
         agentSessionSettings = settings
         settings.save(to: repoDefaults)
         agentSessionStore.updateSettings(settings)
-        if showTerminalOverlay && !isAgentSessionSidebarCollapsed {
+        if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: true)
         }
         onSharedPreferencesDidChange?(self)
@@ -980,7 +993,7 @@ final class AppState {
             fontSize: editorFontSize,
             startProcess: startProcess
         )
-        if !isAgentSessionSidebarCollapsed {
+        if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: false)
         }
         return tab
@@ -1021,7 +1034,7 @@ final class AppState {
             fontSize: editorFontSize,
             startProcess: startProcess
         )
-        if !isAgentSessionSidebarCollapsed {
+        if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: false)
         }
         return tab
@@ -1483,7 +1496,9 @@ final class AppState {
         case .terminal:
             if showTerminalOverlay {
                 showTerminalOverlay = false
-                agentSessionStore.cancelAndReleaseCache()
+                if activeSidebarTab != .agentSessions {
+                    agentSessionStore.cancelAndReleaseCache()
+                }
                 if activeBottomPanel == .terminal {
                     showBottomPanel = false
                     UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -1501,7 +1516,7 @@ final class AppState {
                     pane: .overlay
                 )
                 terminalManager.focusRequestToken += 1
-                if !isAgentSessionSidebarCollapsed {
+                if activeSidebarTab == .agentSessions {
                     refreshAgentSessions(force: false)
                 }
             }
@@ -1531,7 +1546,7 @@ final class AppState {
                 UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
             }
             showTerminalOverlay = true
-            if !isAgentSessionSidebarCollapsed {
+            if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: false)
             }
         } else {
@@ -1557,7 +1572,7 @@ final class AppState {
             activeBottomPanel = .terminal
             showBottomPanel = true
             UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
-            if !isAgentSessionSidebarCollapsed {
+            if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: false)
             }
         }
@@ -2595,7 +2610,7 @@ final class AppState {
                 fontSize: editorFontSize
             )
             terminalManager.focusRequestToken += 1
-            if !isAgentSessionSidebarCollapsed {
+            if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: true)
             }
         }
@@ -2672,9 +2687,13 @@ final class AppState {
         generateMessageTask = nil
         sessionFilterScanTask?.cancel()
         sessionFilterScanTask = nil
+        sessionFilterBackgroundTask?.cancel()
+        sessionFilterBackgroundTask = nil
         sessionFilterMatches = []
         isScanningSessionFilter = false
+        isBatchCommittingBySession = false
         activeSessionFilterTitle = nil
+        lastSessionScanSignature = nil
         diffLoadTask?.cancel()
         diffLoadTask = nil
         commitDetailTask?.cancel()
@@ -2798,6 +2817,8 @@ final class AppState {
                 repos[idx].dirtyCount = freshChanges.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
                 repos[idx].aheadBehind = ab
             }
+
+            scheduleBackgroundSessionScanIfNeeded()
 
             if case let .workingFile(file) = diffTarget, !hasUnsavedDiffEdits {
                 let currentTab = activeWorkspaceTab
@@ -2926,6 +2947,8 @@ final class AppState {
                 repos[idx].worktrees = worktrees
                 repos[idx].aheadBehind = ab
             }
+
+            scheduleBackgroundSessionScanIfNeeded()
 
             // Refresh currently open diff if still relevant
             if case let .workingFile(file) = diffTarget {
@@ -3207,40 +3230,90 @@ final class AppState {
         }
     }
 
-    func scanSessionsForWorkingChanges() async {
-        sessionFilterScanTask?.cancel()
-        sessionFilterScanTask = nil
+    func scheduleBackgroundSessionScanIfNeeded() {
+        guard !isBatchCommittingBySession else { return }
+        sessionFilterBackgroundTask?.cancel()
+        sessionFilterBackgroundTask = nil
 
         guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
             sessionFilterMatches = []
-            isScanningSessionFilter = false
+            lastSessionScanSignature = nil
             return
         }
 
         let dirtyPaths = Set(committableWorkingChanges.map(\.path))
         guard !dirtyPaths.isEmpty else {
             sessionFilterMatches = []
+            lastSessionScanSignature = nil
+            return
+        }
+
+        let signature = SessionScanSignature(
+            repoID: repo.id,
+            headHash: lastKnownHeadHash ?? "",
+            dirtyPaths: dirtyPaths
+        )
+        if lastSessionScanSignature == signature && !sessionFilterMatches.isEmpty {
+            return
+        }
+
+        sessionFilterBackgroundTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            await self.scanSessionsForWorkingChanges(showLoadingIndicator: false)
+        }
+    }
+
+    func scanSessionsForWorkingChanges(showLoadingIndicator: Bool = true) async {
+        sessionFilterScanTask?.cancel()
+        sessionFilterScanTask = nil
+
+        guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
+            sessionFilterMatches = []
+            lastSessionScanSignature = nil
             isScanningSessionFilter = false
             return
         }
 
+        let committable = committableWorkingChanges
+        let dirtyPaths = Set(committable.map(\.path))
+        guard !dirtyPaths.isEmpty else {
+            sessionFilterMatches = []
+            lastSessionScanSignature = nil
+            isScanningSessionFilter = false
+            return
+        }
+
+        let trackedDirtyPaths = Set(committable.filter { $0.status != .untracked }.map(\.path))
         let repoID = repo.id
         let repoPath = repo.path
+        let headHashSnapshot = lastKnownHeadHash ?? ""
         let runner = gitRunner(for: repo)
         let store = agentSessionStore
-        isScanningSessionFilter = true
+        if showLoadingIndicator {
+            isScanningSessionFilter = true
+        }
 
         let task = Task { [weak self] in
-            let since = await runner.headCommitDate(at: repoPath)
+            let sinceByRelativePath = await runner.lastCommitDates(
+                at: repoPath,
+                forTrackedPaths: trackedDirtyPaths
+            )
             guard !Task.isCancelled else { return }
             let matches = await store.scanMatchingSessions(
                 directory: repoPath,
                 dirtyRelativePaths: dirtyPaths,
-                since: since
+                since: nil,
+                sinceByRelativePath: sinceByRelativePath
             )
             guard !Task.isCancelled else { return }
             guard let self, self.activeRepoID == repoID else { return }
             self.sessionFilterMatches = matches
+            self.lastSessionScanSignature = SessionScanSignature(
+                repoID: repoID,
+                headHash: headHashSnapshot,
+                dirtyPaths: dirtyPaths
+            )
             self.isScanningSessionFilter = false
             self.sessionFilterScanTask = nil
         }
@@ -3270,6 +3343,161 @@ final class AppState {
         } else {
             statusBanner = "已按会话「\(match.session.title)」勾选 \(checkedCount) 个文件"
         }
+    }
+
+    /// Sequentially generates commit messages and commits uncommitted files grouped by each matched session
+    /// (ordered chronologically from earliest session to latest).
+    @discardableResult
+    func performSequentialCommitBySessions() async -> Int {
+        guard let repo = activeRepo,
+              repo.isGitRepo,
+              !repo.isRemote,
+              !isCommitting,
+              !isGeneratingCommitMessage,
+              !isBatchCommittingBySession,
+              !hasMergeConflicts else {
+            return 0
+        }
+
+        if !agentConfig.isHeadlessConfigured {
+            showSettingsSheet = true
+            statusBanner = "请先在「设置 → Agent 集成」中配置无头 Agent CLI，才能按 Session 自动生成提交信息并依次提交"
+            return 0
+        }
+
+        // Refresh once if no matches cached yet.
+        if sessionFilterMatches.isEmpty {
+            await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+        }
+        let queue = sessionFilterMatches.sorted { lhs, rhs in
+            if lhs.session.updatedAt != rhs.session.updatedAt {
+                return lhs.session.updatedAt < rhs.session.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
+        guard !queue.isEmpty else {
+            statusBanner = "未检测到关联的活跃 Session"
+            return 0
+        }
+
+        let repoID = repo.id
+        let repoPath = repo.path
+        let total = queue.count
+        var committedCount = 0
+
+        isBatchCommittingBySession = true
+        isCommitting = true
+        defer {
+            isCommitting = false
+            isBatchCommittingBySession = false
+        }
+
+        clearError()
+
+        for (index, match) in queue.enumerated() {
+            guard activeRepoID == repoID, !Task.isCancelled else { break }
+
+            let excluded = excludedVersionPaths
+            let targetFiles = workingChanges.filter {
+                !isPureUnversioned($0, excluded: excluded) && match.matchedPaths.contains($0.path)
+            }
+            guard !targetFiles.isEmpty else {
+                continue
+            }
+
+            // Visually select the current session's files so progress is clear.
+            let targetPathSet = Set(targetFiles.map(\.path))
+            for idx in workingChanges.indices {
+                let file = workingChanges[idx]
+                workingChanges[idx].isChecked = !isPureUnversioned(file, excluded: excluded) && targetPathSet.contains(file.path)
+            }
+            activeSessionFilterTitle = match.session.title
+            isAmend = false
+
+            let stepLabel = "(\(index + 1)/\(total))"
+            let messageToCommit: String
+            do {
+                let generated = try await runCommitMessageGeneration(
+                    repoID: repoID,
+                    repoPath: repoPath,
+                    checkedFiles: targetFiles,
+                    amend: false,
+                    config: agentConfig,
+                    statusText: "正在按 Session 提交 \(stepLabel)：生成「\(match.session.title)」提交信息..."
+                )
+                let trimmed = generated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw AgentBridgeError.emptyOutput
+                }
+                commitMessage = generated
+                messageToCommit = generated
+            } catch is CancellationError {
+                statusBanner = committedCount > 0
+                    ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
+                    : "已取消按 Session 依次提交"
+                break
+            } catch {
+                guard activeRepoID == repoID else { return committedCount }
+                statusBanner = nil
+                reportError(error, title: "按 Session 依次提交中断（已完成 \(committedCount)/\(total)）")
+                lastSessionScanSignature = nil
+                await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                return committedCount
+            }
+
+            guard activeRepoID == repoID else { return committedCount }
+
+            let filesToAdd = targetFiles.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }.map(\.path)
+            let filesToRemoveCached = targetFiles.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }.map(\.path)
+            let uncheckedCachedDeletions = workingChanges.filter {
+                !$0.isChecked && $0.status == .deleted && $0.hasUntrackedLocalCopy
+            }.map(\.path)
+
+            statusBanner = "正在按 Session 提交 \(stepLabel)：提交「\(match.session.title)」..."
+
+            do {
+                try await gitRunner(for: repo).commit(
+                    at: repoPath,
+                    files: filesToAdd,
+                    removeCachedFiles: filesToRemoveCached,
+                    uncheckedCachedDeletions: uncheckedCachedDeletions,
+                    message: messageToCommit,
+                    amend: false
+                )
+                commitMessage = ""
+                isAmend = false
+                commitDraftsByRepoID.removeValue(forKey: repoID)
+                committedCount += 1
+                await refreshActiveRepo(forceReloadLog: true)
+            } catch {
+                guard activeRepoID == repoID else { return committedCount }
+                statusBanner = nil
+                reportError(error, title: "按 Session 依次提交失败（已完成 \(committedCount)/\(total)）")
+                lastSessionScanSignature = nil
+                await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                return committedCount
+            }
+        }
+
+        guard activeRepoID == repoID else { return committedCount }
+
+        activeSessionFilterTitle = nil
+        lastSessionScanSignature = nil
+        await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+
+        if committedCount > 0 {
+            fireGitEventTriggers(isCommit: true)
+            let remainingCount = committableWorkingChanges.count
+            if remainingCount > 0 {
+                statusBanner = "已按 Session 依次完成 \(committedCount) 次提交（工作区仍有 \(remainingCount) 个未归属文件待处理）"
+            } else {
+                statusBanner = "已按 Session 依次完成 \(committedCount) 次提交"
+            }
+        } else {
+            statusBanner = "没有可按 Session 提交的未提交文件"
+        }
+
+        return committedCount
     }
 
     func moveWorkingFiles(
@@ -3453,7 +3681,7 @@ final class AppState {
         agentAvailability = detected
 
         if autoSelectIfUnset && !AgentConfig.hasSavedPreset() {
-            let priority: [AgentPreset] = [.claudeCode, .codex, .gemini]
+            let priority: [AgentPreset] = [.claudeCode, .antigravity, .codex, .gemini]
             if let first = priority.first(where: { detected[$0]?.isInstalled == true }) {
                 var updated = agentConfig
                 updated.preset = first
@@ -3708,6 +3936,7 @@ final class AppState {
         activeRepo?.isGitRepo == true &&
         !isCommitting &&
         !isGeneratingCommitMessage &&
+        !isBatchCommittingBySession &&
         (isAmend || workingChanges.contains(where: \.isChecked))
     }
 
@@ -4990,7 +5219,7 @@ final class AppState {
                 extraEnv: makeAgentBridgeEnv(for: repo.path),
                 fontSize: editorFontSize
             )
-            if !isAgentSessionSidebarCollapsed {
+            if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: false)
             }
             statusBanner = "已在终端中启动「\(title)」"

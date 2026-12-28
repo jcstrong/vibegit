@@ -4,6 +4,7 @@ import AppKit
 struct CommitPanelView: View {
     @Environment(AppState.self) private var appState
     @State private var viewMode: FileListViewMode = .tree
+    @State private var showSessionFilterPopover: Bool = false
     @FocusState private var isCommitMessageFocused: Bool
 
     private var selectedWorkingPath: String? {
@@ -24,17 +25,31 @@ struct CommitPanelView: View {
         return .secondary
     }
 
+    private var sessionFilterHelpText: String {
+        if appState.activeRepo?.isRemote == true {
+            return "SSH 远程仓库暂不支持按 Session 筛选"
+        }
+        let count = appState.sessionFilterMatches.count
+        if count >= 2 {
+            return "检测到 \(count) 个活跃 Session 的未提交改动（点击筛选或依次提交）"
+        }
+        if count == 1 {
+            return "按 Session 筛选文件（当前检测到 1 个活跃 Session）"
+        }
+        return "按 Session 筛选文件"
+    }
+
     var body: some View {
         @Bindable var state = appState
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("提交 (\(appState.committableWorkingChanges.count))")
                     .font(XcodeTheme.panelHeader)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 HStack(spacing: 2) {
                     ForEach(FileListViewMode.allCases, id: \.self) { mode in
@@ -48,6 +63,32 @@ struct CommitPanelView: View {
                     }
                 }
 
+                IslandIconButton(
+                    systemImage: "square.stack.3d.up",
+                    badgeCount: appState.hasMultipleUncommittedSessions ? appState.sessionFilterMatches.count : 0,
+                    isActive: showSessionFilterPopover || appState.hasMultipleUncommittedSessions,
+                    helpText: sessionFilterHelpText
+                ) {
+                    let willShow = !showSessionFilterPopover
+                    if willShow && appState.sessionFilterMatches.isEmpty {
+                        appState.isScanningSessionFilter = true
+                    }
+                    showSessionFilterPopover = willShow
+                    if willShow {
+                        let showSpinner = appState.sessionFilterMatches.isEmpty
+                        Task { await appState.scanSessionsForWorkingChanges(showLoadingIndicator: showSpinner) }
+                    }
+                }
+                .disabled(
+                    appState.activeRepo?.isGitRepo != true ||
+                    appState.activeRepo?.isRemote == true ||
+                    appState.committableWorkingChanges.isEmpty
+                )
+                .ideaDropdownPopover(isPresented: $showSessionFilterPopover) {
+                    SessionFilterPopoverView(isPresented: $showSessionFilterPopover)
+                        .environment(appState)
+                }
+
                 Button("全选") { appState.setAllChecked(true) }
                     .buttonStyle(.borderless)
                     .font(XcodeTheme.toolbarControl)
@@ -59,7 +100,7 @@ struct CommitPanelView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(XcodeTheme.islandHeaderSurface)
 
@@ -333,5 +374,144 @@ struct CommitPanelView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct SessionFilterPopoverView: View {
+    @Environment(AppState.self) private var appState
+    @Binding var isPresented: Bool
+    @State private var isSequentialCommitHovered: Bool = false
+
+    private var canSequentialCommit: Bool {
+        !appState.sessionFilterMatches.isEmpty &&
+        !appState.isCommitting &&
+        !appState.isGeneratingCommitMessage &&
+        !appState.isBatchCommittingBySession &&
+        !appState.hasMergeConflicts
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if appState.isScanningSessionFilter && appState.sessionFilterMatches.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.8)
+                    Text("正在扫描活跃 Session...")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+            } else if appState.sessionFilterMatches.isEmpty {
+                Text("未检测到关联的活跃 Session")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(appState.sessionFilterMatches) { match in
+                            SessionFilterRowView(match: match) {
+                                appState.applySessionFilter(match)
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+
+                IslandDivider()
+                    .padding(.vertical, 4)
+
+                Button {
+                    isPresented = false
+                    Task { await appState.performSequentialCommitBySessions() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(canSequentialCommit ? XcodeTheme.brandAccent : .secondary)
+                            .frame(width: 14)
+
+                        Text("按 Session 依次提交")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(canSequentialCommit ? Color.primary : .secondary)
+
+                        Spacer(minLength: 4)
+
+                        Text("\(appState.sessionFilterMatches.count) 次")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                            .fill(isSequentialCommitHovered && canSequentialCommit ? XcodeTheme.rowHoverFill : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSequentialCommit)
+                .onHover { isSequentialCommitHovered = $0 }
+                .help("按时间顺序依次为每个 Session 自动生成提交信息并提交其对应文件")
+            }
+        }
+        .padding(6)
+        .frame(minWidth: 280, maxWidth: 380, alignment: .leading)
+    }
+}
+
+private struct SessionFilterRowView: View {
+    let match: SessionFileMatch
+    let onSelect: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                Image(systemName: match.session.source.systemImage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14)
+
+                Text(match.session.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text("· \(match.matchedCount) 个文件")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                if match.overlappingCount > 0 {
+                    Text("含 \(match.overlappingCount) 个重叠")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.12))
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                    .fill(isHovered ? XcodeTheme.rowHoverFill : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("\(match.providerDisplayName) · \(match.session.title)\n命中 \(match.matchedCount) 个未提交文件" + (match.overlappingCount > 0 ? "（含 \(match.overlappingCount) 个与其他会话重叠）" : ""))
     }
 }

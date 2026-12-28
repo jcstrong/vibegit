@@ -1,4 +1,5 @@
 import Foundation
+import VibeGitCore
 
 // MARK: - Source Enum
 
@@ -85,6 +86,56 @@ struct AgentSessionItem: Identifiable, Hashable, Codable, Sendable {
     var runtimeKey: String {
         "\(source.rawValue):\(sessionID)"
     }
+
+    var utilitySessionKind: AgentUtilitySessionKind? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(VibeGitSessionTag.commit) { return .commit }
+        if trimmed.hasPrefix(VibeGitSessionTag.conflict) { return .conflict }
+        if trimmed.hasPrefix(VibeGitSessionTag.errorExplain) || trimmed.hasPrefix(VibeGitSessionTag.errorFix) { return .error }
+        if trimmed.hasPrefix(VibeGitSessionTag.runConfig) { return .runConfig }
+
+        // Legacy fallback matching before tags were added.
+        if trimmed.contains("Write a commit message for the following Git changes") { return .commit }
+        if trimmed.contains("You are helping resolve Git merge/rebase") { return .conflict }
+        if trimmed.contains("A Git operation failed in this repository") { return .error }
+        if trimmed.contains("请扫描当前项目") || trimmed.contains("请从下面这段近期终端输出中提炼") { return .runConfig }
+        return nil
+    }
+
+    var isVibeGitUtilitySession: Bool {
+        utilitySessionKind != nil
+    }
+
+    var displayTitleWithoutUtilityTag: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        for tag in [
+            VibeGitSessionTag.commit,
+            VibeGitSessionTag.conflict,
+            VibeGitSessionTag.errorExplain,
+            VibeGitSessionTag.errorFix,
+            VibeGitSessionTag.runConfig
+        ] where trimmed.hasPrefix(tag) {
+            let rest = String(trimmed.dropFirst(tag.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty ? (utilitySessionKind?.badgeTitle ?? trimmed) : rest
+        }
+        return trimmed
+    }
+}
+
+enum AgentUtilitySessionKind: String, Sendable, Equatable {
+    case commit
+    case conflict
+    case error
+    case runConfig
+
+    var badgeTitle: String {
+        switch self {
+        case .commit: return "提交"
+        case .conflict: return "冲突"
+        case .error: return "报错"
+        case .runConfig: return "运行配置"
+        }
+    }
 }
 
 // MARK: - Errors
@@ -118,21 +169,37 @@ enum AgentSessionProviderError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+// MARK: - Session File Attribution Match
+
+struct SessionFileMatch: Identifiable, Equatable, Sendable {
+    var id: String { session.id }
+    let session: AgentSessionItem
+    let providerDisplayName: String
+    let matchedPaths: Set<String>
+    let overlappingPaths: Set<String>
+
+    var matchedCount: Int { matchedPaths.count }
+    var overlappingCount: Int { overlappingPaths.count }
+}
+
 // MARK: - Query & Provider Protocol
 
 struct AgentSessionQuery: Equatable, Sendable {
     let directory: String
     let includeSubdirectories: Bool
     let limit: Int
+    let onlyResumableInCLI: Bool
 
     init(
         directory: String,
         includeSubdirectories: Bool = false,
-        limit: Int = 200
+        limit: Int = 200,
+        onlyResumableInCLI: Bool = false
     ) {
         self.directory = directory
         self.includeSubdirectories = includeSubdirectories
         self.limit = limit
+        self.onlyResumableInCLI = onlyResumableInCLI
     }
 }
 
@@ -147,6 +214,51 @@ protocol AgentSessionProvider: Sendable {
     func fetchSessions(query: AgentSessionQuery) async throws -> [AgentSessionItem]
     func resumeCommand(for item: AgentSessionItem) -> String
     func newSessionCommand(in directory: String) -> String
+
+    /// Returns repo-relative file paths edited by `item` (optionally after `since` and intersected with
+    /// `candidateRelativePaths` when non-empty).
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String>
+
+    /// Returns repo-relative file paths edited by `item` using optional per-file commit cutoffs
+    /// (`sinceByRelativePath`), falling back to global `since` for paths without a per-file cutoff.
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String>
+}
+
+extension AgentSessionProvider {
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        []
+    }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        await editedFilePaths(
+            for: item,
+            since: since,
+            directory: directory,
+            candidateRelativePaths: candidateRelativePaths
+        )
+    }
 }
 
 // MARK: - Settings

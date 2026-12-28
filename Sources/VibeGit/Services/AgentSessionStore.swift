@@ -31,11 +31,26 @@ final class AgentSessionStore {
 
     static let dedupIntervalSeconds: TimeInterval = 2.0
 
+    enum SessionCategoryFilter: String, CaseIterable, Identifiable, Sendable {
+        case regular
+        case gitTasks
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .regular: return "开发会话"
+            case .gitTasks: return "Git 任务"
+            }
+        }
+    }
+
     var groups: [SourceGroup] = []
     var isLoading: Bool = false
     var isUnsupportedRemote: Bool = false
     var includeSubdirectories: Bool = false
     var searchText: String = ""
+    var categoryFilter: SessionCategoryFilter = .regular
     var selectedSessionID: String? = nil
     var currentDirectory: String? = nil
 
@@ -191,15 +206,26 @@ final class AgentSessionStore {
         lastLoadedAt = nil
     }
 
+    var regularSessionCount: Int {
+        groups.reduce(0) { $0 + $1.sessions.filter { !$0.isVibeGitUtilitySession }.count }
+    }
+
+    var gitTaskSessionCount: Int {
+        groups.reduce(0) { $0 + $1.sessions.filter(\.isVibeGitUtilitySession).count }
+    }
+
     var filteredGroups: [SourceGroup] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else {
-            return groups
-        }
         return groups.map { group in
             var copy = group
             copy.sessions = group.sessions.filter { item in
-                item.title.lowercased().contains(query)
+                let matchesCategory: Bool = switch categoryFilter {
+                case .regular: !item.isVibeGitUtilitySession
+                case .gitTasks: item.isVibeGitUtilitySession
+                }
+                guard matchesCategory else { return false }
+                guard !query.isEmpty else { return true }
+                return item.title.lowercased().contains(query)
                     || item.sessionID.lowercased().contains(query)
             }
             return copy
@@ -293,7 +319,11 @@ final class AgentSessionStore {
             }
         }
 
-        let query = AgentSessionQuery(directory: normalizedDir, includeSubdirectories: includeSubs)
+        let query = AgentSessionQuery(
+            directory: normalizedDir,
+            includeSubdirectories: includeSubs,
+            onlyResumableInCLI: true
+        )
         refreshTask = Task { [weak self] in
             let results = await Self.fetchAllConcurrently(providers: snapshotProviders, query: query)
             guard !Task.isCancelled else { return }
@@ -333,11 +363,14 @@ final class AgentSessionStore {
     }
 
     /// On-demand async scan across enabled providers to find active sessions that edited
-    /// any of `dirtyRelativePaths` since `since` (typically HEAD commit timestamp).
+    /// any of `dirtyRelativePaths` (using per-file last-commit timestamps when supplied,
+    /// or optional global `since` cutoff).
     func scanMatchingSessions(
         directory: String,
         dirtyRelativePaths: Set<String>,
-        since: Date?
+        since: Date? = nil,
+        sinceByRelativePath: [String: Date] = [:],
+        maxSessionsPerProvider: Int = 30
     ) async -> [SessionFileMatch] {
         let snapshotProviders = providers
         let includeSubs = includeSubdirectories
@@ -348,6 +381,8 @@ final class AgentSessionStore {
             includeSubdirectories: includeSubs,
             dirtyRelativePaths: dirtyRelativePaths,
             since: since,
+            sinceByRelativePath: sinceByRelativePath,
+            maxSessionsPerProvider: maxSessionsPerProvider,
             homeDirectory: homeDir
         )
     }
@@ -357,7 +392,9 @@ final class AgentSessionStore {
         directory: String,
         includeSubdirectories: Bool = false,
         dirtyRelativePaths: Set<String>,
-        since: Date?,
+        since: Date? = nil,
+        sinceByRelativePath: [String: Date] = [:],
+        maxSessionsPerProvider: Int = 30,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) async -> [SessionFileMatch] {
         guard !providers.isEmpty, !dirtyRelativePaths.isEmpty else { return [] }
@@ -365,6 +402,20 @@ final class AgentSessionStore {
         guard !normalizedDir.isEmpty else { return [] }
 
         let query = AgentSessionQuery(directory: normalizedDir, includeSubdirectories: includeSubdirectories)
+
+        // Compute Stage-1 session floor timestamp:
+        // - If an explicit global `since` is given, use it.
+        // - Otherwise, if every dirty file has a per-file last-commit timestamp, use the earliest one;
+        //   if any dirty file is untracked (no commit timestamp), scan the most recent sessions (capped).
+        let stage1FloorDate: Date?
+        if let since {
+            stage1FloorDate = since
+        } else if !sinceByRelativePath.isEmpty,
+                  dirtyRelativePaths.allSatisfy({ sinceByRelativePath[$0] != nil }) {
+            stage1FloorDate = dirtyRelativePaths.compactMap { sinceByRelativePath[$0] }.min()
+        } else {
+            stage1FloorDate = nil
+        }
 
         // Stage 1: fetch recent sessions concurrently across all enabled providers.
         let activeCandidates: [(provider: any AgentSessionProvider, item: AgentSessionItem)] = await withTaskGroup(
@@ -375,11 +426,16 @@ final class AgentSessionStore {
                     guard let items = try? await provider.fetchSessions(query: query) else {
                         return []
                     }
-                    let filtered = items.filter { item in
-                        guard let since else { return true }
-                        return item.updatedAt.timeIntervalSince(since) >= -AgentSessionEditedFileFilter.sinceToleranceSeconds
+                    let sorted = items.sorted { $0.updatedAt > $1.updatedAt }
+                    let filtered = sorted.filter { item in
+                        guard !item.isVibeGitUtilitySession else { return false }
+                        guard let floor = stage1FloorDate else { return true }
+                        return item.updatedAt.timeIntervalSince(floor) >= -AgentSessionEditedFileFilter.sinceToleranceSeconds
                     }
-                    return filtered.map { (provider, $0) }
+                    let capped = maxSessionsPerProvider > 0
+                        ? Array(filtered.prefix(maxSessionsPerProvider))
+                        : filtered
+                    return capped.map { (provider, $0) }
                 }
             }
             var collected: [(any AgentSessionProvider, AgentSessionItem)] = []
@@ -406,6 +462,7 @@ final class AgentSessionStore {
                     let paths = await provider.editedFilePaths(
                         for: item,
                         since: since,
+                        sinceByRelativePath: sinceByRelativePath,
                         directory: normalizedDir,
                         candidateRelativePaths: dirtyRelativePaths
                     )

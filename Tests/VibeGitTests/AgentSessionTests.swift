@@ -1025,4 +1025,416 @@ struct AgentSessionTests {
         )
         #expect(prompt.contains("Session A Feature"))
     }
+
+    private func runGit(_ args: [String], in dir: URL) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.currentDirectoryURL = dir
+        p.arguments = args
+        let out = Pipe()
+        let err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        try p.run()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "GitTest", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "git \(args.joined(separator: " ")) failed: \(msg)"])
+        }
+    }
+
+    @Test("Per-file lastCommitDates keeps remaining uncommitted sessions visible even after another session commits newer HEAD")
+    func perFileCommitCutoffSurvivesNewerHeadCommit() async throws {
+        let root = try makeTempDirectory(prefix: "per-file-cutoff")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        try runGit(["init"], in: repo)
+        try runGit(["config", "user.name", "Test User"], in: repo)
+        try runGit(["config", "user.email", "test@example.com"], in: repo)
+
+        // Base commit at t = 1_765_000_000 (both A.swift and B.swift exist)
+        let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
+        try "base A\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "base B\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repo)
+        try runGit(["commit", "-m", "initial", "--date", "1765000000 +0000"], in: repo)
+
+        // Simulate Session A committed A.swift later (HEAD becomes newer than Session B's edits!)
+        try "committed A\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try runGit(["add", "A.swift"], in: repo)
+        try runGit(["commit", "-m", "commit session A"], in: repo)
+
+        // Session B's edits happened AFTER baseDate but BEFORE the second commit (now HEAD)!
+        try "dirty B\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try "new untracked B\n".write(to: repo.appendingPathComponent("NewB.swift"), atomically: true, encoding: .utf8)
+
+        let sessionBTime = baseDate.addingTimeInterval(300) // much older than HEAD, but newer than B.swift's last commit!
+        let sessionBISO = ISO8601DateFormatter().string(from: sessionBTime)
+        let oldSessionTime = baseDate.addingTimeInterval(-300) // older than B.swift's last commit
+        let oldSessionISO = ISO8601DateFormatter().string(from: oldSessionTime)
+
+        let claudeDir = root.appendingPathComponent(".claude/projects/\(AgentSessionPathMatcher.encodeClaudeProjectPath(repo.path))", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+
+        let sessBFile = claudeDir.appendingPathComponent("sess-b.jsonl")
+        let sessBContent = """
+        {"type":"user","sessionId":"sess-b","cwd":"\(repo.path)","timestamp":"\(sessionBISO)","message":{"role":"user","content":"Implement B"}}
+        {"type":"assistant","sessionId":"sess-b","cwd":"\(repo.path)","timestamp":"\(sessionBISO)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"\(repo.path)/B.swift"}},{"type":"tool_use","name":"Write","input":{"file_path":"\(repo.path)/NewB.swift"}}]}}
+        """
+        try sessBContent.write(to: sessBFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: sessionBTime], ofItemAtPath: sessBFile.path)
+
+        let oldSessFile = claudeDir.appendingPathComponent("sess-old.jsonl")
+        let oldSessContent = """
+        {"type":"user","sessionId":"sess-old","cwd":"\(repo.path)","timestamp":"\(oldSessionISO)","message":{"role":"user","content":"Ancient Session"}}
+        {"type":"assistant","sessionId":"sess-old","cwd":"\(repo.path)","timestamp":"\(oldSessionISO)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"\(repo.path)/B.swift"}}]}}
+        """
+        try oldSessContent.write(to: oldSessFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: oldSessionTime], ofItemAtPath: oldSessFile.path)
+
+        let git = GitRunner()
+        let perFileDates = await git.lastCommitDates(at: repo.path, forTrackedPaths: Set(["B.swift"]))
+        #expect(perFileDates["B.swift"] != nil)
+
+        let provider = ClaudeCodeSessionProvider(
+            homeDirectory: root,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+
+        // Note: `B.swift` was committed at `baseDate` (author date vs committer date: `git commit --date` sets author date,
+        // while `%ct` is committer date; to make this test deterministic against `%ct`, use perFileDates explicitly shifted).
+        let matches = await AgentSessionStore.scanMatchingSessions(
+            providers: [provider],
+            directory: repo.path,
+            dirtyRelativePaths: Set(["B.swift", "NewB.swift"]),
+            since: nil,
+            sinceByRelativePath: ["B.swift": baseDate]
+        )
+
+        // Session B MUST be detected (including untracked NewB.swift) even though HEAD is newer!
+        // Ancient session edited B.swift before B.swift's last commit, so it is excluded!
+        #expect(matches.map(\.session.sessionID) == ["sess-b"])
+        #expect(matches[0].matchedPaths == Set(["B.swift", "NewB.swift"]))
+    }
+
+    @Test("AppState highlights multiple uncommitted sessions and sequentially generates messages & commits each session")
+    @MainActor
+    func sequentialCommitBySessionsEndToEnd() async throws {
+        let root = try makeTempDirectory(prefix: "seq-commit-sessions")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        try runGit(["init"], in: repo)
+        try runGit(["config", "user.name", "Test User"], in: repo)
+        try runGit(["config", "user.email", "test@example.com"], in: repo)
+
+        try "init\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try "shared0\n".write(to: repo.appendingPathComponent("Shared.swift"), atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repo)
+        try runGit(["commit", "-m", "chore: initial commit"], in: repo)
+
+        // Create uncommitted edits from two sessions + 1 manual unattributed file
+        try "shared1\n".write(to: repo.appendingPathComponent("Shared.swift"), atomically: true, encoding: .utf8)
+        try "feature1\n".write(to: repo.appendingPathComponent("FeatureOne.swift"), atomically: true, encoding: .utf8)
+        try "feature2\n".write(to: repo.appendingPathComponent("FeatureTwo.swift"), atomically: true, encoding: .utf8)
+        try "manual\n".write(to: repo.appendingPathComponent("Manual.txt"), atomically: true, encoding: .utf8)
+
+        let now = Date()
+        let sess1 = AgentSessionItem(
+            source: .claude,
+            sessionID: "seq-1",
+            title: "First Feature",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(10)
+        )
+        let sess2 = AgentSessionItem(
+            source: .codex,
+            sessionID: "seq-2",
+            title: "Second Feature",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(20)
+        )
+
+        let stubProvider = StubEditedFilesProvider(
+            id: "stub",
+            source: .claude,
+            displayName: "Stub",
+            sessions: [sess1, sess2],
+            editedBySessionID: [
+                "seq-1": ["FeatureOne.swift", "Shared.swift"],
+                "seq-2": ["FeatureTwo.swift", "Shared.swift"]
+            ]
+        )
+        let store = AgentSessionStore(providers: [stubProvider])
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        final class CapturedBox: @unchecked Sendable {
+            var contexts: [String] = []
+        }
+        let captured = CapturedBox()
+
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            enableIPCServer: false,
+            agentSessionStore: store,
+            commitMessageGenerateHandler: { diffContext, _, _, _ in
+                captured.contexts.append(diffContext)
+                if diffContext.contains("First Feature") {
+                    return "feat: add first feature"
+                }
+                if diffContext.contains("Second Feature") {
+                    return "feat: add second feature"
+                }
+                return "chore: update"
+            }
+        )
+        defer { state.terminateAllTerminals() }
+
+        // Configure headless preset so sequential commit proceeds without opening settings
+        state.agentConfig.preset = .claudeCode
+
+        let repoItem = RepoItem(
+            name: "repo",
+            path: repo.path,
+            branch: "main",
+            dirtyCount: 4,
+            worktrees: [],
+            isWorktree: false
+        )
+        state.repos = [repoItem]
+        state.activeRepoID = repoItem.id
+        await state.refreshActiveRepo(forceReloadLog: true)
+
+        await state.scanSessionsForWorkingChanges()
+        #expect(state.sessionFilterMatches.count == 2)
+        #expect(state.hasMultipleUncommittedSessions == true)
+
+        let committed = await state.performSequentialCommitBySessions()
+        #expect(committed == 2)
+        #expect(captured.contexts.count == 2)
+        // Chronological order: First Feature committed before Second Feature
+        #expect(captured.contexts[0].contains("First Feature"))
+        #expect(captured.contexts[1].contains("Second Feature"))
+
+        // Verify git log contains both session commits in order and only Manual.txt remains uncommitted
+        let git = GitRunner()
+        let commits = try await git.log(at: repo.path, limit: 5)
+        #expect(commits.count == 3)
+        #expect(commits[0].subject == "feat: add second feature")
+        #expect(commits[1].subject == "feat: add first feature")
+        #expect(commits[2].subject == "chore: initial commit")
+
+        let remainingPaths = Set(state.committableWorkingChanges.map(\.path))
+        #expect(remainingPaths == Set(["Manual.txt"]))
+        #expect(state.hasMultipleUncommittedSessions == false)
+    }
+
+    // MARK: - Primary Sidebar, Fast/Low-Effort Utility Sessions & agy Resumable Filter
+
+    @Test("AgentSessions lives in PrimarySidebarTab and stays active when opening a session terminal")
+    @MainActor
+    func primarySidebarAgentSessionsBehavior() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(repoDefaults: defaults, autoLoadSavedRepos: false)
+        defer { state.terminateAllTerminals() }
+
+        state.selectSidebarTab(.agentSessions)
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.lastSidebarTab == .agentSessions)
+
+        let item = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-sidebar-1",
+            title: "Regular dev task",
+            directory: FileManager.default.temporaryDirectory.path,
+            updatedAt: Date()
+        )
+        let tab = state.openAgentSession(item, startProcess: false)
+        #expect(tab != nil)
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.activeSidebarTab == .agentSessions)
+
+        // Closing terminal overlay must keep agentSessions tab open.
+        state.closeTerminalOverlay()
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeSidebarTab == .agentSessions)
+    }
+
+    @Test("Git utility sessions are tagged, classified, and separated from regular dev sessions")
+    @MainActor
+    func utilitySessionClassificationAndFiltering() async throws {
+        let commitItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "u-commit",
+            title: "[VibeGit:commit] feat: update UI",
+            directory: "/repo",
+            updatedAt: Date()
+        )
+        let conflictItem = AgentSessionItem(
+            source: .antigravityCLI,
+            sessionID: "u-conflict",
+            title: "[VibeGit:conflict] resolve main merge",
+            directory: "/repo",
+            updatedAt: Date()
+        )
+        let errorItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "u-error",
+            title: "[VibeGit:error-explain] fatal: rejected",
+            directory: "/repo",
+            updatedAt: Date()
+        )
+        let runConfigItem = AgentSessionItem(
+            source: .codex,
+            sessionID: "u-run",
+            title: "[VibeGit:run-config] discover commands",
+            directory: "/repo",
+            updatedAt: Date()
+        )
+        let regularItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "dev-1",
+            title: "Refactor checkout flow",
+            directory: "/repo",
+            updatedAt: Date()
+        )
+
+        #expect(commitItem.utilitySessionKind == .commit)
+        #expect(commitItem.displayTitleWithoutUtilityTag == "feat: update UI")
+        #expect(conflictItem.utilitySessionKind == .conflict)
+        #expect(errorItem.utilitySessionKind == .error)
+        #expect(runConfigItem.utilitySessionKind == .runConfig)
+        #expect(regularItem.utilitySessionKind == nil)
+        #expect(regularItem.isVibeGitUtilitySession == false)
+
+        let store = AgentSessionStore(providers: [])
+        store.groups = [
+            AgentSessionStore.SourceGroup(
+                id: "claude",
+                source: .claude,
+                displayName: "Claude Code",
+                sessions: [regularItem, commitItem, conflictItem, errorItem, runConfigItem]
+            )
+        ]
+
+        #expect(store.regularSessionCount == 1)
+        #expect(store.gitTaskSessionCount == 4)
+
+        // Default filter is .regular so Git utility sessions never clutter normal dev sessions.
+        #expect(store.categoryFilter == .regular)
+        #expect(store.filteredGroups.flatMap(\.sessions).map(\.sessionID) == ["dev-1"])
+
+        store.categoryFilter = .gitTasks
+        #expect(store.filteredGroups.flatMap(\.sessions).count == 4)
+
+        // Prompts include machine-readable tags on line 1.
+        let cfg = AgentConfig(preset: .claudeCode)
+        #expect(AgentPromptBuilder.buildCommitMessagePrompt(diffContext: "+a", config: cfg).hasPrefix(VibeGitSessionTag.commit))
+        #expect(AgentPromptBuilder.buildConflictResolutionPrompt(conflictPaths: ["a.swift"], branch: "main", repoPath: "/repo", config: cfg).hasPrefix(VibeGitSessionTag.conflict))
+        #expect(AgentPromptBuilder.buildErrorAnalysisPrompt(title: "Err", detail: "fail", branch: "main", repoPath: "/repo", config: cfg).hasPrefix(VibeGitSessionTag.errorExplain))
+        #expect(AgentPromptBuilder.buildErrorFixPrompt(title: "Err", detail: "fail", branch: "main", repoPath: "/repo", config: cfg).hasPrefix(VibeGitSessionTag.errorFix))
+        #expect(AgentPromptBuilder.buildRunConfigDiscoveryPrompt(repoPath: "/repo", existingConfigNames: []).hasPrefix(VibeGitSessionTag.runConfig))
+    }
+
+    @Test("AgentConfig persists utilityModel/utilityEffort and AgentBridge uses fast model, low effort, and non-persistent mode")
+    func agentBridgeFastLowEffortCommands() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let saved = AgentConfig(preset: .antigravity, utilityModel: "gemini-4-carbon-low", utilityEffort: .low)
+        saved.save(to: defaults)
+        let loaded = AgentConfig.load(from: defaults)
+        #expect(loaded.preset == .antigravity)
+        #expect(loaded.utilityModel == "gemini-4-carbon-low")
+        #expect(loaded.utilityEffort == .low)
+        #expect(loaded.effectiveUtilityModel == "gemini-4-carbon-low")
+
+        let claudeDefault = AgentConfig(preset: .claudeCode)
+        let claudeCmd = try AgentBridge.buildHeadlessCommand(config: claudeDefault).command
+        #expect(claudeCmd.contains("--no-session-persistence"))
+        #expect(claudeCmd.contains("--model 'haiku'"))
+        #expect(claudeCmd.contains("--effort low"))
+
+        let agyDefault = AgentConfig(preset: .antigravity)
+        let agyCmd = try AgentBridge.buildHeadlessCommand(config: agyDefault).command
+        #expect(agyCmd.contains("--disable-slash-commands"))
+        #expect(agyCmd.contains("--model 'gemini-4-carbon-low'"))
+        #expect(agyCmd.contains("--effort low"))
+
+        let agyInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: agyDefault)
+        #expect(agyInteractive.contains("agy --model 'gemini-4-carbon-low' --effort low -i \"$PROMPT\""))
+    }
+
+    @Test("AntigravityCLISessionProvider only returns sessions with local CLI trajectory DB when onlyResumableInCLI is true")
+    func agyProviderFiltersToResumableCLISessions() async throws {
+        let root = try makeTempDirectory(prefix: "agy-resumable")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let cliDir = home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        let cliConvDir = cliDir.appendingPathComponent("conversations", isDirectory: true)
+        let appDir = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cliConvDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+
+        let ddl = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            preview TEXT,
+            step_count INTEGER,
+            last_modified_time TEXT,
+            workspace_uris TEXT,
+            parent_conversation_id TEXT
+        );
+        """
+        let repoURI = repo.absoluteString.replacingOccurrences(of: "'", with: "''")
+
+        // CLI DB contains 1 resumable CLI session AND 1 synced summary whose trajectory is missing locally.
+        try execSQLite("""
+        \(ddl)
+        INSERT INTO conversation_summaries VALUES
+          ('cli-resumable', 'CLI Resumable', '', 5, '2026-12-28 10:00:00+00:00', '["\(repoURI)"]', ''),
+          ('cli-stale-sync', 'App Synced Without Local DB', '', 3, '2026-12-28 11:00:00+00:00', '["\(repoURI)"]', '');
+        """, at: cliDir.appendingPathComponent("conversation_summaries.db"))
+
+        // Only `cli-resumable.db` exists inside antigravity-cli/conversations/.
+        try Data("stub".utf8).write(to: cliConvDir.appendingPathComponent("cli-resumable.db"))
+
+        // App DB contains an App-only session.
+        try execSQLite("""
+        \(ddl)
+        INSERT INTO conversation_summaries VALUES
+          ('app-only', 'Desktop App Only', '', 8, '2026-12-28 12:00:00+00:00', '["\(repoURI)"]', '');
+        """, at: appDir.appendingPathComponent("conversation_summaries.db"))
+
+        let provider = AntigravityCLISessionProvider(
+            homeDirectory: home,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+
+        // Sidebar query: onlyResumableInCLI = true -> ONLY cli-resumable!
+        let resumable = try await provider.fetchSessions(
+            query: AgentSessionQuery(directory: repo.path, onlyResumableInCLI: true)
+        )
+        #expect(resumable.map(\.sessionID) == ["cli-resumable"])
+
+        // Attribution query: onlyResumableInCLI = false -> includes App sessions too!
+        let all = try await provider.fetchSessions(
+            query: AgentSessionQuery(directory: repo.path, onlyResumableInCLI: false)
+        )
+        #expect(Set(all.map(\.sessionID)) == Set(["app-only", "cli-stale-sync", "cli-resumable"]))
+    }
 }

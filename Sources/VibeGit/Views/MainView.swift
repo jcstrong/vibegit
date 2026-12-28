@@ -108,6 +108,10 @@ struct MainView: View {
             RunConfigurationEditorSheet()
                 .environment(appState)
         }
+        .sheet(item: $state.pendingRunConfigProposal) { proposal in
+            RunConfigProposalSheet(proposal: proposal)
+                .environment(appState)
+        }
         .sheet(isPresented: $state.showCherryPickSheet) {
             CherryPickSheet(isPresented: $state.showCherryPickSheet)
                 .environment(appState)
@@ -249,6 +253,9 @@ struct MainView: View {
                 case .git:
                     CommitPanelView()
                         .environment(appState)
+                case .agentSessions:
+                    AgentSessionSidebarView()
+                        .environment(appState)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -315,7 +322,17 @@ struct MainView: View {
             let eventType = event.type
             let flags = event.modifierFlags
             let timestamp = event.timestamp
+            let eventWindow = event.window
             MainActor.assumeIsolated {
+                // In multi-window mode, only handle Shift-Shift in the window that owns this event/focus.
+                if let hostWindow = appState.hostWindow {
+                    let activeWindow = eventWindow ?? (NSApp as NSApplication?)?.keyWindow
+                    guard activeWindow === hostWindow else {
+                        doubleShiftTracker.handleKeyDown()
+                        return
+                    }
+                }
+
                 guard appState.shortcutManager.doubleShiftEnabled,
                       !appState.shortcutManager.isRecordingShortcut,
                       !appState.showSettingsSheet,

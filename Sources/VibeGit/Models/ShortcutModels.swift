@@ -425,6 +425,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case revealInFinder = "diff.revealInFinder"
 
     // View & Tool Windows
+    case newWindow = "view.newWindow"
+    case closeWindow = "view.closeWindow"
     case closeActivePanel = "view.closeActivePanel"
     case toggleGitLog = "view.toggleGitLog"
     case toggleTerminal = "view.toggleTerminal"
@@ -470,6 +472,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "切换 Diff 显示模式"
         case .openExternalEditor: return "在外部编辑器中打开"
         case .revealInFinder: return "在 Finder 中显示"
+        case .newWindow: return "新建窗口"
+        case .closeWindow: return "关闭当前窗口"
         case .closeActivePanel: return "关闭当前标签页 / 面板"
         case .toggleGitLog: return "显示/隐藏 Git 日志"
         case .toggleTerminal: return "显示/隐藏底部终端"
@@ -492,7 +496,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return .git
         case .findInFile, .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder:
             return .diff
-        case .closeActivePanel, .toggleGitLog, .toggleTerminal, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
+        case .newWindow, .closeWindow, .closeActivePanel, .toggleGitLog, .toggleTerminal, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
             return .view
         case .runSelected, .stopSelected, .editRunConfigurations, .newTerminalTab:
             return .runAndTerminal
@@ -528,6 +532,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "rectangle.split.2x1"
         case .openExternalEditor: return "arrow.up.forward.app"
         case .revealInFinder: return "folder"
+        case .newWindow: return "macwindow.badge.plus"
+        case .closeWindow: return "xmark.rectangle"
         case .closeActivePanel: return "xmark.square"
         case .toggleGitLog: return "rectangle.bottomthird.inset.filled"
         case .toggleTerminal: return "terminal"
@@ -598,6 +604,10 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(key: .o, modifiers: [.option, .command])
         case .revealInFinder:
             return KeyShortcut(key: .r, modifiers: [.option, .command])
+        case .newWindow:
+            return KeyShortcut(key: .n, modifiers: [.command])
+        case .closeWindow:
+            return KeyShortcut(key: .w, modifiers: [.command, .shift])
         case .closeActivePanel:
             return KeyShortcut(key: .w, modifiers: [.command])
         case .toggleGitLog:
@@ -652,6 +662,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "并排 / 单栏 / 仅源码"
         case .openExternalEditor: return "用默认外部编辑器打开"
         case .revealInFinder: return "在 Finder 中定位当前文件"
+        case .newWindow: return "打开新窗口以并行操作多个项目 (⌘N)"
+        case .closeWindow: return "关闭当前 VibeGit 窗口 (⇧⌘W)"
         case .closeActivePanel: return "关闭当前 Diff、源码标签页或终端窗口（不关闭应用）"
         case .toggleGitLog: return "IDEA: Git Tool Window"
         case .toggleTerminal: return "IDEA: Terminal Tool Window"
@@ -695,6 +707,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return ["diff", "mode", "side", "unified", "source", "模式", "并排", "单栏"]
         case .openExternalEditor: return ["external", "editor", "open", "ide", "外部", "编辑器"]
         case .revealInFinder: return ["finder", "reveal", "show", "定位", "显示"]
+        case .newWindow: return ["new", "window", "multi", "project", "workspace", "新建", "窗口", "多窗口", "多项目"]
+        case .closeWindow: return ["close", "window", "关闭", "窗口"]
         case .closeActivePanel: return ["close", "tab", "panel", "diff", "editor", "terminal", "window", "关闭", "标签页", "面板", "终端", "源码"]
         case .toggleGitLog: return ["git", "log", "panel", "日志", "底栏"]
         case .toggleTerminal: return ["terminal", "shell", "console", "终端", "命令行"]

@@ -145,18 +145,19 @@ private final class IdeaDropdownController {
         )
     }
 
-    func dismiss() {
+    func dismiss(restoreParentFocus: Bool = true) {
         pendingResizeTask?.cancel()
         pendingResizeTask = nil
         tearDownMonitors()
 
         if let panel {
+            let wasKey = panel.isKeyWindow
             let parent = panel.parent ?? parentWindow
             parent?.removeChildWindow(panel)
             panel.orderOut(nil)
             panel.onEscape = nil
             panel.contentView = nil
-            if NSApplication.shared.isActive {
+            if restoreParentFocus && wasKey && NSApplication.shared.isActive {
                 parent?.makeKey()
             }
         }
@@ -166,10 +167,10 @@ private final class IdeaDropdownController {
         anchorScreenRectProvider = nil
     }
 
-    private func dismissAndNotify(_ onDismiss: @escaping @MainActor () -> Void) {
+    private func dismissAndNotify(_ onDismiss: @escaping @MainActor () -> Void, restoreParentFocus: Bool = true) {
         guard !isDismissingInternally else { return }
         isDismissingInternally = true
-        dismiss()
+        dismiss(restoreParentFocus: restoreParentFocus)
         onDismiss()
         isDismissingInternally = false
     }
@@ -268,6 +269,7 @@ private final class IdeaDropdownController {
         mouseDownMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
+            let clickedWindow = event.window
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, panel.isVisible else { return }
                 let mouseLocation = NSEvent.mouseLocation
@@ -277,7 +279,10 @@ private final class IdeaDropdownController {
                 if let anchorRect = self.anchorScreenRectProvider?(), anchorRect.contains(mouseLocation) {
                     return
                 }
-                self.dismissAndNotify(onDismiss)
+                let clickedAnotherAppWindow = clickedWindow != nil
+                    && clickedWindow !== panel
+                    && clickedWindow !== self.parentWindow
+                self.dismissAndNotify(onDismiss, restoreParentFocus: !clickedAnotherAppWindow)
             }
             return event
         }

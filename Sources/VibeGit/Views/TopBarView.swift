@@ -5,6 +5,7 @@ struct TopBarView: View {
     private static let barHeight: CGFloat = 38
 
     @Environment(AppState.self) private var appState
+    @Environment(AppCoordinator.self) private var coordinator: AppCoordinator?
     @State private var isHoveringRepoButton = false
     @State private var isHoveringBranchButton = false
     @State private var isFullScreen = false
@@ -99,6 +100,7 @@ struct TopBarView: View {
             .ideaDropdownPopover(isPresented: $state.showRepoSwitcherPopover) {
                 RepoSwitcherPopoverView(isPresented: $state.showRepoSwitcherPopover)
                     .environment(appState)
+                    .environment(coordinator)
             }
 
             if let repo = appState.activeRepo {
@@ -261,15 +263,11 @@ struct TopBarView: View {
         .background(
             ZStack {
                 XcodeTheme.canvasBackground
-                WindowTitlebarConfigurator(barHeight: Self.barHeight)
+                WindowTitlebarConfigurator(barHeight: Self.barHeight) { fullScreen in
+                    isFullScreen = fullScreen
+                }
             }
         )
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { _ in
-            isFullScreen = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
-            isFullScreen = false
-        }
         .sheet(isPresented: $state.showErrorDetailSheet) {
             if let info = appState.errorInfo {
                 ErrorDetailSheet(info: info) {
@@ -282,23 +280,27 @@ struct TopBarView: View {
 
 private struct WindowTitlebarConfigurator: NSViewRepresentable {
     let barHeight: CGFloat
+    var onFullScreenChange: ((Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> TitlebarConfiguratorNSView {
-        TitlebarConfiguratorNSView(barHeight: barHeight)
+        TitlebarConfiguratorNSView(barHeight: barHeight, onFullScreenChange: onFullScreenChange)
     }
 
     func updateNSView(_ nsView: TitlebarConfiguratorNSView, context: Context) {
         nsView.barHeight = barHeight
+        nsView.onFullScreenChange = onFullScreenChange
         nsView.repositionTrafficLights()
     }
 
     final class TitlebarConfiguratorNSView: NSView {
         var barHeight: CGFloat
+        var onFullScreenChange: ((Bool) -> Void)?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
         private var isRepositioning = false
 
-        init(barHeight: CGFloat) {
+        init(barHeight: CGFloat, onFullScreenChange: ((Bool) -> Void)? = nil) {
             self.barHeight = barHeight
+            self.onFullScreenChange = onFullScreenChange
             super.init(frame: .zero)
         }
 
@@ -322,6 +324,7 @@ private struct WindowTitlebarConfigurator: NSViewRepresentable {
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
 
+            onFullScreenChange?(window.styleMask.contains(.fullScreen))
             installObservers(for: window)
             repositionTrafficLights()
             DispatchQueue.main.async { [weak self] in
@@ -386,6 +389,28 @@ private struct WindowTitlebarConfigurator: NSViewRepresentable {
                 }
                 observers.append(token)
             }
+
+            let enterFullScreenToken = center.addObserver(
+                forName: NSWindow.willEnterFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onFullScreenChange?(true)
+                }
+            }
+            observers.append(enterFullScreenToken)
+
+            let exitFullScreenToken = center.addObserver(
+                forName: NSWindow.willExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.onFullScreenChange?(false)
+                }
+            }
+            observers.append(exitFullScreenToken)
 
             let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
             var observedSuperviews: Set<ObjectIdentifier> = []

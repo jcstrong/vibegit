@@ -3,6 +3,7 @@ import AppKit
 
 struct RepoSwitcherPopoverView: View {
     @Environment(AppState.self) private var appState
+    @Environment(AppCoordinator.self) private var coordinator: AppCoordinator?
     @Binding var isPresented: Bool
 
     @State private var searchText: String = ""
@@ -194,7 +195,7 @@ struct RepoSwitcherPopoverView: View {
 
                 Spacer()
 
-                Text("支持拖入文件夹 · ⌘1-9")
+                Text("支持拖入文件夹 · ⌘1-9 · ⌘N 新窗口")
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.tertiary)
             }
@@ -379,6 +380,7 @@ struct RepoSwitcherPopoverView: View {
     private func repoRow(item: IndexedRepo, depth: Int, visibleIndex: Int) -> some View {
         let repo = item.repo
         let isActive = (repo.id == appState.activeRepoID)
+        let isOpenInOtherWindow = coordinator?.otherWindowActiveRepoIDs(excluding: appState.windowID).contains(repo.id) ?? false
         let isHighlighted = (visibleIndex == highlightedIndex)
         let isHovered = (hoveredRowID == repo.id)
 
@@ -413,6 +415,13 @@ struct RepoSwitcherPopoverView: View {
                             .foregroundStyle(XcodeTheme.brandAccent)
                     }
 
+                    if isOpenInOtherWindow {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .help("已在其他窗口打开")
+                    }
+
                     if appState.hasRunningRunConfiguration(for: repo.id) {
                         Circle()
                             .fill(Color.green)
@@ -431,6 +440,16 @@ struct RepoSwitcherPopoverView: View {
             Spacer(minLength: 4)
 
             if isHovered {
+                Button {
+                    openRepoInNewWindow(repo)
+                } label: {
+                    Image(systemName: "macwindow.badge.plus")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("在新窗口中打开")
+
                 if !repo.isRemote {
                     Button {
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
@@ -501,15 +520,25 @@ struct RepoSwitcherPopoverView: View {
             selectRepo(repo)
         }
         .contextMenu {
+            Button("在新窗口中打开") {
+                openRepoInNewWindow(repo)
+            }
+            if isOpenInOtherWindow {
+                Button("切换到已打开窗口") {
+                    isPresented = false
+                    DispatchQueue.main.async {
+                        _ = coordinator?.focusWindow(showingRepoID: repo.id, excluding: appState.windowID)
+                    }
+                }
+            }
             if !repo.isRemote {
+                Divider()
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.path)
                 }
             }
             if !repo.isWorktree {
-                if !repo.isRemote {
-                    Divider()
-                }
+                Divider()
                 Button("移除仓库", role: .destructive) {
                     Task { await appState.removeRepo(id: repo.id) }
                 }
@@ -568,6 +597,18 @@ struct RepoSwitcherPopoverView: View {
         guard repo.id != appState.activeRepoID else { return }
         appState.requestNavigationWithUnsavedGuard {
             await appState.selectRepo(id: repo.id)
+        }
+    }
+
+    private func openRepoInNewWindow(_ repo: RepoItem) {
+        isPresented = false
+        let repoID = repo.id
+        DispatchQueue.main.async {
+            if let coordinator {
+                coordinator.requestNewWindow(initialRepoID: repoID)
+            } else {
+                appState.onOpenRepoInNewWindowRequested?(repoID)
+            }
         }
     }
 }

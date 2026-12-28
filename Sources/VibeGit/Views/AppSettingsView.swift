@@ -15,6 +15,8 @@ struct AppSettingsView: View {
     @State private var useConventionalCommits: Bool = true
     @State private var promptOverrides: [AgentTaskKind: String] = [:]
     @State private var selectedPromptKind: AgentTaskKind = .commitMessage
+    @State private var utilityModel: String = ""
+    @State private var utilityEffort: AgentThinkingEffort = .low
 
     // General & Editor states
     @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
@@ -204,7 +206,7 @@ struct AppSettingsView: View {
             }
 
             Section("本机 Agent CLI 检测") {
-                ForEach([AgentPreset.claudeCode, .codex, .gemini], id: \.self) { item in
+                ForEach([AgentPreset.claudeCode, .antigravity, .codex, .gemini], id: \.self) { item in
                     let availability = appState.agentAvailability[item]
                     let installed = availability?.isInstalled == true
                     HStack(spacing: 8) {
@@ -283,6 +285,34 @@ struct AppSettingsView: View {
                         .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section("轻量 Git 任务模型与思考等级") {
+                Picker("思考等级 (Effort)", selection: $utilityEffort) {
+                    ForEach(AgentThinkingEffort.allCases) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    TextField(
+                        preset.defaultUtilityModel.isEmpty ? "留空则跟随 CLI 默认" : "默认：\(preset.defaultUtilityModel)",
+                        text: $utilityModel
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+
+                    if !utilityModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("恢复默认") {
+                            utilityModel = ""
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Text("用于「生成提交信息」「冲突解决」「报错解释」等轻量任务：自动使用更快的模型与更低思考等级，并在侧栏「Git 任务」中与日常开发会话分开。")
+                    .font(XcodeTheme.sidebarSecondary)
+                    .foregroundStyle(.secondary)
             }
 
             Section("提交信息偏好") {
@@ -641,6 +671,8 @@ struct AppSettingsView: View {
         language = current.language
         useConventionalCommits = current.useConventionalCommits
         promptOverrides = current.promptOverrides
+        utilityModel = current.utilityModel
+        utilityEffort = current.utilityEffort
 
         selectedEditorID = appState.defaultExternalEditorID
         doubleClickExternal = appState.doubleClickOpensExternal
@@ -657,7 +689,9 @@ struct AppSettingsView: View {
             customInteractiveCommand: customInteractiveCommand,
             language: language,
             useConventionalCommits: useConventionalCommits,
-            promptOverrides: promptOverrides
+            promptOverrides: promptOverrides,
+            utilityModel: utilityModel,
+            utilityEffort: utilityEffort
         )
         appState.saveAgentConfig(updated)
         appState.saveAgentSessionSettings(sessionSettings)

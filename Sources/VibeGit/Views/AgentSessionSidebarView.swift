@@ -38,6 +38,7 @@ struct AgentSessionSidebarView: View {
                 remoteUnsupportedView
             } else {
                 searchBar(text: $bindableStore.searchText)
+                categoryPicker(selection: $bindableStore.categoryFilter)
                 IslandDivider()
                 sessionListArea
             }
@@ -85,9 +86,9 @@ struct AgentSessionSidebarView: View {
 
             IslandIconButton(
                 systemImage: "sidebar.left",
-                helpText: "折叠 Agent 会话侧栏"
+                helpText: "收起 Agent 会话侧栏"
             ) {
-                appState.toggleAgentSessionSidebar()
+                appState.selectSidebarTab(.agentSessions)
             }
         }
         .padding(.horizontal, 8)
@@ -131,6 +132,19 @@ struct AgentSessionSidebarView: View {
         )
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+    }
+
+    private func categoryPicker(selection: Binding<AgentSessionStore.SessionCategoryFilter>) -> some View {
+        Picker("", selection: selection) {
+            Text("开发会话 (\(store.regularSessionCount))")
+                .tag(AgentSessionStore.SessionCategoryFilter.regular)
+            Text("Git 任务 (\(store.gitTaskSessionCount))")
+                .tag(AgentSessionStore.SessionCategoryFilter.gitTasks)
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 
     // MARK: - SSH Remote Unsupported
@@ -449,7 +463,17 @@ private struct AgentSessionRowView: View {
                             .frame(width: 5, height: 5)
                     }
 
-                    Text(item.title)
+                    if let kind = item.utilitySessionKind {
+                        Text(kind.badgeTitle)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Color.accentColor.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+
+                    Text(item.displayTitleWithoutUtilityTag)
                         .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.9))
                         .lineLimit(1)

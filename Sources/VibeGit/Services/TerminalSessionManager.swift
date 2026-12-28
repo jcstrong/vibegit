@@ -316,6 +316,7 @@ final class TerminalSessionManager {
         workingDirectory: String,
         title: String,
         shellCommand: String,
+        extraEnv: [String: String] = [:],
         fontSize: CGFloat
     ) -> TerminalTab {
         let shellPath = resolveLoginShell()
@@ -343,7 +344,7 @@ final class TerminalSessionManager {
         selectedOverlayTabIDByRepo[repoKey] = tab.id
         focusRequestToken += 1
 
-        let env = buildEnvironment()
+        let env = buildEnvironment(extraMap: extraEnv)
         let validDirectory = resolveWorkingDirectory(workingDirectory)
         let quotedShell = AgentBridge.shellSingleQuoted(shellPath)
         let wrappedCommand = "\(shellCommand); exec \(quotedShell) -l"

@@ -33,7 +33,16 @@ struct ActivityBarView: View {
                 appState.selectSidebarTab(.git)
             }
 
-            // 4. 终端
+            // 4. Agent 历史会话
+            ActivityIconButton(
+                systemImage: "bubble.left.and.bubble.right",
+                isActive: appState.activeSidebarTab == .agentSessions,
+                tooltip: "Agent 历史会话"
+            ) {
+                appState.selectSidebarTab(.agentSessions)
+            }
+
+            // 5. 终端
             ActivityIconButton(
                 systemImage: "terminal",
                 isActive: appState.showTerminalOverlay,

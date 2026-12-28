@@ -91,7 +91,7 @@ struct AgentBridge: Sendable {
     static func detectInstalledAgents() async -> [AgentPreset: AgentAvailability] {
         let shell = resolveLoginShell()
         let script = """
-        for cmd in claude codex gemini; do
+        for cmd in claude agy codex gemini; do
             printf "%s\\t%s\\n" "$cmd" "$(command -v "$cmd" 2>/dev/null || true)"
         done
         """
@@ -107,6 +107,7 @@ struct AgentBridge: Sendable {
 
                 var map: [AgentPreset: AgentAvailability] = [
                     .claudeCode: AgentAvailability(preset: .claudeCode, executablePath: nil),
+                    .antigravity: AgentAvailability(preset: .antigravity, executablePath: nil),
                     .codex: AgentAvailability(preset: .codex, executablePath: nil),
                     .gemini: AgentAvailability(preset: .gemini, executablePath: nil)
                 ]
@@ -127,6 +128,8 @@ struct AgentBridge: Sendable {
                         switch cmd {
                         case "claude":
                             map[.claudeCode] = AgentAvailability(preset: .claudeCode, executablePath: path)
+                        case "agy":
+                            map[.antigravity] = AgentAvailability(preset: .antigravity, executablePath: path)
                         case "codex":
                             map[.codex] = AgentAvailability(preset: .codex, executablePath: path)
                         case "gemini":
@@ -144,6 +147,84 @@ struct AgentBridge: Sendable {
         }
     }
 
+    private static func effortFlagValue(for effort: AgentThinkingEffort, allowNone: Bool) -> String? {
+        switch effort {
+        case .cliDefault: return nil
+        case .none: return allowNone ? "none" : "low"
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        }
+    }
+
+    static func buildHeadlessCommand(
+        config: AgentConfig,
+        promptFilePath: String? = nil
+    ) throws -> (command: String, fallbackName: String, sendViaStdin: Bool) {
+        guard config.isHeadlessConfigured else {
+            throw AgentBridgeError.notConfigured
+        }
+
+        let model = config.effectiveUtilityModel
+
+        switch config.preset {
+        case .none:
+            throw AgentBridgeError.notConfigured
+        case .claudeCode:
+            var parts = ["claude", "-p", "--output-format", "text", "--no-session-persistence"]
+            if !model.isEmpty {
+                parts += ["--model", shellSingleQuoted(model)]
+            }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+                parts += ["--effort", effort]
+            }
+            return (parts.joined(separator: " "), "claude", true)
+        case .antigravity:
+            var parts = ["agy", "-p", "--output-format", "text", "--disable-slash-commands"]
+            if !model.isEmpty {
+                parts += ["--model", shellSingleQuoted(model)]
+            }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: true) {
+                parts += ["--effort", effort]
+            }
+            return (parts.joined(separator: " "), "agy", true)
+        case .codex:
+            var parts = ["codex", "exec", "-"]
+            if !model.isEmpty {
+                parts += ["-m", shellSingleQuoted(model)]
+            }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+                parts += ["-c", "model_reasoning_effort=\(effort)"]
+            }
+            return (parts.joined(separator: " "), "codex", true)
+        case .gemini:
+            var parts = ["gemini", "-p"]
+            if !model.isEmpty {
+                parts += ["-m", shellSingleQuoted(model)]
+            }
+            return (parts.joined(separator: " "), "gemini", true)
+        case .custom:
+            var trimmed = config.customHeadlessCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw AgentBridgeError.notConfigured
+            }
+            if !model.isEmpty {
+                trimmed = trimmed.replacingOccurrences(of: "{model}", with: shellSingleQuoted(model))
+            }
+            let effortStr = effortFlagValue(for: config.utilityEffort, allowNone: true) ?? ""
+            trimmed = trimmed.replacingOccurrences(of: "{effort}", with: effortStr)
+            let fallbackName = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
+            if trimmed.contains("{prompt_file}"), let promptFilePath {
+                return (
+                    trimmed.replacingOccurrences(of: "{prompt_file}", with: shellSingleQuoted(promptFilePath)),
+                    fallbackName,
+                    false
+                )
+            }
+            return (trimmed, fallbackName, true)
+        }
+    }
+
     static func buildInteractiveShellCommand(prompt: String, config: AgentConfig) throws -> String {
         guard config.isInteractiveConfigured else {
             throw AgentBridgeError.notConfigured
@@ -153,23 +234,52 @@ struct AgentBridge: Sendable {
             .appendingPathComponent("vibegit-agent-prompt-\(UUID().uuidString).txt")
         try prompt.write(to: tempURL, atomically: true, encoding: .utf8)
         let quotedPath = shellSingleQuoted(tempURL.path)
+        let model = config.effectiveUtilityModel
 
         switch config.preset {
         case .none:
             try? FileManager.default.removeItem(at: tempURL)
             throw AgentBridgeError.notConfigured
         case .claudeCode:
-            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); claude \"$PROMPT\""
+            var parts = ["claude"]
+            if !model.isEmpty { parts += ["--model", shellSingleQuoted(model)] }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+                parts += ["--effort", effort]
+            }
+            parts.append("\"$PROMPT\"")
+            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); \(parts.joined(separator: " "))"
+        case .antigravity:
+            var parts = ["agy"]
+            if !model.isEmpty { parts += ["--model", shellSingleQuoted(model)] }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: true) {
+                parts += ["--effort", effort]
+            }
+            parts += ["-i", "\"$PROMPT\""]
+            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); \(parts.joined(separator: " "))"
         case .codex:
-            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); codex \"$PROMPT\""
+            var parts = ["codex"]
+            if !model.isEmpty { parts += ["-m", shellSingleQuoted(model)] }
+            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+                parts += ["-c", "model_reasoning_effort=\(effort)"]
+            }
+            parts.append("\"$PROMPT\"")
+            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); \(parts.joined(separator: " "))"
         case .gemini:
-            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); gemini -i \"$PROMPT\""
+            var parts = ["gemini"]
+            if !model.isEmpty { parts += ["-m", shellSingleQuoted(model)] }
+            parts += ["-i", "\"$PROMPT\""]
+            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); \(parts.joined(separator: " "))"
         case .custom:
-            let template = config.customInteractiveCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+            var template = config.customInteractiveCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !template.isEmpty else {
                 try? FileManager.default.removeItem(at: tempURL)
                 throw AgentBridgeError.notConfigured
             }
+            if !model.isEmpty {
+                template = template.replacingOccurrences(of: "{model}", with: shellSingleQuoted(model))
+            }
+            let effortStr = effortFlagValue(for: config.utilityEffort, allowNone: true) ?? ""
+            template = template.replacingOccurrences(of: "{effort}", with: effortStr)
             if template.contains("{prompt_file}") {
                 let substituted = template.replacingOccurrences(of: "{prompt_file}", with: quotedPath)
                 return "\(substituted); rm -f \(quotedPath)"
@@ -186,6 +296,7 @@ struct AgentBridge: Sendable {
         prompt: String,
         workingDirectory: String,
         config: AgentConfig,
+        extraEnv: [String: String] = [:],
         timeoutSeconds: TimeInterval = 90
     ) async throws -> String {
         guard config.isHeadlessConfigured else {
@@ -199,39 +310,21 @@ struct AgentBridge: Sendable {
             }
         }
 
-        let command: String
-        var sendPromptViaStdin = true
-        let fallbackName: String
-
-        switch config.preset {
-        case .none:
-            throw AgentBridgeError.notConfigured
-        case .claudeCode:
-            command = "claude -p --output-format text"
-            fallbackName = "claude"
-        case .codex:
-            command = "codex exec -"
-            fallbackName = "codex"
-        case .gemini:
-            command = "gemini -p"
-            fallbackName = "gemini"
-        case .custom:
-            let trimmed = config.customHeadlessCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                throw AgentBridgeError.notConfigured
-            }
-            if trimmed.contains("{prompt_file}") {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("vibegit-agent-prompt-\(UUID().uuidString).txt")
-                try prompt.write(to: tmp, atomically: true, encoding: .utf8)
-                tempPromptFile = tmp
-                command = trimmed.replacingOccurrences(of: "{prompt_file}", with: Self.shellSingleQuoted(tmp.path))
-                sendPromptViaStdin = false
-            } else {
-                command = trimmed
-            }
-            fallbackName = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
+        let promptFilePath: String?
+        if config.preset == .custom && config.customHeadlessCommand.contains("{prompt_file}") {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vibegit-agent-prompt-\(UUID().uuidString).txt")
+            try prompt.write(to: tmp, atomically: true, encoding: .utf8)
+            tempPromptFile = tmp
+            promptFilePath = tmp.path
+        } else {
+            promptFilePath = nil
         }
+
+        let built = try Self.buildHeadlessCommand(config: config, promptFilePath: promptFilePath)
+        let command = built.command
+        let fallbackName = built.fallbackName
+        let sendPromptViaStdin = built.sendViaStdin
 
         let shell = Self.resolveLoginShell()
         let box = LockedProcessBox()
@@ -257,6 +350,13 @@ struct AgentBridge: Sendable {
                     process.arguments = ["-l", "-c", command]
                     if FileManager.default.fileExists(atPath: workingDirectory) {
                         process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
+                    }
+                    if !extraEnv.isEmpty {
+                        var env = ProcessInfo.processInfo.environment
+                        for (k, v) in extraEnv {
+                            env[k] = v
+                        }
+                        process.environment = env
                     }
                     process.standardInput = stdinPipe
                     process.standardOutput = stdoutPipe

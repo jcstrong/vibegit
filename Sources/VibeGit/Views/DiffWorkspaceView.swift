@@ -217,46 +217,14 @@ struct DiffWorkspaceView: View {
 
             // Main Content
             if isActiveTerminalTab, let terminalTab = selectedOverlayTerminalTab {
-                if appState.isAgentSessionSidebarCollapsed {
-                    TerminalHostRepresentable(
-                        terminalView: terminalTab.terminalView,
-                        focusRequestToken: appState.terminalManager.focusRequestToken,
-                        editorFontSize: appState.editorFontSize,
-                        terminalManager: appState.terminalManager
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(XcodeTheme.editorBackgroundColor)
-                } else {
-                    PersistentSplitView(
-                        axis: .horizontal,
-                        autosaveName: "terminal.agentSessionsSidebar",
-                        resetToken: appState.layoutResetToken,
-                        firstSpec: SplitPaneSpec(
-                            minSize: 180,
-                            maxSize: 420,
-                            defaultSizing: .fixed(240),
-                            holdingPriority: .defaultHigh
-                        ),
-                        secondSpec: SplitPaneSpec(
-                            minSize: 240,
-                            defaultSizing: .flexible,
-                            holdingPriority: .defaultLow
-                        )
-                    ) {
-                        AgentSessionSidebarView()
-                            .environment(appState)
-                    } second: {
-                        TerminalHostRepresentable(
-                            terminalView: terminalTab.terminalView,
-                            focusRequestToken: appState.terminalManager.focusRequestToken,
-                            editorFontSize: appState.editorFontSize,
-                            terminalManager: appState.terminalManager
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(XcodeTheme.editorBackgroundColor)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                TerminalHostRepresentable(
+                    terminalView: terminalTab.terminalView,
+                    focusRequestToken: appState.terminalManager.focusRequestToken,
+                    editorFontSize: appState.editorFontSize,
+                    terminalManager: appState.terminalManager
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(XcodeTheme.editorBackgroundColor)
             } else if let repo = appState.activeRepo, !repo.isGitRepo {
                 VStack(spacing: 14) {
                     Spacer()
@@ -569,14 +537,6 @@ struct DiffWorkspaceView: View {
 
             if isActiveTerminalTab {
                 HStack(spacing: 6) {
-                    IslandIconButton(
-                        systemImage: "sidebar.left",
-                        isActive: !appState.isAgentSessionSidebarCollapsed,
-                        helpText: appState.isAgentSessionSidebarCollapsed ? "展开 Agent 历史会话侧栏" : "折叠 Agent 历史会话侧栏"
-                    ) {
-                        appState.toggleAgentSessionSidebar()
-                    }
-
                     Text(appState.activeRepo?.name ?? "~")
                         .font(XcodeTheme.sidebarSecondary)
                         .foregroundStyle(.secondary)

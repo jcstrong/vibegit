@@ -54,7 +54,18 @@
 
 ---
 
-## 五、打包为 macOS 应用
+## 五、外部 Agent 集成与 `vibegit` CLI
+
+VibeGit 不保存任何 API Key、Token 或大模型接口配置；所有智能按钮（生成提交信息、冲突解决、报错解释）通过调用本机已登录的 Agent CLI（`claude` / `codex` / `gemini` / 自定义命令）完成，报错解释额外内置常见 Git 报错离线规则库，未配置 Agent 时自动降级为复制 Prompt。
+
+- **工程拆分**：`VibeGitCore`（共享模型、Prompt、离线规则、运行配置存储、IPC 协议与独立 Git helper）、`VibeGit`（GUI）、`vibegit`（CLI）。
+- **通信机制**：GUI 监听 `~/Library/Application Support/VibeGit/ipc.sock`（Unix Domain Socket JSON-Lines），CLI 优先读取 GUI 勾选状态与结果写回；GUI 未启动时自动降级为独立模式。
+- **安装 CLI**：打包后 CLI 位于 `VibeGit.app/Contents/Helpers/vibegit`，可在「设置 → Agent 集成」一键创建 symlink 到 `~/.local/bin/vibegit`（免 sudo），并自动检测 `$PATH` 是否包含 `~/.local/bin`。
+- **常用命令**：`vibegit status`、`vibegit commit context`、`vibegit commit message set`、`vibegit conflicts list/show/mark-resolved`、`vibegit error last`、`vibegit error explain set`、`vibegit run-config list/propose/add`、`vibegit prompt <commit|conflict|error>`、`vibegit agent-guide`。
+
+---
+
+## 六、打包为 macOS 应用
 
 ```bash
 scripts/build-app.sh        # 构建 Release 并组装 → dist/VibeGit.app

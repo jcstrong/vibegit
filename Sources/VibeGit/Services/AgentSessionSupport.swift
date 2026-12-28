@@ -107,6 +107,58 @@ enum AgentSessionPathMatcher {
         return normSession.hasPrefix(prefix)
     }
 
+    /// Unwraps a JSON-encoded string literal if `raw` is surrounded by quotes (e.g. `"/path/to/file"`).
+    static func unwrapPossibleJSONString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") else {
+            return trimmed
+        }
+        if let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(String.self, from: data) {
+            return decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Converts an absolute, `~`-prefixed, `file://`, or relative file path into a normalized
+    /// repository-relative POSIX path, or `nil` if the path lies outside `repoDirectory`.
+    static func relativePath(
+        for rawPath: String,
+        inRepoDirectory repoDirectory: String,
+        homeDirectory: URL? = nil
+    ) -> String? {
+        var candidate = unwrapPossibleJSONString(rawPath)
+        guard !candidate.isEmpty else { return nil }
+
+        if candidate.lowercased().hasPrefix("file://"),
+           let decoded = decodeFileURI(candidate) {
+            candidate = decoded
+        }
+
+        // Normalize backslashes if any external tool emitted Windows-style separators.
+        if candidate.contains("\\") && !candidate.hasPrefix("/") {
+            candidate = candidate.replacingOccurrences(of: "\\", with: "/")
+        }
+
+        let normRepo = normalizePath(repoDirectory, homeDirectory: homeDirectory)
+        guard !normRepo.isEmpty else { return nil }
+
+        let absoluteCandidate: String
+        if candidate.hasPrefix("/") || candidate.hasPrefix("~") {
+            absoluteCandidate = normalizePath(candidate, homeDirectory: homeDirectory)
+        } else {
+            let trimmedRel = candidate.hasPrefix("./") ? String(candidate.dropFirst(2)) : candidate
+            let joined = normRepo == "/" ? "/\(trimmedRel)" : "\(normRepo)/\(trimmedRel)"
+            absoluteCandidate = normalizePath(joined, homeDirectory: homeDirectory)
+        }
+
+        let prefix = normRepo == "/" ? "/" : normRepo + "/"
+        guard absoluteCandidate.hasPrefix(prefix) else { return nil }
+        let relative = String(absoluteCandidate.dropFirst(prefix.count))
+        guard !relative.isEmpty, relative != "." else { return nil }
+        return relative
+    }
+
     /// Claude Code replaces every character outside `[A-Za-z0-9]` with `-`.
     static func encodeClaudeProjectPath(_ path: String) -> String {
         var result = String()
@@ -323,6 +375,184 @@ enum JSONLHeadReader {
         }
 
         return lines
+    }
+}
+
+// MARK: - Streaming Full-File JSONL Line Reader
+
+enum JSONLLineStreamer {
+    static let defaultChunkSize = 65_536
+
+    /// Streams lines from a JSONL file without loading the entire file into memory.
+    /// Return `false` from `body` to stop reading early.
+    static func forEachLine(
+        in url: URL,
+        chunkSize: Int = defaultChunkSize,
+        body: (String) -> Bool
+    ) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        buffer.reserveCapacity(chunkSize)
+
+        while true {
+            if Task.isCancelled { return }
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            if chunk.isEmpty {
+                break
+            }
+            buffer.append(chunk)
+
+            var searchStart = buffer.startIndex
+            var keepRunning = true
+            while let newlineIndex = buffer[searchStart...].firstIndex(of: 0x0A) {
+                let lineData = buffer[searchStart..<newlineIndex]
+                searchStart = buffer.index(after: newlineIndex)
+                if !lineData.isEmpty, let line = String(data: lineData, encoding: .utf8) {
+                    let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
+                    if !trimmed.isEmpty {
+                        keepRunning = body(trimmed)
+                        if !keepRunning {
+                            return
+                        }
+                    }
+                }
+            }
+            if searchStart > buffer.startIndex {
+                buffer.removeSubrange(buffer.startIndex..<searchStart)
+            }
+        }
+
+        if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
+            if !trimmed.isEmpty {
+                _ = body(trimmed)
+            }
+        }
+    }
+}
+
+// MARK: - Edited-File Pre-Filter & Patch Path Extraction
+
+struct AgentSessionEditedFileFilter: Sendable {
+    let normalizedRepoDirectory: String
+    let homeDirectory: URL
+    let candidateRelativePaths: Set<String>
+    let candidateFileNames: [String]
+    let since: Date?
+    let sinceByRelativePath: [String: Date]
+
+    /// 1-second leeway because `git log -1 --format=%ct` has 1-second resolution.
+    static let sinceToleranceSeconds: TimeInterval = 1.0
+
+    init(
+        repoDirectory: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        candidateRelativePaths: Set<String>,
+        since: Date?,
+        sinceByRelativePath: [String: Date] = [:]
+    ) {
+        self.normalizedRepoDirectory = AgentSessionPathMatcher.normalizePath(repoDirectory, homeDirectory: homeDirectory)
+        self.homeDirectory = homeDirectory
+        self.candidateRelativePaths = candidateRelativePaths
+        if candidateRelativePaths.isEmpty {
+            self.candidateFileNames = []
+        } else {
+            var names: Set<String> = []
+            for path in candidateRelativePaths {
+                let name = (path as NSString).lastPathComponent
+                if !name.isEmpty {
+                    names.insert(name)
+                }
+            }
+            self.candidateFileNames = Array(names)
+        }
+        self.since = since
+        self.sinceByRelativePath = sinceByRelativePath
+    }
+
+    var isPreFilteringActive: Bool {
+        !candidateRelativePaths.isEmpty
+    }
+
+    /// Fast pre-check on raw JSONL lines before invoking JSON deserialization.
+    func lineMayContainCandidate(_ line: String) -> Bool {
+        guard isPreFilteringActive else { return true }
+        for name in candidateFileNames where line.contains(name) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` if `timestamp` is acceptable given global `since` (when `timestamp == nil`, does not reject).
+    func accepts(timestamp: Date?) -> Bool {
+        guard let since, let timestamp else { return true }
+        return timestamp.timeIntervalSince(since) >= -Self.sinceToleranceSeconds
+    }
+
+    /// Per-file timestamp acceptance: prefers `sinceByRelativePath[relativePath]`, falling back to `since`.
+    /// Files absent from both (e.g. untracked files) are always accepted.
+    func accepts(relativePath: String, timestamp: Date?) -> Bool {
+        guard let timestamp else { return true }
+        if let fileCutoff = sinceByRelativePath[relativePath] {
+            return timestamp.timeIntervalSince(fileCutoff) >= -Self.sinceToleranceSeconds
+        }
+        if let since {
+            return timestamp.timeIntervalSince(since) >= -Self.sinceToleranceSeconds
+        }
+        return true
+    }
+
+    /// Normalizes `rawPath` into a repo-relative path and intersects with `candidateRelativePaths` if non-empty.
+    func matchRelativePath(_ rawPath: String) -> String? {
+        guard let rel = AgentSessionPathMatcher.relativePath(
+            for: rawPath,
+            inRepoDirectory: normalizedRepoDirectory,
+            homeDirectory: homeDirectory
+        ) else {
+            return nil
+        }
+        if isPreFilteringActive {
+            return candidateRelativePaths.contains(rel) ? rel : nil
+        }
+        return rel
+    }
+}
+
+enum AgentSessionPatchPathParser {
+    private static let applyPatchPrefixes = [
+        "*** Update File: ",
+        "*** Add File: ",
+        "*** Delete File: ",
+        "*** Move to: "
+    ]
+
+    /// Extracts file paths from Codex `apply_patch` payloads or standard unified diffs.
+    static func extractPaths(from patchText: String) -> [String] {
+        var results: [String] = []
+        patchText.enumerateLines { rawLine, _ in
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            for prefix in applyPatchPrefixes where line.hasPrefix(prefix) {
+                let path = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty {
+                    results.append(path)
+                }
+                return
+            }
+            if line.hasPrefix("+++ b/") {
+                let path = String(line.dropFirst("+++ b/".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty && path != "/dev/null" {
+                    results.append(path)
+                }
+            } else if line.hasPrefix("--- a/") {
+                let path = String(line.dropFirst("--- a/".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty && path != "/dev/null" {
+                    results.append(path)
+                }
+            }
+        }
+        return results
     }
 }
 

@@ -206,6 +206,22 @@ struct CodexSessionProvider: AgentSessionProvider {
         directory: String,
         candidateRelativePaths: Set<String>
     ) async -> Set<String> {
+        await editedFilePaths(
+            for: item,
+            since: since,
+            sinceByRelativePath: [:],
+            directory: directory,
+            candidateRelativePaths: candidateRelativePaths
+        )
+    }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
         guard let filePath = item.extra["filePath"], !filePath.isEmpty else {
             return []
         }
@@ -218,7 +234,8 @@ struct CodexSessionProvider: AgentSessionProvider {
             repoDirectory: directory,
             homeDirectory: homeDirectory,
             candidateRelativePaths: candidateRelativePaths,
-            since: since
+            since: since,
+            sinceByRelativePath: sinceByRelativePath
         )
         var matched: Set<String> = []
 
@@ -235,9 +252,8 @@ struct CodexSessionProvider: AgentSessionProvider {
 
             let payload = obj["payload"] as? [String: Any]
             let rawTs = nonEmptyString(obj["timestamp"]) ?? nonEmptyString(payload?["timestamp"])
-            if let rawTs,
-               let ts = AgentSessionPathMatcher.parseTimestamp(rawTs),
-               !filter.accepts(timestamp: ts) {
+            let recordTimestamp = rawTs.flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
+            if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: recordTimestamp) {
                 return true
             }
 
@@ -250,7 +266,8 @@ struct CodexSessionProvider: AgentSessionProvider {
             for patchText in patchTexts {
                 let rawPaths = AgentSessionPatchPathParser.extractPaths(from: patchText)
                 for rawPath in rawPaths {
-                    if let rel = resolveRelativePath(rawPath, sessionDir: item.directory, filter: filter) {
+                    if let rel = resolveRelativePath(rawPath, sessionDir: item.directory, filter: filter),
+                       filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
                         matched.insert(rel)
                     }
                 }

@@ -162,4 +162,181 @@ struct OpenCodeSessionProvider: AgentSessionProvider {
     func newSessionCommand(in directory: String) -> String {
         effectiveExecutable
     }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        await editedFilePaths(
+            for: item,
+            since: since,
+            sinceByRelativePath: [:],
+            directory: directory,
+            candidateRelativePaths: candidateRelativePaths
+        )
+    }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        let dbPath = item.extra["dbPath"] ?? databaseURL.path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            return []
+        }
+
+        let filter = AgentSessionEditedFileFilter(
+            repoDirectory: directory,
+            homeDirectory: homeDirectory,
+            candidateRelativePaths: candidateRelativePaths,
+            since: since,
+            sinceByRelativePath: sinceByRelativePath
+        )
+        let editToolNames: Set<String> = ["edit", "write", "multiedit", "patch", "apply_patch", "edit_file", "write_file"]
+
+        let extracted: Set<String>? = try? ReadOnlySQLite.withConnection(at: dbPath) { conn in
+            var matched: Set<String> = []
+
+            // 1. Inspect tool invocations in `session_part`
+            let partCols = (try? conn.tableColumns(table: "session_part")) ?? []
+            if partCols.contains("session_id") && partCols.contains("type") && partCols.contains("data") {
+                let hasTimeUpdated = partCols.contains("time_updated")
+                let selectCols = hasTimeUpdated ? "data, time_updated" : "data"
+                let rows = (try? conn.query(
+                    "SELECT \(selectCols) FROM session_part WHERE session_id = ? AND type = 'tool'",
+                    bindings: [.text(item.sessionID)]
+                )) ?? []
+
+                for row in rows {
+                    if Task.isCancelled { break }
+                    let rowTimestamp: Date? = hasTimeUpdated
+                        ? row["time_updated"]?.doubleValue.map { AgentSessionPathMatcher.parseFlexibleUnixTimestamp($0) }
+                        : nil
+                    if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: rowTimestamp) {
+                        continue
+                    }
+                    guard let rawData = row["data"]?.stringValue,
+                          !rawData.isEmpty,
+                          filter.lineMayContainCandidate(rawData),
+                          let data = rawData.data(using: .utf8),
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                        continue
+                    }
+
+                    let toolName = ((obj["name"] as? String) ?? (obj["tool"] as? String) ?? "").lowercased()
+                    guard editToolNames.contains(toolName) else { continue }
+
+                    let stateInput = (obj["state"] as? [String: Any])?["input"] as? [String: Any]
+                    let directInput = obj["input"] as? [String: Any]
+                    let inputDict = stateInput ?? directInput
+
+                    if let inputDict {
+                        for key in ["path", "filePath", "file_path", "target_file", "targetFile"] {
+                            if let rawPath = inputDict[key] as? String,
+                               let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
+                               filter.accepts(relativePath: rel, timestamp: rowTimestamp) {
+                                matched.insert(rel)
+                            }
+                        }
+                        for key in ["patchText", "patch", "diff", "input"] {
+                            if let patchStr = inputDict[key] as? String {
+                                for rawPath in AgentSessionPatchPathParser.extractPaths(from: patchStr) {
+                                    if let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
+                                       filter.accepts(relativePath: rel, timestamp: rowTimestamp) {
+                                        matched.insert(rel)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Inspect `session_v2.summary_diffs` if available
+            let sessionCols = (try? conn.tableColumns(table: "session_v2")) ?? []
+            if sessionCols.contains("id") && sessionCols.contains("summary_diffs") {
+                let hasTimeUpdated = sessionCols.contains("time_updated")
+                let selectCols = hasTimeUpdated ? "summary_diffs, time_updated" : "summary_diffs"
+                let rows = (try? conn.query(
+                    "SELECT \(selectCols) FROM session_v2 WHERE id = ? LIMIT 1",
+                    bindings: [.text(item.sessionID)]
+                )) ?? []
+
+                if let row = rows.first,
+                   let rawDiffs = row["summary_diffs"]?.stringValue,
+                   !rawDiffs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let summaryTimestamp: Date? = hasTimeUpdated
+                        ? row["time_updated"]?.doubleValue.map { AgentSessionPathMatcher.parseFlexibleUnixTimestamp($0) }
+                        : nil
+
+                    if filter.lineMayContainCandidate(rawDiffs) {
+                        for rawPath in Self.extractPathsFromSummaryDiffs(rawDiffs) {
+                            if let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
+                               filter.accepts(relativePath: rel, timestamp: summaryTimestamp) {
+                                matched.insert(rel)
+                            }
+                        }
+                    }
+                }
+            }
+
+            return matched
+        }
+
+        return extracted ?? []
+    }
+
+    private static func extractPathsFromSummaryDiffs(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            var paths: [String] = []
+            func walk(_ node: Any) {
+                if let dict = node as? [String: Any] {
+                    for key in ["file", "path", "filePath", "file_path", "newPath", "oldPath"] {
+                        if let p = dict[key] as? String, !p.isEmpty {
+                            paths.append(p)
+                        }
+                    }
+                    for value in dict.values {
+                        walk(value)
+                    }
+                } else if let array = node as? [Any] {
+                    for elem in array {
+                        walk(elem)
+                    }
+                }
+            }
+            walk(json)
+            if !paths.isEmpty {
+                return paths
+            }
+        }
+
+        return AgentSessionPatchPathParser.extractPaths(from: trimmed)
+    }
+
+    private static func resolveRelative(
+        _ rawPath: String,
+        sessionDir: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> String? {
+        let unwrapped = AgentSessionPathMatcher.unwrapPossibleJSONString(rawPath)
+        guard !unwrapped.isEmpty else { return nil }
+        if !unwrapped.hasPrefix("/") && !unwrapped.hasPrefix("~") && !unwrapped.lowercased().hasPrefix("file://") && !sessionDir.isEmpty {
+            let trimmed = unwrapped.hasPrefix("./") ? String(unwrapped.dropFirst(2)) : unwrapped
+            let base = AgentSessionPathMatcher.stripTrailingSlash(sessionDir)
+            if let rel = filter.matchRelativePath("\(base)/\(trimmed)") {
+                return rel
+            }
+        }
+        return filter.matchRelativePath(unwrapped)
+    }
 }

@@ -118,6 +118,22 @@ struct CustomAgentSessionProvider: AgentSessionProvider {
         directory: String,
         candidateRelativePaths: Set<String>
     ) async -> Set<String> {
+        await editedFilePaths(
+            for: item,
+            since: since,
+            sinceByRelativePath: [:],
+            directory: directory,
+            candidateRelativePaths: candidateRelativePaths
+        )
+    }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
         guard let rawJSON = item.extra["editedFiles"],
               let data = rawJSON.data(using: .utf8),
               let rawPaths = try? JSONDecoder().decode([String].self, from: data),
@@ -129,25 +145,24 @@ struct CustomAgentSessionProvider: AgentSessionProvider {
             repoDirectory: directory,
             homeDirectory: homeDirectory,
             candidateRelativePaths: candidateRelativePaths,
-            since: since
+            since: since,
+            sinceByRelativePath: sinceByRelativePath
         )
-        guard filter.accepts(timestamp: item.updatedAt) else {
-            return []
-        }
 
         var matched: Set<String> = []
         for rawPath in rawPaths {
             let unwrapped = AgentSessionPathMatcher.unwrapPossibleJSONString(rawPath)
             guard !unwrapped.isEmpty else { continue }
+            var resolved: String?
             if !unwrapped.hasPrefix("/") && !unwrapped.hasPrefix("~") && !unwrapped.lowercased().hasPrefix("file://") && !item.directory.isEmpty {
                 let trimmed = unwrapped.hasPrefix("./") ? String(unwrapped.dropFirst(2)) : unwrapped
                 let base = AgentSessionPathMatcher.stripTrailingSlash(item.directory)
-                if let rel = filter.matchRelativePath("\(base)/\(trimmed)") {
-                    matched.insert(rel)
-                    continue
-                }
+                resolved = filter.matchRelativePath("\(base)/\(trimmed)")
             }
-            if let rel = filter.matchRelativePath(unwrapped) {
+            if resolved == nil {
+                resolved = filter.matchRelativePath(unwrapped)
+            }
+            if let rel = resolved, filter.accepts(relativePath: rel, timestamp: item.updatedAt) {
                 matched.insert(rel)
             }
         }

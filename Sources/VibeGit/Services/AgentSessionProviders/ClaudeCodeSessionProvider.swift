@@ -92,6 +92,110 @@ struct ClaudeCodeSessionProvider: AgentSessionProvider {
         effectiveExecutable
     }
 
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        await editedFilePaths(
+            for: item,
+            since: since,
+            sinceByRelativePath: [:],
+            directory: directory,
+            candidateRelativePaths: candidateRelativePaths
+        )
+    }
+
+    func editedFilePaths(
+        for item: AgentSessionItem,
+        since: Date?,
+        sinceByRelativePath: [String: Date],
+        directory: String,
+        candidateRelativePaths: Set<String>
+    ) async -> Set<String> {
+        guard let filePath = item.extra["filePath"], !filePath.isEmpty else {
+            return []
+        }
+        let fileURL = URL(fileURLWithPath: filePath)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return []
+        }
+
+        let filter = AgentSessionEditedFileFilter(
+            repoDirectory: directory,
+            homeDirectory: homeDirectory,
+            candidateRelativePaths: candidateRelativePaths,
+            since: since,
+            sinceByRelativePath: sinceByRelativePath
+        )
+        let editTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+        var matched: Set<String> = []
+
+        try? JSONLLineStreamer.forEachLine(in: fileURL) { line in
+            guard line.contains("\"tool_use\""),
+                  line.contains("\"Edit\"") || line.contains("\"Write\"") || line.contains("\"MultiEdit\"") || line.contains("\"NotebookEdit\""),
+                  filter.lineMayContainCandidate(line) else {
+                return true
+            }
+
+            guard let data = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return true
+            }
+
+            let recordTimestamp: Date? = (obj["timestamp"] as? String).flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
+            if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: recordTimestamp) {
+                return true
+            }
+
+            guard let message = obj["message"] as? [String: Any],
+                  let blocks = message["content"] as? [[String: Any]] else {
+                return true
+            }
+
+            for block in blocks {
+                guard (block["type"] as? String) == "tool_use",
+                      let toolName = block["name"] as? String,
+                      editTools.contains(toolName),
+                      let input = block["input"] as? [String: Any] else {
+                    continue
+                }
+                for key in ["file_path", "path", "notebook_path"] {
+                    if let rawPath = input[key] as? String,
+                       let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
+                       filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
+                        matched.insert(rel)
+                    }
+                }
+            }
+
+            if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                return false
+            }
+            return true
+        }
+
+        return matched
+    }
+
+    private static func resolveRelative(
+        _ rawPath: String,
+        sessionDir: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> String? {
+        let unwrapped = AgentSessionPathMatcher.unwrapPossibleJSONString(rawPath)
+        guard !unwrapped.isEmpty else { return nil }
+        if !unwrapped.hasPrefix("/") && !unwrapped.hasPrefix("~") && !unwrapped.lowercased().hasPrefix("file://") && !sessionDir.isEmpty {
+            let trimmed = unwrapped.hasPrefix("./") ? String(unwrapped.dropFirst(2)) : unwrapped
+            let base = AgentSessionPathMatcher.stripTrailingSlash(sessionDir)
+            if let rel = filter.matchRelativePath("\(base)/\(trimmed)") {
+                return rel
+            }
+        }
+        return filter.matchRelativePath(unwrapped)
+    }
+
     // MARK: - Helpers
 
     private func locateCandidateProjectDirs(

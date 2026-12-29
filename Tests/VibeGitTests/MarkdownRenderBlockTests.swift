@@ -371,4 +371,114 @@ struct MarkdownRenderBlockTests {
         #expect(result.linkCount == 1)
         #expect(result.firstLinkHasHref == false)
     }
+
+    @Test("MarkdownWebHost commits with autoSave on textarea blur only when modified")
+    @MainActor
+    func webViewCommitsWithAutoSaveOnBlurOnlyWhenModified() async throws {
+        let host = MarkdownWebHost()
+        defer { host.teardownImmediately() }
+
+        let readme = "# Title\n\nParagraph text\n"
+        let file = FaithfulTextFile.parseUTF8(data: Data(readme.utf8))!
+        let session = MarkdownDocumentSession()
+        let (doc, _) = session.synchronize(
+            relativePath: "README.md",
+            normalizedText: file.normalizedText,
+            baseFaithfulFile: file,
+            gitChangedLines: [:],
+            resetHistory: true
+        )
+
+        struct CommitRecord: Equatable {
+            let filePath: String
+            let startLine: Int
+            let endLine: Int
+            let text: String
+            let autoSave: Bool
+        }
+        var commits: [CommitRecord] = []
+
+        var cbs = MarkdownWebHost.Callbacks()
+        cbs.onOpenBlock = { _, startLine, endLine in
+            session.rawBlockPayload(startLine: startLine, endLine: endLine)
+        }
+        cbs.onCommitBlock = { filePath, startLine, endLine, text, autoSave in
+            commits.append(CommitRecord(filePath: filePath, startLine: startLine, endLine: endLine, text: text, autoSave: autoSave))
+        }
+        host.callbacks = cbs
+
+        let webView = host.ensureWebView(allowRemoteImages: false)
+        host.applyDocument(
+            doc,
+            repo: nil,
+            markdownRelativePath: "README.md",
+            isEditable: true,
+            fontSize: 14,
+            isDark: false,
+            allowRemoteImages: false
+        )
+
+        // Wait until block 0 is rendered
+        let readyDeadline = Date().addingTimeInterval(5.0)
+        var blockReady = false
+        while Date() < readyDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+            if let count = try? await webView.evaluateJavaScript("document.querySelectorAll('.vg-block').length") as? Int,
+               count >= 2 {
+                blockReady = true
+                break
+            }
+        }
+        #expect(blockReady, "Timed out waiting for editable Markdown blocks")
+
+        // 1. Open block 0, blur WITHOUT modifying -> must NOT emit commitBlock
+        _ = try await webView.evaluateJavaScript("document.querySelectorAll('.vg-block .vg-edit-trigger')[0].click(); true;")
+        let ta1Deadline = Date().addingTimeInterval(3.0)
+        var ta1Ready = false
+        while Date() < ta1Deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            if let exists = try? await webView.evaluateJavaScript("!!document.querySelector('.vg-block-textarea')") as? Bool, exists {
+                ta1Ready = true
+                break
+            }
+        }
+        #expect(ta1Ready, "Timed out waiting for textarea to mount (unmodified)")
+        _ = try await webView.evaluateJavaScript("""
+            (() => {
+              const ta = document.querySelector('.vg-block-textarea');
+              ta.focus();
+              ta.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+              return true;
+            })()
+        """)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(commits.isEmpty)
+
+        // 2. Open block 0, modify text, blur -> MUST emit commitBlock with autoSave == true
+        _ = try await webView.evaluateJavaScript("document.querySelectorAll('.vg-block .vg-edit-trigger')[0].click(); true;")
+        let ta2Deadline = Date().addingTimeInterval(3.0)
+        var ta2Ready = false
+        while Date() < ta2Deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            if let exists = try? await webView.evaluateJavaScript("!!document.querySelector('.vg-block-textarea')") as? Bool, exists {
+                ta2Ready = true
+                break
+            }
+        }
+        #expect(ta2Ready, "Timed out waiting for textarea to mount (modified)")
+        _ = try await webView.evaluateJavaScript("""
+            (() => {
+              const ta = document.querySelector('.vg-block-textarea');
+              ta.focus();
+              ta.value = '# Title Modified';
+              ta.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+              return true;
+            })()
+        """)
+        let commitDeadline = Date().addingTimeInterval(3.0)
+        while Date() < commitDeadline && commits.isEmpty {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(commits == [CommitRecord(filePath: "README.md", startLine: 1, endLine: 1, text: "# Title Modified", autoSave: true)])
+    }
 }

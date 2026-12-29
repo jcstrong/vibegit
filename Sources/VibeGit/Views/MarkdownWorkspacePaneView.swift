@@ -25,7 +25,12 @@ struct MarkdownWorkspacePaneView: View {
 
             MarkdownWebViewContainer(
                 host: appState.markdownWebHost,
-                allowRemoteImages: appState.markdownAllowRemoteImages
+                allowRemoteImages: appState.markdownAllowRemoteImages,
+                onFocusLost: { [weak appState] in
+                    guard let appState else { return }
+                    appState.markdownWebHost.commitActiveBlockIfEditing()
+                    appState.autoSaveMarkdownOnBlurIfNeeded(expectedFilePath: filePath)
+                }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -127,11 +132,14 @@ struct MarkdownWorkspacePaneView: View {
             }
             return appState.markdownSession.rawBlockPayload(startLine: startLine, endLine: endLine)
         }
-        cbs.onDraftChanged = { [weak appState] startLine, endLine, text in
-            appState?.updateMarkdownBlockDraft(startLine: startLine, endLine: endLine, draftText: text)
+        cbs.onDraftChanged = { [weak appState] path, startLine, endLine, text in
+            appState?.updateMarkdownBlockDraft(filePath: path, startLine: startLine, endLine: endLine, draftText: text)
         }
-        cbs.onCommitBlock = { [weak appState] startLine, endLine, text in
-            appState?.commitMarkdownBlockEdit(startLine: startLine, endLine: endLine, newText: text)
+        cbs.onCommitBlock = { [weak appState] path, startLine, endLine, text, autoSave in
+            appState?.commitMarkdownBlockEdit(filePath: path, startLine: startLine, endLine: endLine, newText: text, autoSave: autoSave)
+        }
+        cbs.onEditorBlurred = { [weak appState] path in
+            appState?.autoSaveMarkdownOnBlurIfNeeded(expectedFilePath: path)
         }
         cbs.onToggleTask = { [weak appState] line in
             appState?.toggleMarkdownTaskCheckbox(atLine: line)
@@ -231,15 +239,88 @@ struct MarkdownWorkspacePaneView: View {
 private struct MarkdownWebViewContainer: NSViewRepresentable {
     let host: MarkdownWebHost
     let allowRemoteImages: Bool
+    var onFocusLost: () -> Void = {}
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onFocusLost: () -> Void
+        weak var containerView: NSView?
+        nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var mouseDownMonitor: Any?
+
+        init(onFocusLost: @escaping () -> Void) {
+            self.onFocusLost = onFocusLost
+        }
+
+        deinit {
+            tearDown()
+        }
+
+        func installMonitors(for container: NSView) {
+            containerView = container
+            guard resignKeyObserver == nil && mouseDownMonitor == nil else { return }
+
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let resignedID = note.object.map { ObjectIdentifier($0 as AnyObject) }
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let window = self.containerView?.window,
+                          resignedID == ObjectIdentifier(window) else { return }
+                    self.onFocusLost()
+                }
+            }
+
+            mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let container = self.containerView,
+                          let window = container.window,
+                          event.window === window else { return }
+                    let localPoint = container.convert(event.locationInWindow, from: nil)
+                    if !container.bounds.contains(localPoint) {
+                        self.onFocusLost()
+                    }
+                }
+                return event
+            }
+        }
+
+        nonisolated func tearDown() {
+            if let observer = resignKeyObserver {
+                NotificationCenter.default.removeObserver(observer)
+                resignKeyObserver = nil
+            }
+            if let monitor = mouseDownMonitor {
+                NSEvent.removeMonitor(monitor)
+                mouseDownMonitor = nil
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onFocusLost: onFocusLost)
+    }
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView(frame: .zero)
         attachWebView(to: container)
+        context.coordinator.onFocusLost = onFocusLost
+        context.coordinator.installMonitors(for: container)
         return container
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onFocusLost = onFocusLost
+        context.coordinator.installMonitors(for: nsView)
         attachWebView(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.tearDown()
     }
 
     private func attachWebView(to container: NSView) {

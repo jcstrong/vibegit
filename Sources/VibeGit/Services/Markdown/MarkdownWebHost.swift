@@ -11,10 +11,20 @@ final class MarkdownWebHost: NSObject {
     private static let messageChannelName = "vibegitMarkdown"
     private static let idleTeardownSeconds: UInt64 = 180
 
+    struct FlushedBlockEdit: Decodable, Sendable {
+        let filePath: String
+        let startLine: Int
+        let endLine: Int
+        let text: String
+        let changed: Bool
+        let hadDraft: Bool
+    }
+
     struct Callbacks {
         var onOpenBlock: ((_ requestID: String, _ startLine: Int, _ endLine: Int) -> MarkdownDocumentSession.BlockEditPayload)?
-        var onDraftChanged: ((_ startLine: Int, _ endLine: Int, _ text: String) -> Void)?
-        var onCommitBlock: ((_ startLine: Int, _ endLine: Int, _ text: String) -> Void)?
+        var onDraftChanged: ((_ filePath: String, _ startLine: Int, _ endLine: Int, _ text: String) -> Void)?
+        var onCommitBlock: ((_ filePath: String, _ startLine: Int, _ endLine: Int, _ text: String, _ autoSave: Bool) -> Void)?
+        var onEditorBlurred: ((_ filePath: String) -> Void)?
         var onToggleTask: ((_ line: Int) -> Void)?
         var onOpenExternalLink: ((_ url: URL) -> Void)?
         var onOpenRepoLink: ((_ relativePath: String, _ anchor: String?) -> Void)?
@@ -124,6 +134,7 @@ final class MarkdownWebHost: NSObject {
 
         struct DocumentEnvelope: Encodable {
             let version: Int
+            let filePath: String
             let lineCount: Int
             let blocks: [MarkdownRenderedBlock]
             let isEditable: Bool
@@ -137,6 +148,7 @@ final class MarkdownWebHost: NSObject {
 
         let envelope = DocumentEnvelope(
             version: document.version,
+            filePath: markdownRelativePath,
             lineCount: document.lineCount,
             blocks: document.blocks,
             isEditable: isEditable,
@@ -232,6 +244,17 @@ final class MarkdownWebHost: NSObject {
         wv.evaluateJavaScript("window.vgCommitActiveBlock && window.vgCommitActiveBlock();", completionHandler: nil)
     }
 
+    func flushActiveBlockEditIfEditing() async -> FlushedBlockEdit? {
+        guard isPageReady, let wv = webView else { return nil }
+        let js = "(() => { if (!window.vgFlushActiveBlock) return null; const res = window.vgFlushActiveBlock(); return res ? JSON.stringify(res) : null; })()"
+        guard let result = try? await wv.evaluateJavaScript(js),
+              let json = result as? String,
+              let data = json.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(FlushedBlockEdit.self, from: data)
+    }
+
     func scheduleIdleTeardown() {
         idleTeardownTask?.cancel()
         idleTeardownTask = Task { @MainActor [weak self] in
@@ -318,13 +341,20 @@ final class MarkdownWebHost: NSObject {
             guard let startLine = body["startLine"] as? Int,
                   let endLine = body["endLine"] as? Int,
                   let text = body["text"] as? String else { return }
-            callbacks.onDraftChanged?(startLine, endLine, text)
+            let filePath = (body["filePath"] as? String) ?? ""
+            callbacks.onDraftChanged?(filePath, startLine, endLine, text)
 
         case "commitBlock":
             guard let startLine = body["startLine"] as? Int,
                   let endLine = body["endLine"] as? Int,
                   let text = body["text"] as? String else { return }
-            callbacks.onCommitBlock?(startLine, endLine, text)
+            let filePath = (body["filePath"] as? String) ?? ""
+            let autoSave = (body["autoSave"] as? Bool) ?? true
+            callbacks.onCommitBlock?(filePath, startLine, endLine, text, autoSave)
+
+        case "editorBlurred":
+            let filePath = (body["filePath"] as? String) ?? ""
+            callbacks.onEditorBlurred?(filePath)
 
         case "toggleTask":
             if let line = body["line"] as? Int {

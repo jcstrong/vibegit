@@ -13,13 +13,14 @@
   // ---- Application State ----
   const state = {
     version: 0,
+    filePath: "",
     blocks: [],
     isEditable: false,
     repoToken: "",
     markdownDir: "",
     allowRemoteImages: true,
     pointerDown: null,
-    activeEdit: null, // { blockIndex, blockID, startLine, endLine, kind, initialText, prefersTabIndent, shellEl, textareaEl, isComposing, lastCompositionEnd }
+    activeEdit: null, // { blockIndex, blockID, filePath, startLine, endLine, kind, initialText, prefersTabIndent, shellEl, textareaEl, isComposing, lastCompositionEnd, hasSentDraft, pendingBlurCommit }
     pendingOpenRequests: new Map(),
     pendingPasteRequests: new Map(),
     requestSeq: 0,
@@ -313,6 +314,7 @@
 
   window.vgApplyDocument = function (envelope) {
     state.version = envelope.version;
+    state.filePath = envelope.filePath || "";
     state.isEditable = !!envelope.isEditable;
     state.repoToken = envelope.repoToken || "";
     state.markdownDir = envelope.markdownDir || "";
@@ -510,7 +512,7 @@
         state.activeEdit.textareaEl.focus();
         return;
       }
-      commitActiveBlock(false);
+      commitActiveBlock(false, true);
     }
 
     const block = state.blocks[blockIndex];
@@ -660,7 +662,7 @@
     sourceBtn.addEventListener("mousedown", (e) => e.preventDefault());
     sourceBtn.addEventListener("click", () => {
       const targetLine = state.activeEdit ? state.activeEdit.startLine : meta.startLine;
-      commitActiveBlock(false);
+      commitActiveBlock(false, true);
       postToSwift({ type: "requestSourceMode", line: targetLine });
     });
 
@@ -670,7 +672,7 @@
     doneBtn.textContent = "完成";
     doneBtn.addEventListener("mousedown", (e) => e.preventDefault());
     doneBtn.addEventListener("click", () => {
-      commitActiveBlock(true);
+      commitActiveBlock(true, true);
     });
 
     actions.appendChild(sourceBtn);
@@ -693,6 +695,7 @@
     const editCtx = {
       blockIndex: meta.blockIndex,
       blockID: meta.blockID,
+      filePath: state.filePath,
       startLine: meta.startLine,
       endLine: meta.endLine,
       kind: meta.kind,
@@ -705,7 +708,9 @@
       textareaEl: textarea,
       isComposing: false,
       lastCompositionEnd: 0,
-      draftTimer: null
+      draftTimer: null,
+      hasSentDraft: false,
+      pendingBlurCommit: false
     };
     state.activeEdit = editCtx;
 
@@ -725,6 +730,14 @@
 
     textarea.addEventListener("keydown", (e) => handleTextareaKeydown(e, editCtx));
     textarea.addEventListener("paste", (e) => handleTextareaPaste(e, editCtx));
+    textarea.addEventListener("blur", () => {
+      if (state.activeEdit !== editCtx) return;
+      if (state.pointerDown) {
+        editCtx.pendingBlurCommit = true;
+        return;
+      }
+      commitActiveBlock(true, true);
+    });
 
     // Place caret accurately and focus without scrolling
     const caretOffset = resolveInitialCaretOffset(
@@ -742,8 +755,10 @@
     editCtx.draftTimer = setTimeout(() => {
       editCtx.draftTimer = null;
       if (state.activeEdit !== editCtx) return;
+      editCtx.hasSentDraft = true;
       postToSwift({
         type: "draftChanged",
+        filePath: editCtx.filePath,
         startLine: editCtx.startLine,
         endLine: editCtx.endLine,
         text: editCtx.textareaEl.value
@@ -782,7 +797,7 @@
     // 2. Cmd+S -> commit draft and save in Swift
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      commitActiveBlock(false);
+      commitActiveBlock(false, false);
       postToSwift({ type: "requestSave" });
       return;
     }
@@ -799,7 +814,7 @@
     if (e.metaKey && e.key.toLowerCase() === "z") {
       if (ta.value === editCtx.initialText) {
         e.preventDefault();
-        commitActiveBlock(false);
+        commitActiveBlock(false, false);
         postToSwift({ type: e.shiftKey ? "requestDocRedo" : "requestDocUndo" });
       }
       return;
@@ -808,7 +823,7 @@
     // 5. Esc or Cmd+Enter -> commit & return to rendered view
     if (e.key === "Escape" || ((e.metaKey || e.ctrlKey) && e.key === "Enter")) {
       e.preventDefault();
-      commitActiveBlock(true);
+      commitActiveBlock(true, true);
       return;
     }
 
@@ -818,7 +833,7 @@
       if (!beforeCaret.includes("\n") && editCtx.blockIndex > 0) {
         e.preventDefault();
         const prevIndex = editCtx.blockIndex - 1;
-        commitActiveBlock(false);
+        commitActiveBlock(false, true);
         requestOpenBlockEdit(prevIndex, null, "end");
         return;
       }
@@ -829,7 +844,7 @@
       if (!afterCaret.includes("\n") && editCtx.blockIndex + 1 < state.blocks.length) {
         e.preventDefault();
         const nextIndex = editCtx.blockIndex + 1;
-        commitActiveBlock(false);
+        commitActiveBlock(false, true);
         requestOpenBlockEdit(nextIndex, null, "start");
         return;
       }
@@ -1022,7 +1037,7 @@
     }
   };
 
-  function commitActiveBlock(restoreViewportAnchor) {
+  function commitActiveBlock(restoreViewportAnchor, autoSave = true) {
     const editCtx = state.activeEdit;
     if (!editCtx) return;
     if (editCtx.draftTimer) {
@@ -1033,20 +1048,31 @@
     const oldTop = restoreViewportAnchor ? editCtx.wrapperEl.getBoundingClientRect().top : null;
     const newText = editCtx.textareaEl.value;
     const changed = newText !== editCtx.initialText;
+    const hadDraft = !!editCtx.hasSentDraft;
 
-    // Tear down editor UI first
+    // Clear activeEdit before removing DOM nodes so synchronous blur events cannot re-enter
+    state.activeEdit = null;
     editCtx.shellEl.remove();
     if (editCtx.contentEl) editCtx.contentEl.style.display = "";
     if (editCtx.triggerEl) editCtx.triggerEl.style.display = "";
-    state.activeEdit = null;
 
     if (changed) {
       postToSwift({
         type: "commitBlock",
+        filePath: editCtx.filePath,
         blockID: editCtx.blockID,
         startLine: editCtx.startLine,
         endLine: editCtx.endLine,
-        text: newText
+        text: newText,
+        autoSave: !!autoSave
+      });
+    } else if (hadDraft) {
+      postToSwift({
+        type: "draftChanged",
+        filePath: editCtx.filePath,
+        startLine: editCtx.startLine,
+        endLine: editCtx.endLine,
+        text: editCtx.initialText
       });
     } else if (oldTop !== null) {
       const newTop = editCtx.wrapperEl.getBoundingClientRect().top;
@@ -1057,7 +1083,34 @@
   }
 
   window.vgCommitActiveBlock = function () {
-    commitActiveBlock(false);
+    commitActiveBlock(true, true);
+  };
+
+  window.vgFlushActiveBlock = function () {
+    const editCtx = state.activeEdit;
+    if (!editCtx) return null;
+    if (editCtx.draftTimer) {
+      clearTimeout(editCtx.draftTimer);
+      editCtx.draftTimer = null;
+    }
+
+    const newText = editCtx.textareaEl.value;
+    const changed = newText !== editCtx.initialText;
+    const hadDraft = !!editCtx.hasSentDraft;
+
+    state.activeEdit = null;
+    editCtx.shellEl.remove();
+    if (editCtx.contentEl) editCtx.contentEl.style.display = "";
+    if (editCtx.triggerEl) editCtx.triggerEl.style.display = "";
+
+    return {
+      filePath: editCtx.filePath || "",
+      startLine: editCtx.startLine,
+      endLine: editCtx.endLine,
+      text: changed ? newText : editCtx.initialText,
+      changed,
+      hadDraft
+    };
   };
 
   // ---- Click Routing (Drag-Safe, Interactive Elements Safe) ----
@@ -1098,37 +1151,68 @@
     state.pointerDown = null;
 
     // Ignore drag-selections completely (zero flicker!)
-    if (dx >= 4 || dy >= 4) return;
+    if (dx >= 4 || dy >= 4) {
+      if (state.activeEdit && state.activeEdit.pendingBlurCommit) {
+        commitActiveBlock(true, true);
+      }
+      return;
+    }
     const sel = window.getSelection();
-    if (sel && !sel.isCollapsed) return;
+    if (sel && !sel.isCollapsed) {
+      if (state.activeEdit && state.activeEdit.pendingBlurCommit) {
+        commitActiveBlock(true, true);
+      }
+      return;
+    }
 
     // Ignore clicks inside active editor shell
     if (ev.target.closest && ev.target.closest(".vg-editor-shell")) return;
 
-    // Clicking outside active editor commits it
-    if (state.activeEdit && (!ev.target.closest || ev.target.closest(".vg-block") !== state.activeEdit.wrapperEl)) {
-      commitActiveBlock(true);
+    // Capture click target before committing active editor to avoid pre-shift hit-testing errors
+    const checkbox = ev.target.closest && ev.target.closest("input.task-list-item-checkbox");
+    const interactive = ev.target.closest && ev.target.closest("a, summary, img, .vg-edit-trigger");
+    const wrapper = ev.target.closest && ev.target.closest(".vg-block");
+    const blockIndex = wrapper ? Number(wrapper.dataset.blockIndex) : -1;
+    const startLine = wrapper ? Number(wrapper.dataset.startLine || "1") : 1;
+    const hint = (!checkbox && !interactive && state.isEditable && wrapper)
+      ? extractClickHint(ev, startLine)
+      : null;
+
+    const prevWrapper = state.activeEdit ? state.activeEdit.wrapperEl : null;
+    if (state.activeEdit && (!wrapper || wrapper !== prevWrapper || state.activeEdit.pendingBlurCommit)) {
+      commitActiveBlock(true, true);
     }
 
     // Check task checkbox toggle
-    const checkbox = ev.target.closest && ev.target.closest("input.task-list-item-checkbox");
     if (checkbox) {
       return; // handled by `change` event below
     }
 
     // Check interactive elements that must NOT trigger raw source editing
-    if (ev.target.closest && ev.target.closest("a, summary, img, .vg-edit-trigger")) {
+    if (interactive) {
       return;
     }
 
-    if (!state.isEditable) return;
-    const wrapper = ev.target.closest && ev.target.closest(".vg-block");
-    if (!wrapper) return;
-
-    const blockIndex = Number(wrapper.dataset.blockIndex);
-    const startLine = Number(wrapper.dataset.startLine || "1");
-    const hint = extractClickHint(ev, startLine);
+    if (!state.isEditable || !wrapper || wrapper === prevWrapper) return;
     requestOpenBlockEdit(blockIndex, hint, null);
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (state.pointerDown) {
+      state.pointerDown = null;
+      if (state.activeEdit && state.activeEdit.pendingBlurCommit) {
+        commitActiveBlock(true, true);
+      }
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    state.pointerDown = null;
+    if (state.activeEdit) {
+      commitActiveBlock(true, true);
+    } else {
+      postToSwift({ type: "editorBlurred", filePath: state.filePath });
+    }
   });
 
   // Task checkbox click -> byte-faithful toggle on exact source line
@@ -1147,7 +1231,7 @@
       if (m) line = Number(m[1]);
     }
     if (line > 0) {
-      postToSwift({ type: "toggleTask", line });
+      postToSwift({ type: "toggleTask", filePath: state.filePath, line });
     }
   });
 

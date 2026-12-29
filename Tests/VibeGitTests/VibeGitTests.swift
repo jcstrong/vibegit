@@ -2228,17 +2228,17 @@ struct VibeGitTests {
         let deletedWorking = FileChange(path: "commit_added.txt", status: .deleted)
         let emptyHeadWorking = FileChange(path: "empty_head.txt", status: .modified)
 
-        // 1. Working tree files
+        // 1. Working tree files default to .sideBySide ("双排")
         await appState.openWorkingDiff(for: modWorking)
         #expect(appState.diffDisplayMode == .sideBySide)
         #expect(appState.preferredDiffDisplayMode == .sideBySide)
 
         await appState.openWorkingDiff(for: untrackedWorking)
-        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.diffDisplayMode == .sideBySide)
         #expect(appState.preferredDiffDisplayMode == .sideBySide)
 
         await appState.openWorkingDiff(for: deletedWorking)
-        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.diffDisplayMode == .sideBySide)
         #expect(appState.preferredDiffDisplayMode == .sideBySide)
 
         await appState.openWorkingDiff(for: modWorking)
@@ -2262,13 +2262,13 @@ struct VibeGitTests {
 
         // 3. Cross-panel switch: untracked working file -> modified commit file
         await appState.openWorkingDiff(for: untrackedWorking)
-        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.diffDisplayMode == .sideBySide)
         await appState.openCommitDiff(commitHash: commit2Hash, file: commitModified)
         #expect(appState.diffDisplayMode == .sideBySide)
 
-        // 4. Content-based single-side fallback (.modified file empty in HEAD)
+        // 4. Working .modified file empty in HEAD stays .sideBySide
         await appState.openWorkingDiff(for: emptyHeadWorking)
-        #expect(appState.diffDisplayMode == .unified)
+        #expect(appState.diffDisplayMode == .sideBySide)
         #expect(appState.preferredDiffDisplayMode == .sideBySide)
         await appState.openWorkingDiff(for: modWorking)
         #expect(appState.diffDisplayMode == .sideBySide)
@@ -3988,16 +3988,16 @@ struct VibeGitTests {
         state.diffDisplayMode = .sideBySide
         await state.refreshWorkingStatusOnly()
 
-        // 1. Markdown opens in .rendered across working diff (modified & untracked), commit diff, and promotePreviewTabToSource
+        // 1. Working tree files (modified & untracked md) default to .sideBySide; commit md & promotePreviewTabToSource default to .rendered
         let modifiedMD = FileChange(path: "README.md", status: .modified)
         await state.openWorkingDiff(for: modifiedMD)
-        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.diffDisplayMode == .sideBySide)
         #expect(state.isActiveDiffContext == true)
         #expect(state.availableDiffDisplayModes == [.rendered, .sideBySide, .unified, .sourceOnly])
 
         let untrackedMD = FileChange(path: "notes.md", status: .untracked)
         await state.openWorkingDiff(for: untrackedMD)
-        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.diffDisplayMode == .sideBySide)
         #expect(state.isActiveDiffContext == true)
         #expect(state.availableDiffDisplayModes == [.rendered, .sideBySide, .unified, .sourceOnly])
         #expect(state.diffResult?.rightHighlights.isEmpty == false)
@@ -4020,6 +4020,10 @@ struct VibeGitTests {
         #expect(state.diffDisplayMode == .rendered)
         state.setUserDiffDisplayMode(.unified)
         #expect(state.diffDisplayMode == .rendered)
+        // Switching a source tab to .sourceOnly does not override preferredDiffDisplayMode
+        state.setUserDiffDisplayMode(.sourceOnly)
+        #expect(state.diffDisplayMode == .sourceOnly)
+        #expect(state.preferredDiffDisplayMode == .sideBySide)
 
         // 2. Non-markdown source tab only allows .sourceOnly
         let modifiedSwift = FileChange(path: "app.swift", status: .modified)
@@ -4029,11 +4033,11 @@ struct VibeGitTests {
         state.setUserDiffDisplayMode(.sideBySide)
         #expect(state.diffDisplayMode == .sourceOnly)
 
-        // 3. Moving active untracked non-md file to .unversioned suppresses diff immediately, and back restores it
+        // 3. Moving active untracked non-md file to .unversioned suppresses diff immediately, and back restores .sideBySide
         let scratch = FileChange(path: "scratch.txt", status: .untracked)
         await state.openWorkingDiff(for: scratch)
         #expect(state.isActiveDiffContext == true)
-        #expect(state.diffDisplayMode == .unified)
+        #expect(state.diffDisplayMode == .sideBySide)
         #expect(state.diffResult?.rightHighlights.isEmpty == false)
         #expect(state.availableDiffDisplayModes == [.sideBySide, .unified, .sourceOnly])
 
@@ -4051,13 +4055,13 @@ struct VibeGitTests {
 
         await state.moveWorkingFiles(["scratch.txt"], from: .unversioned, to: .untracked)
         #expect(state.isActiveDiffContext == true)
-        #expect(state.diffDisplayMode == .unified)
+        #expect(state.diffDisplayMode == .sideBySide)
         #expect(state.availableDiffDisplayModes == [.sideBySide, .unified, .sourceOnly])
         #expect(state.diffResult?.rightHighlights.isEmpty == false)
 
-        // 4. Moving active untracked md file to .unversioned stays .rendered with no highlights and only [.rendered, .sourceOnly]
+        // 4. Moving active untracked md file to .unversioned switches to .rendered with no highlights and only [.rendered, .sourceOnly]
         await state.openWorkingDiff(for: untrackedMD)
-        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.diffDisplayMode == .sideBySide)
         #expect(state.diffResult?.rightHighlights.isEmpty == false)
         await state.moveWorkingFiles(["notes.md"], from: .untracked, to: .unversioned)
         #expect(state.isActiveDiffContext == false)
@@ -4066,6 +4070,100 @@ struct VibeGitTests {
         #expect(state.diffResult?.rightHighlights.isEmpty == true)
         #expect(state.diffResult?.hunks.isEmpty == true)
         #expect(state.diffResult?.unifiedDiff == "")
+    }
+
+    @MainActor
+    @Test("Markdown editor auto-saves modified working files on blur and respects guards")
+    func markdownAutoSaveOnBlur() async throws {
+        let suiteName = "vibegit.test.md.autosave.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-md-autosave-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let readmeURL = tempDir.appendingPathComponent("README.md")
+        try "# Initial\n\nBody\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        let swiftURL = tempDir.appendingPathComponent("app.swift")
+        try "let x = 1\n".write(to: swiftURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        let state = AppState(repoDefaults: defaults)
+        state.repos = [RepoItem(name: "AutoSaveRepo", path: repoPath, branch: "main", dirtyCount: 0, worktrees: [], isWorktree: false)]
+        state.activeRepoID = repoPath
+
+        let mdFile = FileChange(path: "README.md", status: .modified)
+        let swiftFile = FileChange(path: "app.swift", status: .modified)
+
+        // 1. commitMarkdownBlockEdit with autoSave: true writes to disk, clears unsaved flag, preserves undo
+        await state.openWorkingDiff(for: mdFile, preferredMode: .rendered, openAsSourceTab: true)
+        let baseFaithful = try #require(state.diffResult?.workingFaithfulFile)
+        state.markdownSession.synchronize(
+            relativePath: "README.md",
+            normalizedText: state.diffResult?.rightContent ?? "",
+            baseFaithfulFile: baseFaithful,
+            gitChangedLines: [:],
+            resetHistory: true
+        )
+        state.commitMarkdownBlockEdit(filePath: "README.md", startLine: 1, endLine: 1, newText: "# Updated Block", autoSave: true)
+        try await waitUntil { !state.hasUnsavedDiffEdits }
+        let savedBlockContent = try String(contentsOf: readmeURL, encoding: .utf8)
+        #expect(savedBlockContent == "# Updated Block\n\nBody\n")
+        #expect(state.markdownSession.canUndo == true)
+
+        // 2. Modified .md in .sideBySide / .sourceOnly auto-saves on blur
+        await state.openWorkingDiff(for: mdFile, preferredMode: .sideBySide)
+        state.updateEditedRightContent("# Updated SideBySide\n\nBody\n")
+        #expect(state.hasUnsavedDiffEdits == true)
+        state.autoSaveMarkdownOnBlurIfNeeded()
+        try await waitUntil { !state.hasUnsavedDiffEdits }
+        let savedSideContent = try String(contentsOf: readmeURL, encoding: .utf8)
+        #expect(savedSideContent == "# Updated SideBySide\n\nBody\n")
+
+        // 3. Unmodified .md does NOT write on blur
+        let mtimeBefore = try FileManager.default.attributesOfItem(atPath: readmeURL.path)[.modificationDate] as? Date
+        state.autoSaveMarkdownOnBlurIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        let mtimeAfter = try FileManager.default.attributesOfItem(atPath: readmeURL.path)[.modificationDate] as? Date
+        #expect(mtimeBefore == mtimeAfter)
+
+        // 4. .md with externalDiskConflictPath does NOT overwrite disk on blur
+        state.updateEditedRightContent("# Conflicting Edit\n\nBody\n")
+        state.externalDiskConflictPath = "README.md"
+        state.autoSaveMarkdownOnBlurIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(state.hasUnsavedDiffEdits == true)
+        let afterConflict = try String(contentsOf: readmeURL, encoding: .utf8)
+        #expect(afterConflict == "# Updated SideBySide\n\nBody\n")
+        state.externalDiskConflictPath = nil
+
+        // 5. Modified non-.md (.swift) does NOT auto-save on blur
+        await state.openWorkingDiff(for: swiftFile, preferredMode: .sideBySide)
+        state.updateEditedRightContent("let x = 2\n")
+        state.autoSaveMarkdownOnBlurIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(state.hasUnsavedDiffEdits == true)
+        let swiftContent = try String(contentsOf: swiftURL, encoding: .utf8)
+        #expect(swiftContent == "let x = 1\n")
+    }
+
+    @MainActor
+    private func waitUntil(timeout: TimeInterval = 3.0, condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(condition(), "Timed out waiting for condition")
     }
 
     @Test("copyAbsolutePath copies local and remote absolute paths via shortcut action")

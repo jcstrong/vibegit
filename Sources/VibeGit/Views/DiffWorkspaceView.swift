@@ -344,6 +344,9 @@ struct DiffWorkspaceView: View {
                                     onCaretChanged: { offset in
                                         appState.inFileFindState.lastEditorCaretOffset = offset
                                     },
+                                    onRightEditorBlur: {
+                                        appState.autoSaveMarkdownOnBlurIfNeeded()
+                                    },
                                     onRevertHunk: target.isEditable ? { hunk in
                                         Task { await appState.revertHunk(hunk) }
                                     } : nil

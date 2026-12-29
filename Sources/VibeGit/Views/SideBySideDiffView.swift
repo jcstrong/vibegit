@@ -71,6 +71,7 @@ struct SideBySideDiffView: NSViewRepresentable {
     var scrollTarget: SideBySideDiffScrollTarget?
     var findHighlights: InFileFindHighlightPayload = InFileFindHighlightPayload()
     var onCaretChanged: ((Int) -> Void)? = nil
+    var onRightEditorBlur: (() -> Void)? = nil
     var onRevertHunk: ((DiffHunk) -> Void)?
     var onRightTextChanged: (String) -> Void
 
@@ -157,6 +158,10 @@ struct SideBySideDiffView: NSViewRepresentable {
                 coordinator?.parent.onCaretChanged?(tv.selectedRange().location)
             }
         }
+        rightPane.textView.onResignFirstResponder = { [weak coordinator] in
+            coordinator?.parent.onRightEditorBlur?()
+        }
+        coordinator.installFocusLossMonitors()
         rightPane.ruler.onRevertHunk = { [weak coordinator] hunk in
             coordinator?.parent.onRevertHunk?(hunk)
         }
@@ -269,6 +274,7 @@ struct SideBySideDiffView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.removeFocusLossMonitors()
         coordinator.clearAllBuffers()
     }
 
@@ -759,6 +765,8 @@ struct SideBySideDiffView: NSViewRepresentable {
         nonisolated(unsafe) private var highlightTask: Task<Void, Never>?
         nonisolated(unsafe) private var lineIndexTask: Task<Void, Never>?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var mouseDownMonitor: Any?
 
         init(_ parent: SideBySideDiffView) {
             self.parent = parent
@@ -769,6 +777,53 @@ struct SideBySideDiffView: NSViewRepresentable {
             lineIndexTask?.cancel()
             for observer in observers {
                 NotificationCenter.default.removeObserver(observer)
+            }
+            removeFocusLossMonitors()
+        }
+
+        func installFocusLossMonitors() {
+            guard resignKeyObserver == nil && mouseDownMonitor == nil else { return }
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let resignedID = note.object.map { ObjectIdentifier($0 as AnyObject) }
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let rightTV = self.rightTextView,
+                          let window = rightTV.window,
+                          resignedID == ObjectIdentifier(window),
+                          window.firstResponder === rightTV else { return }
+                    self.parent.onRightEditorBlur?()
+                }
+            }
+
+            mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let rightTV = self.rightTextView,
+                          let rightScroll = self.rightScroll,
+                          let window = rightTV.window,
+                          event.window === window,
+                          window.firstResponder === rightTV else { return }
+                    let localPoint = rightScroll.convert(event.locationInWindow, from: nil)
+                    if !rightScroll.bounds.contains(localPoint) {
+                        self.parent.onRightEditorBlur?()
+                    }
+                }
+                return event
+            }
+        }
+
+        nonisolated func removeFocusLossMonitors() {
+            if let observer = resignKeyObserver {
+                NotificationCenter.default.removeObserver(observer)
+                resignKeyObserver = nil
+            }
+            if let monitor = mouseDownMonitor {
+                NSEvent.removeMonitor(monitor)
+                mouseDownMonitor = nil
             }
         }
 
@@ -1610,8 +1665,17 @@ struct SideBySideDiffView: NSViewRepresentable {
 fileprivate final class XcodeCodeTextView: NSTextView {
     var showsCurrentLineHighlight: Bool = false
     var onSelectionChanged: (() -> Void)?
+    var onResignFirstResponder: (() -> Void)?
     var searchMatchRanges: [NSRange] = []
     var activeSearchMatchRange: NSRange? = nil
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            onResignFirstResponder?()
+        }
+        return ok
+    }
 
     override func setSelectedRanges(
         _ ranges: [NSValue],

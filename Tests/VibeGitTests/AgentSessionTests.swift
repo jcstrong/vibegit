@@ -1351,13 +1351,19 @@ struct AgentSessionTests {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
-        let saved = AgentConfig(preset: .antigravity, utilityModel: "gemini-4-carbon-low", utilityEffort: .low)
+        #expect(AgentPreset.antigravity.defaultUtilityModel == "")
+        #expect(AgentPreset.antigravity.supportsLiveModelDiscovery == true)
+
+        let saved = AgentConfig(preset: .antigravity, utilityModel: "gemini-4-neon-low", utilityEffort: .low)
         saved.save(to: defaults)
         let loaded = AgentConfig.load(from: defaults)
         #expect(loaded.preset == .antigravity)
-        #expect(loaded.utilityModel == "gemini-4-carbon-low")
+        #expect(loaded.utilityModel == "gemini-4-neon-low")
         #expect(loaded.utilityEffort == .low)
-        #expect(loaded.effectiveUtilityModel == "gemini-4-carbon-low")
+        #expect(loaded.effectiveUtilityModel == "gemini-4-neon-low")
+
+        let explicitAgyCmd = try AgentBridge.buildHeadlessCommand(config: loaded).command
+        #expect(explicitAgyCmd == "agy --output-format text --disable-slash-commands --model 'gemini-4-neon-low' --effort low -p=\"$(cat)\"")
 
         let claudeDefault = AgentConfig(preset: .claudeCode)
         let claudeCmd = try AgentBridge.buildHeadlessCommand(config: claudeDefault).command
@@ -1367,12 +1373,62 @@ struct AgentSessionTests {
 
         let agyDefault = AgentConfig(preset: .antigravity)
         let agyCmd = try AgentBridge.buildHeadlessCommand(config: agyDefault).command
-        #expect(agyCmd.contains("--disable-slash-commands"))
-        #expect(agyCmd.contains("--model 'gemini-4-carbon-low'"))
-        #expect(agyCmd.contains("--effort low"))
+        #expect(agyCmd == "agy --output-format text --disable-slash-commands --effort low -p=\"$(cat)\"")
+        #expect(!agyCmd.contains("-p --output-format"))
+        #expect(!agyCmd.contains("--model"))
+        #expect(!agyCmd.contains("carbon"))
+        #expect(AgentPreset.antigravity.headlessPreview == "agy --output-format text --disable-slash-commands -p=\"$(cat)\"")
 
         let agyInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: agyDefault)
-        #expect(agyInteractive.contains("agy --model 'gemini-4-carbon-low' --effort low -i \"$PROMPT\""))
+        #expect(agyInteractive.contains("agy --effort low -i \"$PROMPT\""))
+        #expect(!agyInteractive.contains("--model"))
+
+        #expect(AgentPreset.opencode.defaultUtilityModel == "")
+        #expect(AgentPreset.opencode.supportsLiveModelDiscovery == true)
+        let opencodeDefault = AgentConfig(preset: .opencode)
+        #expect(opencodeDefault.isHeadlessConfigured == true)
+        #expect(opencodeDefault.isInteractiveConfigured == true)
+        let opencodeCmd = try AgentBridge.buildHeadlessCommand(config: opencodeDefault).command
+        #expect(opencodeCmd == "opencode run --archived")
+        #expect(!opencodeCmd.contains("-m"))
+
+        let opencodeModelConfig = AgentConfig(preset: .opencode, utilityModel: "opencode/claude-haiku-5-5")
+        let opencodeModelCmd = try AgentBridge.buildHeadlessCommand(config: opencodeModelConfig).command
+        #expect(opencodeModelCmd == "opencode run --archived -m 'opencode/claude-haiku-5-5'")
+
+        let opencodeInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: opencodeDefault)
+        #expect(opencodeInteractive.contains("opencode --prompt \"$PROMPT\""))
+    }
+
+    @Test("AgentBridge parses live model discovery output for agy and opencode")
+    func agentBridgeParsesLiveModelLists() {
+        let agyOutput = """
+        \u{001B}[32m\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-low             Gemini Neon (Low)\u{001B}[0m
+        gemini-4-neon-high            Gemini Neon (High)
+        gemini-4-neon-low             Gemini Neon (Low)
+        Error: ignored diagnostic line
+        Usage: agy models
+        Fetching something else
+        """
+        let agyModels = AgentBridge.parseAvailableModels(output: agyOutput, for: .antigravity)
+        #expect(agyModels == [
+            AgentModelOption(id: "gemini-4-neon-low", displayName: "Gemini Neon (Low)"),
+            AgentModelOption(id: "gemini-4-neon-high", displayName: "Gemini Neon (High)")
+        ])
+
+        let opencodeOutput = """
+
+        \u{001B}[0mopencode/claude-haiku-5-5
+        opencode/gemini-4-neon
+        opencode/claude-haiku-5-5
+        Error: failed to refresh one provider
+        some status message with spaces
+        """
+        let opencodeModels = AgentBridge.parseAvailableModels(output: opencodeOutput, for: .opencode)
+        #expect(opencodeModels == [
+            AgentModelOption(id: "opencode/claude-haiku-5-5"),
+            AgentModelOption(id: "opencode/gemini-4-neon")
+        ])
     }
 
     @Test("AntigravityCLISessionProvider only returns sessions with local CLI trajectory DB when onlyResumableInCLI is true")
@@ -1436,5 +1492,271 @@ struct AgentSessionTests {
             query: AgentSessionQuery(directory: repo.path, onlyResumableInCLI: false)
         )
         #expect(Set(all.map(\.sessionID)) == Set(["app-only", "cli-stale-sync", "cli-resumable"]))
+    }
+
+    // MARK: - Shell Mutation Attribution, Step-Completion Timestamp & Unattributed Filter
+
+    @Test("AgentSessionShellPathParser extracts mutated paths and ignores read-only commands")
+    func shellMutationPathExtraction() throws {
+        let root = try makeTempDirectory(prefix: "shell-parser")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let destDir = repo.appendingPathComponent("Sources/Core", isDirectory: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let candidates: Set<String> = [
+            "Sources/Old.swift",
+            "Sources/New.swift",
+            "Sources/Moved.swift",
+            "Sources/Core/Moved.swift",
+            "Sources/Deleted.swift",
+            "Sources/Downloaded.css",
+            "Sources/Redirected.txt",
+            "Sources/PyMoved.swift",
+            "Sources/PyDeleted.swift",
+            "Sources/ReadOnly.swift"
+        ]
+        let filter = AgentSessionEditedFileFilter(
+            repoDirectory: repo.path,
+            homeDirectory: root,
+            candidateRelativePaths: candidates,
+            since: nil
+        )
+
+        #expect(
+            AgentSessionShellPathParser.extractMutatedPaths(
+                from: "mv Sources/Old.swift Sources/New.swift && rm -f Sources/Deleted.swift",
+                sessionDir: repo.path,
+                filter: filter
+            ) == Set(["Sources/Old.swift", "Sources/New.swift", "Sources/Deleted.swift"])
+        )
+
+        #expect(
+            AgentSessionShellPathParser.extractMutatedPaths(
+                from: "mv Sources/Moved.swift Sources/Core/",
+                sessionDir: repo.path,
+                filter: filter
+            ) == Set(["Sources/Moved.swift", "Sources/Core/Moved.swift"])
+        )
+
+        #expect(
+            AgentSessionShellPathParser.extractMutatedPaths(
+                from: "git mv Sources/Old.swift Sources/New.swift",
+                sessionDir: repo.path,
+                filter: filter
+            ) == Set(["Sources/Old.swift", "Sources/New.swift"])
+        )
+
+        #expect(
+            AgentSessionShellPathParser.extractMutatedPaths(
+                from: "curl -fsSL https://example.com/a.css -o Sources/Downloaded.css && echo hi > Sources/Redirected.txt",
+                sessionDir: repo.path,
+                filter: filter
+            ) == Set(["Sources/Downloaded.css", "Sources/Redirected.txt"])
+        )
+
+        let pyMutate = """
+        python3 - <<'PY'
+        import shutil
+        from pathlib import Path
+        shutil.move("Sources/PyMoved.swift", "Sources/Core/Moved.swift")
+        Path("Sources/PyDeleted.swift").unlink()
+        PY
+        """
+        #expect(
+            AgentSessionShellPathParser.extractMutatedPaths(
+                from: pyMutate,
+                sessionDir: repo.path,
+                filter: filter
+            ) == Set(["Sources/PyMoved.swift", "Sources/Core/Moved.swift", "Sources/PyDeleted.swift"])
+        )
+
+        // Read-only commands MUST return empty set.
+        let readOnlyCommands = [
+            "git status -s",
+            "git diff Sources/ReadOnly.swift",
+            "git log -n 5 -- Sources/ReadOnly.swift",
+            "rg foo Sources/ReadOnly.swift",
+            "cat Sources/ReadOnly.swift 2>/dev/null",
+            """
+            python3 - <<'PY'
+            with open("Sources/ReadOnly.swift", "r") as f:
+                print(len(f.read()))
+            PY
+            """
+        ]
+        for cmd in readOnlyCommands {
+            #expect(
+                AgentSessionShellPathParser.extractMutatedPaths(
+                    from: cmd,
+                    sessionDir: repo.path,
+                    filter: filter
+                ).isEmpty,
+                "Expected read-only command to produce no matches: \(cmd)"
+            )
+        }
+    }
+
+    @Test("Antigravity provider attributes run_command mutations, subagent transcripts, and step-completion timestamps")
+    func antigravityShellAndSubagentAndStepCompletionTimestamp() async throws {
+        let fixtures = try fixtureRootURL()
+        let home = try makeTempDirectory(prefix: "agy-shell-sub")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let repo = home.appendingPathComponent("vibegit", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        let agyAppDir = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: agyAppDir, withIntermediateDirectories: true)
+        let dbURL = agyAppDir.appendingPathComponent("conversation_summaries.db")
+        let ddl = try String(contentsOf: fixtures.appendingPathComponent("antigravity/seed_valid.sql"), encoding: .utf8)
+        let encodedURI = repo.absoluteString.replacingOccurrences(of: "'", with: "''")
+
+        try execSQLite("""
+        \(ddl)
+        INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id) VALUES
+          ('parent-1', 'Parent Session', '', 10, '2026-12-28 18:15:00+00:00', '["\(encodedURI)"]', ''),
+          ('child-1', 'Subagent Worker', '', 4, '2026-12-28 18:12:00+00:00', '["\(encodedURI)"]', 'parent-1');
+        """, at: dbURL)
+
+        let parentLogs = agyAppDir.appendingPathComponent("brain/parent-1/.system_generated/logs", isDirectory: true)
+        let childLogs = agyAppDir.appendingPathComponent("brain/child-1/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: parentLogs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: childLogs, withIntermediateDirectories: true)
+
+        // File cutoff represents a concurrent commit at 18:10:46Z:
+        // - Ancient edit at 17:21:00Z (49 min earlier) -> MUST be rejected.
+        // - Race edit started at 18:10:29Z (17s earlier) and completed by next step at 18:10:47Z (1s later) -> MUST be accepted!
+        // - run_command with mv, python3 move script, and curl -o -> MUST be accepted!
+        let parentTranscript = """
+        {"step_index":1,"created_at":"2026-12-28T17:21:00Z","tool_calls":[{"name":"edit_file","args":{"Path":"\\"\(repo.path)/Sources/Ancient.swift\\""}}]}
+        {"step_index":2,"created_at":"2026-12-28T17:21:05Z","source":"TOOL","content":"ok"}
+        {"step_index":3,"created_at":"2026-12-28T18:10:29Z","tool_calls":[{"name":"edit_file","args":{"Path":"\\"\(repo.path)/Sources/GitRunner.swift\\""}}]}
+        {"step_index":4,"created_at":"2026-12-28T18:10:47Z","source":"TOOL","content":"ok"}
+        {"step_index":5,"created_at":"2026-12-28T18:11:00Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\\"mv Sources/OldCLI.swift Sources/NewCLI.swift && curl -fsSL https://example.com/a.css -o Sources/Web/a.css\\""}}]}
+        {"step_index":6,"created_at":"2026-12-28T18:11:10Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\\"python3 -c 'import shutil; shutil.move(\\\\\\"Sources/CoreOld.swift\\\\\\", \\\\\\"Sources/CoreNew.swift\\\\\\")'\\""}}]}
+        """
+        try parentTranscript.write(to: parentLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let childTranscript = """
+        {"step_index":1,"created_at":"2026-12-28T18:12:00Z","tool_calls":[{"name":"write_file","args":{"Path":"\\"\(repo.path)/Sources/FromSubagent.swift\\""}}]}
+        """
+        try childTranscript.write(to: childLogs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let provider = AntigravityCLISessionProvider(
+            homeDirectory: home,
+            executableDetector: AgentExecutableDetector { _ in true }
+        )
+        let sessions = try await provider.fetchSessions(query: AgentSessionQuery(directory: repo.path))
+        // Child must NOT appear as a separate top-level session.
+        #expect(sessions.map(\.sessionID) == ["parent-1"])
+
+        let cutoff = AgentSessionPathMatcher.parseTimestamp("2026-12-28T18:10:46Z")!
+        let edited = await provider.editedFilePaths(
+            for: sessions[0],
+            since: nil,
+            sinceByRelativePath: [
+                "Sources/Ancient.swift": cutoff,
+                "Sources/GitRunner.swift": cutoff
+            ],
+            directory: repo.path,
+            candidateRelativePaths: Set([
+                "Sources/Ancient.swift",
+                "Sources/GitRunner.swift",
+                "Sources/OldCLI.swift",
+                "Sources/NewCLI.swift",
+                "Sources/Web/a.css",
+                "Sources/CoreOld.swift",
+                "Sources/CoreNew.swift",
+                "Sources/FromSubagent.swift"
+            ])
+        )
+        #expect(edited == Set([
+            "Sources/GitRunner.swift",
+            "Sources/OldCLI.swift",
+            "Sources/NewCLI.swift",
+            "Sources/Web/a.css",
+            "Sources/CoreOld.swift",
+            "Sources/CoreNew.swift",
+            "Sources/FromSubagent.swift"
+        ]))
+    }
+
+    @Test("Claude provider extracts Bash mutations and subagent transcripts while ignoring read-only Bash")
+    func claudeBashAndSubagentExtraction() async throws {
+        let root = try makeTempDirectory(prefix: "claude-bash-sub")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        let jsonl = root.appendingPathComponent("sess-main.jsonl")
+        let subagentsDir = root.appendingPathComponent("sess-main/subagents", isDirectory: true)
+        try FileManager.default.createDirectory(at: subagentsDir, withIntermediateDirectories: true)
+
+        let mainContent = """
+        {"type":"assistant","timestamp":"2026-12-28T12:05:00Z","cwd":"\(repo.path)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"mv Sources/A.swift Sources/B.swift && rm Sources/C.swift"}},{"type":"tool_use","name":"Bash","input":{"command":"git status -s Sources/Ignored.swift"}}]}}
+        """
+        try mainContent.write(to: jsonl, atomically: true, encoding: .utf8)
+
+        let subContent = """
+        {"type":"assistant","timestamp":"2026-12-28T12:06:00Z","cwd":"\(repo.path)","message":{"role":"assistant","content":[{"type":"tool_use","name":"Write","input":{"file_path":"\(repo.path)/Sources/Sub.swift"}}]}}
+        """
+        try subContent.write(to: subagentsDir.appendingPathComponent("agent-1.jsonl"), atomically: true, encoding: .utf8)
+
+        let item = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-main",
+            title: "Main",
+            directory: repo.path,
+            updatedAt: AgentSessionPathMatcher.parseTimestamp("2026-12-28T12:06:00Z")!,
+            extra: ["filePath": jsonl.path]
+        )
+        let provider = ClaudeCodeSessionProvider(homeDirectory: root)
+        let edited = await provider.editedFilePaths(
+            for: item,
+            since: AgentSessionPathMatcher.parseTimestamp("2026-12-28T12:00:00Z"),
+            directory: repo.path,
+            candidateRelativePaths: Set(["Sources/A.swift", "Sources/B.swift", "Sources/C.swift", "Sources/Sub.swift", "Sources/Ignored.swift"])
+        )
+        #expect(edited == Set(["Sources/A.swift", "Sources/B.swift", "Sources/C.swift", "Sources/Sub.swift"]))
+    }
+
+    @Test("AppState.unattributedWorkingPaths identifies remaining files and checks only them")
+    @MainActor
+    func unattributedWorkingPathsAndFilter() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(repoDefaults: defaults, autoLoadSavedRepos: false)
+        defer { state.terminateAllTerminals() }
+
+        state.workingChanges = [
+            FileChange(path: "Sources/A.swift", status: .modified, isChecked: true),
+            FileChange(path: "Sources/Manual.txt", status: .untracked, isChecked: false),
+            FileChange(path: "Package.resolved", status: .modified, isChecked: true)
+        ]
+        state.sessionFilterMatches = [
+            SessionFileMatch(
+                session: AgentSessionItem(
+                    source: .claude,
+                    sessionID: "s1",
+                    title: "Session 1",
+                    directory: "/tmp/repo",
+                    updatedAt: Date()
+                ),
+                providerDisplayName: "Claude Code",
+                matchedPaths: ["Sources/A.swift"],
+                overlappingPaths: []
+            )
+        ]
+
+        #expect(state.unattributedWorkingPaths == Set(["Sources/Manual.txt", "Package.resolved"]))
+
+        state.applyUnattributedFilesFilter()
+        let checked = Set(state.workingChanges.filter(\.isChecked).map(\.path))
+        #expect(checked == Set(["Sources/Manual.txt", "Package.resolved"]))
+        #expect(state.activeSessionFilterTitle == nil)
     }
 }

@@ -17,6 +17,7 @@ struct AppSettingsView: View {
     @State private var selectedPromptKind: AgentTaskKind = .commitMessage
     @State private var utilityModel: String = ""
     @State private var utilityEffort: AgentThinkingEffort = .low
+    @State private var hasLoadedInitialState: Bool = false
 
     // General & Editor states
     @State private var selectedEditorID: String = ExternalEditor.systemDefault.id
@@ -49,6 +50,15 @@ struct AppSettingsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             loadInitialState()
+        }
+        .onChange(of: preset) { oldValue, newValue in
+            guard hasLoadedInitialState, oldValue != newValue else { return }
+            utilityModel = ""
+            if newValue.supportsLiveModelDiscovery {
+                Task {
+                    await appState.refreshAgentModels(for: newValue, force: false)
+                }
+            }
         }
     }
 
@@ -206,7 +216,7 @@ struct AppSettingsView: View {
             }
 
             Section("本机 Agent CLI 检测") {
-                ForEach([AgentPreset.claudeCode, .antigravity, .codex, .gemini], id: \.self) { item in
+                ForEach(AgentPreset.detectableCases, id: \.self) { item in
                     let availability = appState.agentAvailability[item]
                     let installed = availability?.isInstalled == true
                     HStack(spacing: 8) {
@@ -294,9 +304,72 @@ struct AppSettingsView: View {
                     }
                 }
 
+                if preset != .none && preset != .custom {
+                    let baseOptions = appState.agentModelsByPreset[preset] ?? preset.staticSuggestedModels
+                    let trimmedModel = utilityModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let modelOptions: [AgentModelOption] = {
+                        if !trimmedModel.isEmpty && !baseOptions.contains(where: { $0.id == trimmedModel }) {
+                            return baseOptions + [AgentModelOption(id: trimmedModel, displayName: "\(trimmedModel) (自定义)")]
+                        }
+                        return baseOptions
+                    }()
+                    let isLoadingModels = appState.loadingAgentModelsPresets.contains(preset)
+
+                    HStack(spacing: 6) {
+                        Picker("模型", selection: $utilityModel) {
+                            Text(
+                                preset.defaultUtilityModel.isEmpty
+                                    ? "跟随 CLI 默认"
+                                    : "默认 (\(preset.defaultUtilityModel))"
+                            )
+                            .tag("")
+
+                            ForEach(modelOptions) { option in
+                                Text(option.pickerLabel).tag(option.id)
+                            }
+                        }
+
+                        if preset.supportsLiveModelDiscovery {
+                            Button {
+                                Task {
+                                    await appState.refreshAgentModels(for: preset, force: true)
+                                }
+                            } label: {
+                                if isLoadingModels {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(isLoadingModels)
+                            .help("实时刷新模型列表")
+                        }
+                    }
+
+                    if preset.supportsLiveModelDiscovery {
+                        if isLoadingModels {
+                            Text("正在实时获取可用模型列表...")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        } else if let errorText = appState.agentModelLoadErrors[preset], !errorText.isEmpty {
+                            Text(errorText)
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.orange)
+                        } else if let loaded = appState.agentModelsByPreset[preset], !loaded.isEmpty {
+                            Text("已实时获取 \(loaded.count) 个模型")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 HStack(spacing: 6) {
                     TextField(
-                        preset.defaultUtilityModel.isEmpty ? "留空则跟随 CLI 默认" : "默认：\(preset.defaultUtilityModel)",
+                        preset == .none || preset == .custom
+                            ? "留空则跟随 CLI 默认"
+                            : "自定义模型 ID（留空则跟随上方选择）",
                         text: $utilityModel
                     )
                     .textFieldStyle(.roundedBorder)
@@ -680,6 +753,13 @@ struct AppSettingsView: View {
         showPerfMetrics = appState.showPerfMetrics
         markdownAllowRemoteImages = appState.markdownAllowRemoteImages
         sessionSettings = appState.agentSessionSettings
+        hasLoadedInitialState = true
+
+        if preset.supportsLiveModelDiscovery {
+            Task {
+                await appState.refreshAgentModels(for: preset, force: false)
+            }
+        }
     }
 
     private func saveAndDismiss() {

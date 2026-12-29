@@ -91,7 +91,7 @@ struct AgentBridge: Sendable {
     static func detectInstalledAgents() async -> [AgentPreset: AgentAvailability] {
         let shell = resolveLoginShell()
         let script = """
-        for cmd in claude agy codex gemini; do
+        for cmd in claude agy opencode codex gemini; do
             printf "%s\\t%s\\n" "$cmd" "$(command -v "$cmd" 2>/dev/null || true)"
         done
         """
@@ -105,12 +105,11 @@ struct AgentBridge: Sendable {
                 process.standardOutput = stdoutPipe
                 process.standardError = stderrPipe
 
-                var map: [AgentPreset: AgentAvailability] = [
-                    .claudeCode: AgentAvailability(preset: .claudeCode, executablePath: nil),
-                    .antigravity: AgentAvailability(preset: .antigravity, executablePath: nil),
-                    .codex: AgentAvailability(preset: .codex, executablePath: nil),
-                    .gemini: AgentAvailability(preset: .gemini, executablePath: nil)
-                ]
+                var map: [AgentPreset: AgentAvailability] = Dictionary(
+                    uniqueKeysWithValues: AgentPreset.detectableCases.map {
+                        ($0, AgentAvailability(preset: $0, executablePath: nil))
+                    }
+                )
 
                 do {
                     try process.run()
@@ -130,6 +129,8 @@ struct AgentBridge: Sendable {
                             map[.claudeCode] = AgentAvailability(preset: .claudeCode, executablePath: path)
                         case "agy":
                             map[.antigravity] = AgentAvailability(preset: .antigravity, executablePath: path)
+                        case "opencode":
+                            map[.opencode] = AgentAvailability(preset: .opencode, executablePath: path)
                         case "codex":
                             map[.codex] = AgentAvailability(preset: .codex, executablePath: path)
                         case "gemini":
@@ -144,6 +145,169 @@ struct AgentBridge: Sendable {
 
                 continuation.resume(returning: map)
             }
+        }
+    }
+
+    static func parseAvailableModels(output: String, for preset: AgentPreset) -> [AgentModelOption] {
+        guard preset.supportsLiveModelDiscovery else {
+            return preset.staticSuggestedModels
+        }
+
+        let cleanedOutput = output.replacingOccurrences(
+            of: "\u{001B}\\[[0-9;]*[A-Za-z]",
+            with: "",
+            options: .regularExpression
+        )
+
+        var results: [AgentModelOption] = []
+        var seen: Set<String> = []
+
+        for rawLine in cleanedOutput.components(separatedBy: "\n") {
+            let segment: String
+            if rawLine.contains("\r") {
+                segment = rawLine.components(separatedBy: "\r").last ?? rawLine
+            } else {
+                segment = rawLine
+            }
+            let line = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            switch preset {
+            case .antigravity:
+                if line.hasPrefix("Fetching") || line.hasPrefix("Error:") || line.hasPrefix("Usage:") {
+                    continue
+                }
+                guard let firstWhitespace = line.rangeOfCharacter(from: .whitespaces) else {
+                    if seen.insert(line).inserted {
+                        results.append(AgentModelOption(id: line))
+                    }
+                    continue
+                }
+                let id = String(line[..<firstWhitespace.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayName = String(line[firstWhitespace.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, seen.insert(id).inserted else { continue }
+                results.append(AgentModelOption(id: id, displayName: displayName))
+
+            case .opencode:
+                if line.hasPrefix("Error:") || line.rangeOfCharacter(from: .whitespaces) != nil {
+                    continue
+                }
+                if seen.insert(line).inserted {
+                    results.append(AgentModelOption(id: line))
+                }
+
+            case .none, .claudeCode, .codex, .gemini, .custom:
+                break
+            }
+        }
+
+        return results
+    }
+
+    static func fetchAvailableModels(
+        for preset: AgentPreset,
+        timeoutSeconds: TimeInterval = 15
+    ) async throws -> [AgentModelOption] {
+        guard preset.supportsLiveModelDiscovery else {
+            return preset.staticSuggestedModels
+        }
+
+        let command: String
+        let fallbackName: String
+        switch preset {
+        case .antigravity:
+            command = "agy models"
+            fallbackName = "agy"
+        case .opencode:
+            command = "opencode models"
+            fallbackName = "opencode"
+        case .none, .claudeCode, .codex, .gemini, .custom:
+            return preset.staticSuggestedModels
+        }
+
+        let shell = resolveLoginShell()
+        let box = LockedProcessBox()
+
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(timeoutSeconds, 1) * 1_000_000_000))
+            if !Task.isCancelled {
+                box.markTimedOut()
+            }
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+
+                    process.executableURL = URL(fileURLWithPath: shell)
+                    process.arguments = ["-l", "-c", command]
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+
+                    box.setProcess(process)
+
+                    do {
+                        try process.run()
+                    } catch {
+                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                        return
+                    }
+
+                    let group = DispatchGroup()
+                    final class DataBox: @unchecked Sendable {
+                        var data = Data()
+                    }
+                    let outBox = DataBox()
+                    let errBox = DataBox()
+
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    process.waitUntilExit()
+                    group.wait()
+
+                    let flags = box.status()
+                    if flags.cancelled {
+                        continuation.resume(throwing: AgentBridgeError.cancelled)
+                        return
+                    }
+                    if flags.timedOut {
+                        continuation.resume(throwing: AgentBridgeError.timeout)
+                        return
+                    }
+
+                    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+                    let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+
+                    if process.terminationStatus == 127 {
+                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                        return
+                    }
+                    if process.terminationStatus != 0 {
+                        continuation.resume(throwing: AgentBridgeError.nonZeroExit(code: process.terminationStatus, stderr: stderr))
+                        return
+                    }
+
+                    let parsed = Self.parseAvailableModels(output: stdout, for: preset)
+                    continuation.resume(returning: parsed)
+                }
+            }
+        } onCancel: {
+            box.cancel()
         }
     }
 
@@ -180,14 +344,21 @@ struct AgentBridge: Sendable {
             }
             return (parts.joined(separator: " "), "claude", true)
         case .antigravity:
-            var parts = ["agy", "-p", "--output-format", "text", "--disable-slash-commands"]
+            var parts = ["agy", "--output-format", "text", "--disable-slash-commands"]
             if !model.isEmpty {
                 parts += ["--model", shellSingleQuoted(model)]
             }
             if let effort = effortFlagValue(for: config.utilityEffort, allowNone: true) {
                 parts += ["--effort", effort]
             }
+            parts.append("-p=\"$(cat)\"")
             return (parts.joined(separator: " "), "agy", true)
+        case .opencode:
+            var parts = ["opencode", "run", "--archived"]
+            if !model.isEmpty {
+                parts += ["-m", shellSingleQuoted(model)]
+            }
+            return (parts.joined(separator: " "), "opencode", true)
         case .codex:
             var parts = ["codex", "exec", "-"]
             if !model.isEmpty {
@@ -256,6 +427,8 @@ struct AgentBridge: Sendable {
             }
             parts += ["-i", "\"$PROMPT\""]
             return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); \(parts.joined(separator: " "))"
+        case .opencode:
+            return "PROMPT=\"$(cat \(quotedPath))\"; rm -f \(quotedPath); opencode --prompt \"$PROMPT\""
         case .codex:
             var parts = ["codex"]
             if !model.isEmpty { parts += ["-m", shellSingleQuoted(model)] }

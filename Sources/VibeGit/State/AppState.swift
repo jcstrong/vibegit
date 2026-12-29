@@ -221,6 +221,9 @@ final class AppState {
     private var commitDraftsByRepoID: [String: RepoCommitDraft] = [:]
     var agentConfig: AgentConfig = AgentConfig.load()
     var agentAvailability: [AgentPreset: AgentAvailability] = [:]
+    var agentModelsByPreset: [AgentPreset: [AgentModelOption]] = [:]
+    var loadingAgentModelsPresets: Set<AgentPreset> = []
+    var agentModelLoadErrors: [AgentPreset: String] = [:]
     var isDetectingAgents: Bool = false
     var isGeneratingCommitMessage: Bool = false
     var isCommitting: Bool = false
@@ -241,9 +244,18 @@ final class AppState {
     private var sessionFilterScanTask: Task<Void, Never>?
     private var sessionFilterBackgroundTask: Task<Void, Never>?
     private var lastSessionScanSignature: SessionScanSignature?
+    private var lastSessionScanAt: Date?
+    static let backgroundSessionScanCooldownSeconds: TimeInterval = 2.0
 
     var hasMultipleUncommittedSessions: Bool {
         sessionFilterMatches.count >= 2
+    }
+
+    var unattributedWorkingPaths: Set<String> {
+        let committablePaths = Set(committableWorkingChanges.map(\.path))
+        guard !committablePaths.isEmpty else { return [] }
+        let matchedUnion = sessionFilterMatches.reduce(into: Set<String>()) { $0.formUnion($1.matchedPaths) }
+        return committablePaths.subtracting(matchedUnion)
     }
 
     // External Editor Settings
@@ -651,7 +663,39 @@ final class AppState {
         onSharedPreferencesDidChange?(self)
     }
 
+    func isMarkdownFile(_ path: String) -> Bool {
+        FileTypeIcon.descriptor(for: path).language == .markdown
+    }
+
+    func isUnversionedWorkingFile(_ file: FileChange) -> Bool {
+        file.status == .untracked && excludedVersionPaths.contains(file.path)
+    }
+
+    func isDiffContext(target: DiffTarget, tabKind: WorkspaceTabKind) -> Bool {
+        if tabKind == .sourceFile { return false }
+        switch target {
+        case .commitFile:
+            return true
+        case let .workingFile(file):
+            return !isUnversionedWorkingFile(file)
+        }
+    }
+
+    var isActiveDiffContext: Bool {
+        guard let target = diffTarget else { return false }
+        let tabKind = activeWorkspaceTab?.kind ?? .diffPreview
+        return isDiffContext(target: target, tabKind: tabKind)
+    }
+
+    var availableDiffDisplayModes: [DiffDisplayMode] {
+        guard let target = diffTarget else { return DiffDisplayMode.standardModes }
+        return DiffDisplayMode.availableModes(for: target.filePath, supportsDiff: isActiveDiffContext)
+    }
+
     func setUserDiffDisplayMode(_ mode: DiffDisplayMode) {
+        if diffTarget != nil && !availableDiffDisplayModes.contains(mode) {
+            return
+        }
         if diffDisplayMode == .rendered && mode != .rendered {
             markdownWebHost.commitActiveBlockIfEditing()
         }
@@ -1308,14 +1352,8 @@ final class AppState {
     }
 
     func cycleDiffDisplayMode() {
-        let modes: [DiffDisplayMode]
-        if let target = diffTarget {
-            let isSource = activeWorkspaceTab?.kind == .sourceFile
-            modes = DiffDisplayMode.availableModes(for: target.filePath, isSourceTab: isSource)
-        } else {
-            modes = DiffDisplayMode.standardModes
-        }
-        guard !modes.isEmpty else { return }
+        let modes = availableDiffDisplayModes
+        guard modes.count > 1 else { return }
         if let currentIdx = modes.firstIndex(of: diffDisplayMode) {
             setUserDiffDisplayMode(modes[(currentIdx + 1) % modes.count])
         } else {
@@ -1996,7 +2034,12 @@ final class AppState {
             }
             let workingFile = self.workingChanges.first(where: { $0.path == file.path })
                 ?? FileChange(path: file.path, status: .modified, isChecked: false)
-            await self.openWorkingDiff(for: workingFile, preferredMode: .sourceOnly, autoScrollToDiff: false)
+            await self.openWorkingDiff(
+                for: workingFile,
+                preferredMode: self.isMarkdownFile(workingFile.path) ? .rendered : .sourceOnly,
+                openAsSourceTab: true,
+                autoScrollToDiff: false
+            )
         }
     }
 
@@ -2694,6 +2737,7 @@ final class AppState {
         isBatchCommittingBySession = false
         activeSessionFilterTitle = nil
         lastSessionScanSignature = nil
+        lastSessionScanAt = nil
         diffLoadTask?.cancel()
         diffLoadTask = nil
         commitDetailTask?.cancel()
@@ -2825,7 +2869,8 @@ final class AppState {
                 if let updated = freshChanges.first(where: { $0.path == file.path }) {
                     await openWorkingDiff(
                         for: updated,
-                        preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
+                        preferredMode: currentTab?.displayMode,
+                        openAsSourceTab: currentTab?.kind == .sourceFile,
                         forcePreview: diffResult?.isTruncatedPreview == true,
                         autoScrollToDiff: false,
                         activateTab: false
@@ -2834,7 +2879,8 @@ final class AppState {
                     if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
                         await openWorkingDiff(
                             for: FileChange(path: file.path, status: .modified, isChecked: false),
-                            preferredMode: .sourceOnly,
+                            preferredMode: currentTab?.displayMode,
+                            openAsSourceTab: true,
                             forcePreview: diffResult?.isTruncatedPreview == true,
                             autoScrollToDiff: false,
                             activateTab: false
@@ -2957,7 +3003,8 @@ final class AppState {
                     if let updated = freshChanges.first(where: { $0.path == file.path }) {
                         await openWorkingDiff(
                             for: updated,
-                            preferredMode: currentTab?.kind == .sourceFile ? .sourceOnly : nil,
+                            preferredMode: currentTab?.displayMode,
+                            openAsSourceTab: currentTab?.kind == .sourceFile,
                             forcePreview: diffResult?.isTruncatedPreview == true,
                             autoScrollToDiff: false,
                             activateTab: false
@@ -2966,7 +3013,8 @@ final class AppState {
                         if await runner.workingFileExists(in: repoPath, relativePath: file.path) {
                             await openWorkingDiff(
                                 for: FileChange(path: file.path, status: .modified, isChecked: false),
-                                preferredMode: .sourceOnly,
+                                preferredMode: currentTab?.displayMode,
+                                openAsSourceTab: true,
                                 forcePreview: diffResult?.isTruncatedPreview == true,
                                 autoScrollToDiff: false,
                                 activateTab: false
@@ -3238,6 +3286,7 @@ final class AppState {
         guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
             sessionFilterMatches = []
             lastSessionScanSignature = nil
+            lastSessionScanAt = nil
             return
         }
 
@@ -3245,6 +3294,7 @@ final class AppState {
         guard !dirtyPaths.isEmpty else {
             sessionFilterMatches = []
             lastSessionScanSignature = nil
+            lastSessionScanAt = nil
             return
         }
 
@@ -3253,7 +3303,10 @@ final class AppState {
             headHash: lastKnownHeadHash ?? "",
             dirtyPaths: dirtyPaths
         )
-        if lastSessionScanSignature == signature && !sessionFilterMatches.isEmpty {
+        if lastSessionScanSignature == signature,
+           !sessionFilterMatches.isEmpty,
+           let lastScan = lastSessionScanAt,
+           Date().timeIntervalSince(lastScan) < Self.backgroundSessionScanCooldownSeconds {
             return
         }
 
@@ -3271,6 +3324,7 @@ final class AppState {
         guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
             sessionFilterMatches = []
             lastSessionScanSignature = nil
+            lastSessionScanAt = nil
             isScanningSessionFilter = false
             return
         }
@@ -3280,6 +3334,7 @@ final class AppState {
         guard !dirtyPaths.isEmpty else {
             sessionFilterMatches = []
             lastSessionScanSignature = nil
+            lastSessionScanAt = nil
             isScanningSessionFilter = false
             return
         }
@@ -3314,6 +3369,7 @@ final class AppState {
                 headHash: headHashSnapshot,
                 dirtyPaths: dirtyPaths
             )
+            self.lastSessionScanAt = Date()
             self.isScanningSessionFilter = false
             self.sessionFilterScanTask = nil
         }
@@ -3343,6 +3399,26 @@ final class AppState {
         } else {
             statusBanner = "已按会话「\(match.session.title)」勾选 \(checkedCount) 个文件"
         }
+    }
+
+    func applyUnattributedFilesFilter() {
+        let targetPaths = unattributedWorkingPaths
+        let excluded = excludedVersionPaths
+        var checkedCount = 0
+        for idx in workingChanges.indices {
+            let file = workingChanges[idx]
+            if isPureUnversioned(file, excluded: excluded) {
+                workingChanges[idx].isChecked = false
+            } else {
+                let shouldCheck = targetPaths.contains(file.path)
+                workingChanges[idx].isChecked = shouldCheck
+                if shouldCheck {
+                    checkedCount += 1
+                }
+            }
+        }
+        activeSessionFilterTitle = nil
+        statusBanner = "已勾选 \(checkedCount) 个未归属文件"
     }
 
     /// Sequentially generates commit messages and commits uncommitted files grouped by each matched session
@@ -3376,7 +3452,7 @@ final class AppState {
             return lhs.id < rhs.id
         }
         guard !queue.isEmpty else {
-            statusBanner = "未检测到关联的活跃 Session"
+            statusBanner = "未检测到关联的 Session"
             return 0
         }
 
@@ -3441,6 +3517,7 @@ final class AppState {
                 statusBanner = nil
                 reportError(error, title: "按 Session 依次提交中断（已完成 \(committedCount)/\(total)）")
                 lastSessionScanSignature = nil
+                lastSessionScanAt = nil
                 await scanSessionsForWorkingChanges(showLoadingIndicator: false)
                 return committedCount
             }
@@ -3474,6 +3551,7 @@ final class AppState {
                 statusBanner = nil
                 reportError(error, title: "按 Session 依次提交失败（已完成 \(committedCount)/\(total)）")
                 lastSessionScanSignature = nil
+                lastSessionScanAt = nil
                 await scanSessionsForWorkingChanges(showLoadingIndicator: false)
                 return committedCount
             }
@@ -3483,6 +3561,7 @@ final class AppState {
 
         activeSessionFilterTitle = nil
         lastSessionScanSignature = nil
+        lastSessionScanAt = nil
         await scanSessionsForWorkingChanges(showLoadingIndicator: false)
 
         if committedCount > 0 {
@@ -3541,6 +3620,17 @@ final class AppState {
                     statusBanner = targetFiles.count == 1
                         ? "已将 \(targetFiles[0].fileName) 移至「不进行版本管理的文件」"
                         : "已将 \(targetFiles.count) 个文件移至「不进行版本管理的文件」"
+                    if case let .workingFile(activeFile) = diffTarget,
+                       seen.contains(activeFile.path),
+                       !hasUnsavedDiffEdits {
+                        await openWorkingDiff(
+                            for: activeFile,
+                            preferredMode: nil,
+                            openAsSourceTab: activeWorkspaceTab?.kind == .sourceFile,
+                            autoScrollToDiff: false,
+                            activateTab: false
+                        )
+                    }
                 } else {
                     let addedPaths = targetFiles.filter { $0.status == .added }.map(\.path)
                     let trackedInHeadPaths = targetFiles.filter {
@@ -3588,6 +3678,17 @@ final class AppState {
                     statusBanner = targetFiles.count == 1
                         ? "已将 \(targetFiles[0].fileName) 移至「未进行版本管理的文件」"
                         : "已将 \(targetFiles.count) 个文件移至「未进行版本管理的文件」"
+                    if case let .workingFile(activeFile) = diffTarget,
+                       seen.contains(activeFile.path),
+                       !hasUnsavedDiffEdits {
+                        await openWorkingDiff(
+                            for: activeFile,
+                            preferredMode: nil,
+                            openAsSourceTab: activeWorkspaceTab?.kind == .sourceFile,
+                            autoScrollToDiff: false,
+                            activateTab: false
+                        )
+                    }
                 } else {
                     if var excluded = excludedVersionPathsByRepoID[repoID] {
                         for file in targetFiles {
@@ -3681,13 +3782,43 @@ final class AppState {
         agentAvailability = detected
 
         if autoSelectIfUnset && !AgentConfig.hasSavedPreset() {
-            let priority: [AgentPreset] = [.claudeCode, .antigravity, .codex, .gemini]
+            let priority = AgentPreset.detectableCases
             if let first = priority.first(where: { detected[$0]?.isInstalled == true }) {
                 var updated = agentConfig
                 updated.preset = first
                 agentConfig = updated
                 updated.save()
             }
+        }
+    }
+
+    func refreshAgentModels(for preset: AgentPreset, force: Bool = false) async {
+        guard preset.supportsLiveModelDiscovery else {
+            agentModelsByPreset[preset] = preset.staticSuggestedModels
+            agentModelLoadErrors.removeValue(forKey: preset)
+            return
+        }
+        if !force, let cached = agentModelsByPreset[preset], !cached.isEmpty {
+            return
+        }
+        if loadingAgentModelsPresets.contains(preset) {
+            return
+        }
+
+        loadingAgentModelsPresets.insert(preset)
+        agentModelLoadErrors.removeValue(forKey: preset)
+        defer { loadingAgentModelsPresets.remove(preset) }
+
+        do {
+            let models = try await AgentBridge.fetchAvailableModels(for: preset)
+            agentModelsByPreset[preset] = models
+        } catch is CancellationError {
+            return
+        } catch let error as AgentBridgeError {
+            if case .cancelled = error { return }
+            agentModelLoadErrors[preset] = error.localizedDescription
+        } catch {
+            agentModelLoadErrors[preset] = error.localizedDescription
         }
     }
 
@@ -4281,7 +4412,8 @@ final class AppState {
                 Task { [weak self] in
                     await self?.openWorkingDiff(
                         for: file,
-                        preferredMode: tab.kind == .sourceFile ? .sourceOnly : tab.displayMode,
+                        preferredMode: tab.displayMode,
+                        openAsSourceTab: tab.kind == .sourceFile,
                         autoScrollToDiff: tab.kind == .diffPreview
                     )
                 }
@@ -4311,10 +4443,11 @@ final class AppState {
             return
         }
 
+        let mode: DiffDisplayMode = isMarkdownFile(file.path) ? .rendered : .sourceOnly
         workspaceTabs[idx].kind = .sourceFile
-        workspaceTabs[idx].displayMode = .sourceOnly
+        workspaceTabs[idx].displayMode = mode
         if activeWorkspaceTabID == id {
-            diffDisplayMode = .sourceOnly
+            diffDisplayMode = mode
         }
     }
 
@@ -4393,10 +4526,20 @@ final class AppState {
     private func resolvedDisplayMode(
         for file: FileChange,
         isCommitFile: Bool,
+        isUnversioned: Bool = false,
         explicitMode: DiffDisplayMode? = nil
     ) -> DiffDisplayMode {
+        if isUnversioned && !isCommitFile {
+            if let explicitMode {
+                return (explicitMode == .rendered && isMarkdownFile(file.path)) ? .rendered : .sourceOnly
+            }
+            return isMarkdownFile(file.path) ? .rendered : .sourceOnly
+        }
         if let explicitMode {
             return (file.status == .deleted && explicitMode == .sourceOnly) ? .unified : explicitMode
+        }
+        if isMarkdownFile(file.path) {
+            return .rendered
         }
         let baseMode: DiffDisplayMode = (isCommitFile && preferredDiffDisplayMode == .sourceOnly)
             ? .sideBySide
@@ -4432,13 +4575,19 @@ final class AppState {
             agentSessionStore.cancelAndReleaseCache()
         }
 
+        let isUnversioned = isUnversionedWorkingFile(file)
         let isSourceTabRequest = (openAsSourceTab ?? (preferredMode == .sourceOnly)) && file.status != .deleted
-        let initialMode = resolvedDisplayMode(for: file, isCommitFile: false, explicitMode: preferredMode)
+        let initialMode = resolvedDisplayMode(
+            for: file,
+            isCommitFile: false,
+            isUnversioned: isUnversioned,
+            explicitMode: preferredMode
+        )
         let target: DiffTarget = .workingFile(file)
         let tabID: UUID
 
         if isSourceTabRequest {
-            let sourceMode: DiffDisplayMode = (preferredMode == .rendered) ? .rendered : .sourceOnly
+            let sourceMode: DiffDisplayMode = (preferredMode == .rendered || (preferredMode == nil && isMarkdownFile(file.path))) ? .rendered : .sourceOnly
             if let existingIdx = workspaceTabs.firstIndex(where: {
                 $0.kind == .sourceFile && $0.target.filePath == file.path
             }) {
@@ -4510,11 +4659,12 @@ final class AppState {
                     at: repoPath,
                     filePath: file.path,
                     status: file.status,
-                    forcePreview: forcePreview
+                    forcePreview: forcePreview,
+                    suppressDiff: isUnversioned
                 )
                 guard !Task.isCancelled, self.activeRepoID == repoID else { return }
                 var finalMode = initialMode
-                if preferredMode == nil && finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
+                if !isUnversioned && preferredMode == nil && finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
                     finalMode = .unified
                 }
                 if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
@@ -4528,7 +4678,7 @@ final class AppState {
                     self.editedRightContent = parsed.rightContent
                     self.hasUnsavedDiffEdits = false
                     self.diffDisplayMode = finalMode
-                    if autoScrollToDiff && finalMode != .sourceOnly,
+                    if autoScrollToDiff && !isUnversioned && finalMode != .sourceOnly && finalMode != .rendered,
                        let location = parsed.firstDiffLocation {
                         self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
                     }
@@ -4621,7 +4771,7 @@ final class AppState {
         agentSessionStore.cancelAndReleaseCache()
 
         let target: DiffTarget = .commitFile(commitHash: commitHash, file: file)
-        let initialMode = resolvedDisplayMode(for: file, isCommitFile: true)
+        let initialMode = resolvedDisplayMode(for: file, isCommitFile: true, isUnversioned: false)
         let tabID: UUID
 
         if let previewIdx = workspaceTabs.firstIndex(where: { $0.kind == .diffPreview }) {
@@ -4668,7 +4818,8 @@ final class AppState {
                     self.editedRightContent = parsed.rightContent
                     self.hasUnsavedDiffEdits = false
                     self.diffDisplayMode = finalMode
-                    if autoScrollToDiff, let location = parsed.firstDiffLocation {
+                    if autoScrollToDiff && finalMode != .sourceOnly && finalMode != .rendered,
+                       let location = parsed.firstDiffLocation {
                         self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
                     }
                 }
@@ -4685,9 +4836,11 @@ final class AppState {
         guard let target = diffTarget else { return }
         switch target {
         case let .workingFile(file):
+            let isSourceTab = activeWorkspaceTab?.kind == .sourceFile
             await openWorkingDiff(
                 for: file,
-                preferredMode: activeWorkspaceTab?.kind == .sourceFile ? .sourceOnly : nil,
+                preferredMode: isSourceTab ? diffDisplayMode : nil,
+                openAsSourceTab: isSourceTab,
                 forcePreview: true
             )
         case let .commitFile(commitHash, file):

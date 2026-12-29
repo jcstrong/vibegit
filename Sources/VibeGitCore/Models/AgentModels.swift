@@ -115,13 +115,38 @@ public enum AgentThinkingEffort: String, CaseIterable, Identifiable, Codable, Se
     }
 }
 
+public struct AgentModelOption: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+
+    public init(id: String, displayName: String? = nil) {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = trimmedID
+        if let displayName {
+            let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.displayName = trimmedName.isEmpty ? trimmedID : trimmedName
+        } else {
+            self.displayName = trimmedID
+        }
+    }
+
+    public var pickerLabel: String {
+        displayName == id ? id : "\(displayName) (\(id))"
+    }
+}
+
 public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case none = "none"
     case claudeCode = "claudeCode"
     case antigravity = "antigravity"
+    case opencode = "opencode"
     case codex = "codex"
     case gemini = "gemini"
     case custom = "custom"
+
+    public static let detectableCases: [AgentPreset] = [
+        .claudeCode, .antigravity, .opencode, .codex, .gemini
+    ]
 
     public var id: String { rawValue }
 
@@ -130,6 +155,7 @@ public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         case .none: return "未配置（仅复制 Prompt）"
         case .claudeCode: return "Claude Code"
         case .antigravity: return "Antigravity CLI (agy)"
+        case .opencode: return "OpenCode"
         case .codex: return "Codex CLI"
         case .gemini: return "Gemini CLI"
         case .custom: return "自定义命令"
@@ -140,6 +166,7 @@ public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .claudeCode: return "claude"
         case .antigravity: return "agy"
+        case .opencode: return "opencode"
         case .codex: return "codex"
         case .gemini: return "gemini"
         case .none, .custom: return nil
@@ -149,17 +176,51 @@ public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     public var defaultUtilityModel: String {
         switch self {
         case .claudeCode: return "haiku"
-        case .antigravity: return "gemini-4-carbon-low"
+        case .antigravity: return ""
+        case .opencode: return ""
         case .codex: return "gpt-5.1-codex-mini"
         case .gemini: return "gemini-2.5-flash"
         case .none, .custom: return ""
         }
     }
 
+    public var supportsLiveModelDiscovery: Bool {
+        switch self {
+        case .antigravity, .opencode:
+            return true
+        case .none, .claudeCode, .codex, .gemini, .custom:
+            return false
+        }
+    }
+
+    public var staticSuggestedModels: [AgentModelOption] {
+        switch self {
+        case .claudeCode:
+            return [
+                AgentModelOption(id: "haiku", displayName: "Haiku"),
+                AgentModelOption(id: "sonnet", displayName: "Sonnet"),
+                AgentModelOption(id: "opus", displayName: "Opus")
+            ]
+        case .codex:
+            return [
+                AgentModelOption(id: "gpt-5.1-codex-mini", displayName: "GPT-5.1 Codex Mini"),
+                AgentModelOption(id: "gpt-5.1-codex", displayName: "GPT-5.1 Codex")
+            ]
+        case .gemini:
+            return [
+                AgentModelOption(id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash"),
+                AgentModelOption(id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro")
+            ]
+        case .none, .antigravity, .opencode, .custom:
+            return []
+        }
+    }
+
     public var headlessPreview: String? {
         switch self {
         case .claudeCode: return "claude -p --output-format text --no-session-persistence"
-        case .antigravity: return "agy -p --output-format text --disable-slash-commands"
+        case .antigravity: return "agy --output-format text --disable-slash-commands -p=\"$(cat)\""
+        case .opencode: return "opencode run --archived"
         case .codex: return "codex exec -"
         case .gemini: return "gemini -p"
         case .none, .custom: return nil
@@ -170,6 +231,7 @@ public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .claudeCode: return "claude \"$PROMPT\""
         case .antigravity: return "agy -i \"$PROMPT\""
+        case .opencode: return "opencode --prompt \"$PROMPT\""
         case .codex: return "codex \"$PROMPT\""
         case .gemini: return "gemini -i \"$PROMPT\""
         case .none, .custom: return nil
@@ -243,7 +305,7 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         switch preset {
         case .none:
             return false
-        case .claudeCode, .antigravity, .codex, .gemini:
+        case .claudeCode, .antigravity, .opencode, .codex, .gemini:
             return true
         case .custom:
             return !customHeadlessCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -254,7 +316,7 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         switch preset {
         case .none:
             return false
-        case .claudeCode, .antigravity, .codex, .gemini:
+        case .claudeCode, .antigravity, .opencode, .codex, .gemini:
             return true
         case .custom:
             return !customInteractiveCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

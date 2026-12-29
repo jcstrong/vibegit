@@ -39,6 +39,11 @@ struct VibeGitApp: App {
         .commands {
             VibeGitCommands(coordinator: coordinator)
         }
+
+        WindowGroup("VibeGit 编辑器", id: AppCoordinator.detachedEditorWindowID) {
+            DetachedEditorWindowView(coordinator: coordinator, appDelegate: appDelegate)
+        }
+        .defaultSize(width: 960, height: 700)
     }
 }
 
@@ -81,6 +86,9 @@ private struct WorkspaceWindowView: View {
             coordinator.registerOpenWindowAction {
                 openWindow(id: AppCoordinator.workspaceWindowID)
             }
+            coordinator.registerOpenDetachedEditorWindowAction {
+                openWindow(id: AppCoordinator.detachedEditorWindowID)
+            }
             let coord = coordinator
             appDelegate.onWillTerminate = {
                 MainActor.assumeIsolated {
@@ -99,19 +107,169 @@ private struct WorkspaceWindowView: View {
     }
 }
 
+private struct DetachedEditorWindowView: View {
+    let coordinator: AppCoordinator
+    let appDelegate: AppDelegate
+
+    @Environment(\.openWindow) private var openWindow
+    @State private var appState: AppState?
+    @State private var initialScreenPoint: NSPoint?
+    @State private var toastDismissTask: Task<Void, Never>?
+
+    private var windowTitle: String {
+        guard let appState else { return "VibeGit 编辑器" }
+        let unsavedPrefix = appState.hasUnsavedDiffEdits ? "● " : ""
+        let tabName = appState.activeWorkspaceTab?.fileName ?? appState.diffTarget.map { ($0.filePath as NSString).lastPathComponent } ?? "编辑器"
+        let repoName = appState.activeRepo?.name ?? "VibeGit"
+        return "\(unsavedPrefix)\(tabName) — \(repoName)"
+    }
+
+    var body: some View {
+        Group {
+            if let appState {
+                @Bindable var state = appState
+
+                ZStack {
+                    XcodeTheme.canvasBackground
+                        .ignoresSafeArea()
+
+                    DiffWorkspaceView()
+                        .environment(appState)
+                        .environment(coordinator)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if let banner = appState.statusBanner, !banner.isEmpty {
+                        VStack {
+                            Spacer()
+                            StatusToastView(
+                                message: banner,
+                                actionTitle: nil,
+                                onAction: {},
+                                onDismiss: {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        appState.statusBanner = nil
+                                    }
+                                }
+                            )
+                            .padding(.bottom, 18)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        .allowsHitTesting(true)
+                        .zIndex(90)
+                    }
+                }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.statusBanner)
+                .onChange(of: appState.statusBanner) { _, newValue in
+                    scheduleToastAutoDismiss(for: newValue, on: appState)
+                }
+                .focusedSceneValue(\.activeAppState, appState)
+                .navigationTitle(windowTitle)
+                .background(
+                    WindowLifecycleBridge(
+                        appState: appState,
+                        coordinator: coordinator,
+                        windowTitle: windowTitle,
+                        initialScreenPoint: initialScreenPoint
+                    )
+                )
+                .alert("当前文件有未保存的修改", isPresented: $state.showUnsavedChangesAlert) {
+                    Button("保存并继续") {
+                        Task { await appState.confirmSaveAndProceed() }
+                    }
+                    Button("放弃修改", role: .destructive) {
+                        Task { await appState.confirmDiscardAndProceed() }
+                    }
+                    Button("取消", role: .cancel) {
+                        appState.cancelPendingNavigation()
+                    }
+                } message: {
+                    Text("切换前是否保存右侧编辑器中对「\(appState.diffTarget?.filePath ?? "")」的修改？")
+                }
+                .alert(
+                    "无法打开文件",
+                    isPresented: Binding(
+                        get: { appState.missingFileAlertMessage != nil },
+                        set: { if !$0 { appState.missingFileAlertMessage = nil } }
+                    )
+                ) {
+                    Button("知道了", role: .cancel) {
+                        appState.missingFileAlertMessage = nil
+                    }
+                } message: {
+                    Text(appState.missingFileAlertMessage ?? "")
+                }
+            } else {
+                XcodeTheme.canvasBackground
+                    .ignoresSafeArea()
+            }
+        }
+        .frame(minWidth: 560, minHeight: 400)
+        .onAppear {
+            coordinator.registerOpenWindowAction {
+                openWindow(id: AppCoordinator.workspaceWindowID)
+            }
+            coordinator.registerOpenDetachedEditorWindowAction {
+                openWindow(id: AppCoordinator.detachedEditorWindowID)
+            }
+            let coord = coordinator
+            appDelegate.onWillTerminate = {
+                MainActor.assumeIsolated {
+                    coord.handleApplicationWillTerminate()
+                }
+            }
+            if appState == nil {
+                let created = coordinator.createDetachedEditorWindowState()
+                appState = created.state
+                initialScreenPoint = created.initialScreenPoint
+            }
+        }
+        .onDisappear {
+            toastDismissTask?.cancel()
+            if let appState {
+                coordinator.handleWindowDidClose(appState)
+            }
+        }
+    }
+
+    private func scheduleToastAutoDismiss(for message: String?, on appState: AppState) {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        guard let message, !message.isEmpty else { return }
+        if message.contains("正在") || message.hasSuffix("...") {
+            return
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            if appState.statusBanner == message {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    appState.statusBanner = nil
+                }
+            }
+        }
+    }
+}
+
 private struct WindowLifecycleBridge: NSViewRepresentable {
     let appState: AppState
     let coordinator: AppCoordinator
     let windowTitle: String
+    var initialScreenPoint: NSPoint? = nil
 
     func makeNSView(context: Context) -> WindowLifecycleNSView {
-        WindowLifecycleNSView(appState: appState, coordinator: coordinator, windowTitle: windowTitle)
+        WindowLifecycleNSView(
+            appState: appState,
+            coordinator: coordinator,
+            windowTitle: windowTitle,
+            initialScreenPoint: initialScreenPoint
+        )
     }
 
     func updateNSView(_ nsView: WindowLifecycleNSView, context: Context) {
         nsView.appState = appState
         nsView.coordinator = coordinator
         nsView.windowTitle = windowTitle
+        nsView.initialScreenPoint = initialScreenPoint
         nsView.syncWindowTitle()
     }
 
@@ -119,13 +277,21 @@ private struct WindowLifecycleBridge: NSViewRepresentable {
         weak var appState: AppState?
         weak var coordinator: AppCoordinator?
         var windowTitle: String
+        var initialScreenPoint: NSPoint?
+        private var hasAppliedInitialPosition = false
         private weak var observedWindow: NSWindow?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
-        init(appState: AppState, coordinator: AppCoordinator, windowTitle: String) {
+        init(
+            appState: AppState,
+            coordinator: AppCoordinator,
+            windowTitle: String,
+            initialScreenPoint: NSPoint? = nil
+        ) {
             self.appState = appState
             self.coordinator = coordinator
             self.windowTitle = windowTitle
+            self.initialScreenPoint = initialScreenPoint
             super.init(frame: .zero)
         }
 
@@ -151,6 +317,10 @@ private struct WindowLifecycleBridge: NSViewRepresentable {
                 window?.performClose(nil)
             }
             syncWindowTitle()
+            if !hasAppliedInitialPosition, let initialScreenPoint {
+                WorkspaceTabDragController.positionWindow(window, near: initialScreenPoint)
+                hasAppliedInitialPosition = true
+            }
 
             if window.isKeyWindow || window.isMainWindow, let appState {
                 coordinator?.markWindowActive(appState)
@@ -269,6 +439,7 @@ private struct VibeGitCommands: Commands {
             shortcutMenuButton(.cycleDiffMode, shortcuts: shortcuts)
             shortcutMenuButton(.openExternalEditor, shortcuts: shortcuts)
             shortcutMenuButton(.revealInFinder, shortcuts: shortcuts)
+            shortcutMenuButton(.copyAbsolutePath, shortcuts: shortcuts)
         }
 
         CommandMenu("运行") {

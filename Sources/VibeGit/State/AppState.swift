@@ -72,6 +72,14 @@ struct WorkspaceTab: Identifiable, Equatable {
     }
 }
 
+struct DetachedEditorSeed {
+    let repo: RepoItem
+    let tab: WorkspaceTab
+    let excludedVersionPathsByRepoID: [String: Set<String>]
+    let sourceWindowID: UUID
+    let initialScreenPoint: NSPoint?
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -89,10 +97,13 @@ final class AppState {
     ) async throws -> String
 
     let windowID: UUID = UUID()
+    let isDetachedEditorWindow: Bool
     weak var hostWindow: NSWindow?
+    weak var tabBarAnchorView: NSView?
     var onNewWindowRequested: (() -> Void)?
     var onOpenRepoInNewWindowRequested: ((String) -> Void)?
     var onCloseWindowRequested: (() -> Void)?
+    var onDetachedFileSaved: ((AppState, String) -> Void)?
     var onRepoListDidChange: ((AppState) -> Void)?
     var onSharedPreferencesDidChange: ((AppState) -> Void)?
     var onRunConfigurationsDidChange: ((AppState, String) -> Void)?
@@ -102,6 +113,9 @@ final class AppState {
     private let agentBridge = AgentBridge()
     private let commitMessageGenerateHandler: CommitMessageGenerationHandler
     private let errorAnalysisHandler: ErrorAnalysisHandler
+    private let customCommitMessageGenerateHandler: CommitMessageGenerationHandler?
+    private let customErrorAnalysisHandler: ErrorAnalysisHandler?
+    let cliActivityStore: CLIActivityStore
     private let runConfigStore: RunConfigurationStore
     private let fileWatcher = FileWatcherService()
     private let repoDefaults: UserDefaults
@@ -127,6 +141,9 @@ final class AppState {
     var showSSHConnectSheet: Bool = false
     var showCommandPalette: Bool = false
     var showBranchPopover: Bool = false
+    var showCLIActivityPopover: Bool = false
+    var selectedCLIActivityRecord: CLIActivityRecord? = nil
+    var selectedGitTaskSession: AgentSessionItem? = nil
     var showBottomPanel: Bool = true
     var activeBottomPanel: BottomPanelMode = .gitLog
     var showPerfMetrics: Bool = false
@@ -243,6 +260,8 @@ final class AppState {
     var activeSessionFilterTitle: String? = nil
     private var sessionFilterScanTask: Task<Void, Never>?
     private var sessionFilterBackgroundTask: Task<Void, Never>?
+    private var inFlightSessionScanSignature: SessionScanSignature?
+    private var sessionFilterScanGeneration: Int = 0
     private var lastSessionScanSignature: SessionScanSignature?
     private var lastSessionScanAt: Date?
     static let backgroundSessionScanCooldownSeconds: TimeInterval = 2.0
@@ -393,6 +412,7 @@ final class AppState {
     init(
         runConfigStore: RunConfigurationStore = RunConfigurationStore(),
         shortcutManager: ShortcutManager = ShortcutManager(),
+        cliActivityStore: CLIActivityStore? = nil,
         repoDefaults: UserDefaults = .standard,
         autoLoadSavedRepos: Bool = true,
         enableIPCServer: Bool? = nil,
@@ -401,8 +421,14 @@ final class AppState {
         preferredInitialRepoID: String? = nil,
         ipcSocketPathProvider: (@Sendable () -> String?)? = nil,
         commitMessageGenerateHandler: CommitMessageGenerationHandler? = nil,
-        errorAnalysisHandler: ErrorAnalysisHandler? = nil
+        errorAnalysisHandler: ErrorAnalysisHandler? = nil,
+        isDetachedEditorWindow: Bool = false,
+        initialDetachedSeed: DetachedEditorSeed? = nil
     ) {
+        self.isDetachedEditorWindow = isDetachedEditorWindow
+        self.cliActivityStore = cliActivityStore ?? CLIActivityStore(storageURL: nil)
+        self.customCommitMessageGenerateHandler = commitMessageGenerateHandler
+        self.customErrorAnalysisHandler = errorAnalysisHandler
         self.repoDefaults = repoDefaults
         self.preferredInitialRepoID = preferredInitialRepoID
         self.ipcSocketPathProvider = ipcSocketPathProvider
@@ -498,6 +524,37 @@ final class AppState {
                (self.activeSidebarTab == .agentSessions || self.showTerminalOverlay) {
                 self.refreshAgentSessions(force: true)
             }
+        }
+        if isDetachedEditorWindow {
+            if let saved = UserDefaults.standard.object(forKey: markdownAllowRemoteImagesDefaultsKey) as? Bool {
+                markdownAllowRemoteImages = saved
+            }
+            if let seed = initialDetachedSeed {
+                self.repos = [seed.repo]
+                self.activeRepoID = seed.repo.id
+                self.excludedVersionPathsByRepoID = seed.excludedVersionPathsByRepoID
+                self.workspaceTabs = [seed.tab]
+                self.applyActiveTabState(seed.tab, activateFileView: true)
+                let initialTab = seed.tab
+                Task { [weak self] in
+                    guard let self else { return }
+                    self.startWatchingActiveRepo()
+                    if initialTab.diffResult == nil {
+                        switch initialTab.target {
+                        case let .workingFile(file):
+                            await self.openWorkingDiff(
+                                for: file,
+                                preferredMode: initialTab.displayMode,
+                                openAsSourceTab: initialTab.kind == .sourceFile,
+                                autoScrollToDiff: initialTab.kind == .diffPreview
+                            )
+                        case let .commitFile(commitHash, file):
+                            await self.openCommitDiff(commitHash: commitHash, file: file, autoScrollToDiff: true)
+                        }
+                    }
+                }
+            }
+            return
         }
         if showPerfMetrics {
             startMemoryMonitor()
@@ -1373,6 +1430,29 @@ final class AppState {
         revealInFinder(relativePath: target.filePath)
     }
 
+    var currentSelectedOrOpenedFilePath: String? {
+        diffTarget?.filePath ?? activeWorkspaceTab?.target.filePath
+    }
+
+    func absolutePath(for relativePath: String) -> String? {
+        guard let repo = activeRepo else { return nil }
+        if repo.isRemote {
+            return repo.location.appendingRelativePath(relativePath)
+        }
+        return URL(fileURLWithPath: repo.path).appendingPathComponent(relativePath).path
+    }
+
+    func copyAbsolutePath(relativePath: String) {
+        guard let fullPath = absolutePath(for: relativePath) else { return }
+        copyTextToPasteboard(fullPath)
+        statusBanner = "已复制绝对路径：\(fullPath)"
+    }
+
+    func copyCurrentFileAbsolutePath() {
+        guard let relativePath = currentSelectedOrOpenedFilePath else { return }
+        copyAbsolutePath(relativePath: relativePath)
+    }
+
     func discardCurrentWorkingFile() {
         guard case let .workingFile(file) = diffTarget else { return }
         requestDiscardFile(file)
@@ -1418,6 +1498,8 @@ final class AppState {
             return !workingChanges.isEmpty
         case .cycleDiffMode, .openExternalEditor, .revealInFinder:
             return diffTarget != nil
+        case .copyAbsolutePath:
+            return activeRepo != nil && currentSelectedOrOpenedFilePath != nil
         case .closeActivePanel:
             return canCloseActivePanel
         case .runSelected, .editRunConfigurations:
@@ -1484,6 +1566,8 @@ final class AppState {
             openCurrentDiffInExternalEditor()
         case .revealInFinder:
             revealCurrentDiffInFinder()
+        case .copyAbsolutePath:
+            copyCurrentFileAbsolutePath()
         case .newWindow:
             onNewWindowRequested?()
         case .closeWindow:
@@ -2681,6 +2765,9 @@ final class AppState {
             path: repo.path,
             onChange: { [weak self] scope in
                 guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
+                if self.isDetachedEditorWindow {
+                    return
+                }
                 Task { @MainActor in
                     switch scope {
                     case .workingTreeOnly:
@@ -2733,6 +2820,8 @@ final class AppState {
         sessionFilterScanTask = nil
         sessionFilterBackgroundTask?.cancel()
         sessionFilterBackgroundTask = nil
+        inFlightSessionScanSignature = nil
+        sessionFilterScanGeneration += 1
         sessionFilterMatches = []
         isScanningSessionFilter = false
         isBatchCommittingBySession = false
@@ -2795,6 +2884,7 @@ final class AppState {
     // MARK: - Refresh Active Repository
 
     func refreshActiveRepoOnActivate() {
+        guard !isDetachedEditorWindow else { return }
         guard let repo = activeRepo, !isLoading else { return }
         let now = Date()
         guard now.timeIntervalSince(lastAutoRefreshTime) >= 0.5 else { return }
@@ -3319,10 +3409,11 @@ final class AppState {
     }
 
     func scanSessionsForWorkingChanges(showLoadingIndicator: Bool = true) async {
-        sessionFilterScanTask?.cancel()
-        sessionFilterScanTask = nil
-
         guard let repo = activeRepo, repo.isGitRepo, !repo.isRemote else {
+            sessionFilterScanTask?.cancel()
+            sessionFilterScanTask = nil
+            inFlightSessionScanSignature = nil
+            sessionFilterScanGeneration += 1
             sessionFilterMatches = []
             lastSessionScanSignature = nil
             lastSessionScanAt = nil
@@ -3333,6 +3424,10 @@ final class AppState {
         let committable = committableWorkingChanges
         let dirtyPaths = Set(committable.map(\.path))
         guard !dirtyPaths.isEmpty else {
+            sessionFilterScanTask?.cancel()
+            sessionFilterScanTask = nil
+            inFlightSessionScanSignature = nil
+            sessionFilterScanGeneration += 1
             sessionFilterMatches = []
             lastSessionScanSignature = nil
             lastSessionScanAt = nil
@@ -3340,15 +3435,35 @@ final class AppState {
             return
         }
 
-        let trackedDirtyPaths = Set(committable.filter { $0.status != .untracked }.map(\.path))
         let repoID = repo.id
         let repoPath = repo.path
         let headHashSnapshot = lastKnownHeadHash ?? ""
+        let signature = SessionScanSignature(
+            repoID: repoID,
+            headHash: headHashSnapshot,
+            dirtyPaths: dirtyPaths
+        )
+
+        if let existingTask = sessionFilterScanTask,
+           inFlightSessionScanSignature == signature,
+           !existingTask.isCancelled {
+            if showLoadingIndicator || sessionFilterMatches.isEmpty {
+                isScanningSessionFilter = true
+            }
+            await existingTask.value
+            return
+        }
+
+        sessionFilterScanTask?.cancel()
+        sessionFilterScanTask = nil
+        sessionFilterScanGeneration += 1
+        let gen = sessionFilterScanGeneration
+        inFlightSessionScanSignature = signature
+
+        let trackedDirtyPaths = Set(committable.filter { $0.status != .untracked }.map(\.path))
         let runner = gitRunner(for: repo)
         let store = agentSessionStore
-        if showLoadingIndicator {
-            isScanningSessionFilter = true
-        }
+        isScanningSessionFilter = showLoadingIndicator || sessionFilterMatches.isEmpty
 
         let task = Task { [weak self] in
             let sinceByRelativePath = await runner.lastCommitDates(
@@ -3356,23 +3471,77 @@ final class AppState {
                 forTrackedPaths: trackedDirtyPaths
             )
             guard !Task.isCancelled else { return }
-            let matches = await store.scanMatchingSessions(
+            let result = await store.scanMatchingSessionsDetailed(
                 directory: repoPath,
                 dirtyRelativePaths: dirtyPaths,
                 since: nil,
                 sinceByRelativePath: sinceByRelativePath
             )
             guard !Task.isCancelled else { return }
-            guard let self, self.activeRepoID == repoID else { return }
-            self.sessionFilterMatches = matches
-            self.lastSessionScanSignature = SessionScanSignature(
-                repoID: repoID,
-                headHash: headHashSnapshot,
-                dirtyPaths: dirtyPaths
-            )
-            self.lastSessionScanAt = Date()
+            guard let self,
+                  self.activeRepoID == repoID,
+                  self.sessionFilterScanGeneration == gen else { return }
+
+            let mergedMatches: [SessionFileMatch]
+            if result.failedProviderIDs.isEmpty {
+                mergedMatches = result.matches
+            } else {
+                var combined = result.matches
+                var existingIDs = Set(combined.map(\.id))
+                for cached in self.sessionFilterMatches {
+                    let belongsToFailedProvider =
+                        result.failedProviderIDs.contains(cached.session.source.rawValue) ||
+                        result.failedProviderIDs.contains(where: { cached.session.id.hasPrefix("\($0):") })
+                    guard belongsToFailedProvider, !existingIDs.contains(cached.id) else {
+                        continue
+                    }
+                    let intersected = cached.matchedPaths.intersection(dirtyPaths)
+                    guard !intersected.isEmpty else { continue }
+                    combined.append(
+                        SessionFileMatch(
+                            session: cached.session,
+                            providerDisplayName: cached.providerDisplayName,
+                            matchedPaths: intersected,
+                            overlappingPaths: []
+                        )
+                    )
+                    existingIDs.insert(cached.id)
+                }
+
+                var pathFrequency: [String: Int] = [:]
+                for match in combined {
+                    for path in match.matchedPaths {
+                        pathFrequency[path, default: 0] += 1
+                    }
+                }
+
+                mergedMatches = combined.map { match in
+                    let overlaps = match.matchedPaths.filter { (pathFrequency[$0] ?? 0) > 1 }
+                    return SessionFileMatch(
+                        session: match.session,
+                        providerDisplayName: match.providerDisplayName,
+                        matchedPaths: match.matchedPaths,
+                        overlappingPaths: overlaps
+                    )
+                }.sorted { lhs, rhs in
+                    if lhs.session.updatedAt != rhs.session.updatedAt {
+                        return lhs.session.updatedAt > rhs.session.updatedAt
+                    }
+                    if lhs.matchedCount != rhs.matchedCount {
+                        return lhs.matchedCount > rhs.matchedCount
+                    }
+                    return lhs.id < rhs.id
+                }
+            }
+
+            self.sessionFilterMatches = mergedMatches
+            if result.failedProviderIDs.isEmpty {
+                self.lastSessionScanSignature = signature
+                self.lastSessionScanAt = Date()
+            }
             self.isScanningSessionFilter = false
             self.sessionFilterScanTask = nil
+            self.inFlightSessionScanSignature = nil
         }
         sessionFilterScanTask = task
         await task.value
@@ -3517,9 +3686,11 @@ final class AppState {
                 guard activeRepoID == repoID else { return committedCount }
                 statusBanner = nil
                 reportError(error, title: "按 Session 依次提交中断（已完成 \(committedCount)/\(total)）")
-                lastSessionScanSignature = nil
-                lastSessionScanAt = nil
-                await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                if committedCount > 0 {
+                    lastSessionScanSignature = nil
+                    lastSessionScanAt = nil
+                    await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                }
                 return committedCount
             }
 
@@ -3551,9 +3722,11 @@ final class AppState {
                 guard activeRepoID == repoID else { return committedCount }
                 statusBanner = nil
                 reportError(error, title: "按 Session 依次提交失败（已完成 \(committedCount)/\(total)）")
-                lastSessionScanSignature = nil
-                lastSessionScanAt = nil
-                await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                if committedCount > 0 {
+                    lastSessionScanSignature = nil
+                    lastSessionScanAt = nil
+                    await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+                }
                 return committedCount
             }
         }
@@ -3810,17 +3983,57 @@ final class AppState {
         agentModelLoadErrors.removeValue(forKey: preset)
         defer { loadingAgentModelsPresets.remove(preset) }
 
-        do {
-            let models = try await AgentBridge.fetchAvailableModels(for: preset)
-            agentModelsByPreset[preset] = models
-        } catch is CancellationError {
-            return
-        } catch let error as AgentBridgeError {
+        let commandPreview: String
+        switch preset {
+        case .antigravity: commandPreview = "agy models"
+        case .opencode: commandPreview = "opencode models"
+        default: commandPreview = preset.executableName ?? preset.title
+        }
+        let activityID = cliActivityStore.beginActivity(
+            kind: .modelDiscovery,
+            mode: .headless,
+            title: "获取可用模型 · \(preset.title)",
+            agentPreset: preset,
+            command: commandPreview,
+            workingDirectory: activeRepo?.path ?? NSHomeDirectory(),
+            repoName: activeRepo?.name
+        )
+
+        let result = await AgentBridge.fetchAvailableModelsDetailed(for: preset)
+        let outcome = result.outcome
+
+        if let error = outcome.error {
+            let status: CLIActivityStatus
+            switch error {
+            case .cancelled: status = .cancelled
+            case .timeout: status = .timedOut
+            default: status = .failed
+            }
+            cliActivityStore.finishActivity(
+                id: activityID,
+                status: status,
+                command: outcome.command,
+                summary: error.localizedDescription,
+                exitCode: outcome.exitCode,
+                stdout: outcome.stdout,
+                stderr: outcome.stderr,
+                errorMessage: error.localizedDescription
+            )
             if case .cancelled = error { return }
             agentModelLoadErrors[preset] = error.localizedDescription
-        } catch {
-            agentModelLoadErrors[preset] = error.localizedDescription
+            return
         }
+
+        cliActivityStore.finishActivity(
+            id: activityID,
+            status: .succeeded,
+            command: outcome.command,
+            summary: "获取到 \(result.models.count) 个模型",
+            exitCode: outcome.exitCode,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr
+        )
+        agentModelsByPreset[preset] = result.models
     }
 
     func cancelAnalyzeError() {
@@ -3877,8 +4090,23 @@ final class AppState {
         isAnalyzingError = true
         errorAnalysisResult = nil
         errorAnalysisFailure = nil
-        let handler = self.errorAnalysisHandler
+        let customHandler = self.customErrorAnalysisHandler
+        let bridge = self.agentBridge
         let workDir = repoPath ?? NSHomeDirectory()
+        let repoName = activeRepo?.name
+        let extraEnv = makeAgentBridgeEnv(for: workDir)
+        let commandPreview = Self.previewHeadlessCommand(for: config)
+        let activityID = cliActivityStore.beginActivity(
+            kind: .errorAnalysis,
+            mode: .headless,
+            title: "报错解释 · \(title)",
+            agentPreset: config.preset,
+            model: config.effectiveUtilityModel,
+            command: commandPreview,
+            workingDirectory: workDir,
+            repoName: repoName,
+            prompt: prompt
+        )
 
         analyzeErrorTask = Task { [weak self] in
             guard let self else { return }
@@ -3886,17 +4114,96 @@ final class AppState {
                 self.isAnalyzingError = false
                 self.analyzeErrorTask = nil
             }
-            do {
-                let analysis = try await handler(prompt, workDir, config)
-                try Task.checkCancellation()
-                guard self.errorInfo?.id == errorID else { return }
-                self.errorAnalysisResult = analysis
-            } catch is CancellationError {
-                // Handled by cancelAnalyzeError() / error reset.
-            } catch {
+            if let customHandler {
+                do {
+                    let analysis = try await customHandler(prompt, workDir, config)
+                    try Task.checkCancellation()
+                    let summary = Self.firstLineSummary(from: analysis)
+                    self.cliActivityStore.finishActivity(
+                        id: activityID,
+                        status: .succeeded,
+                        summary: summary,
+                        exitCode: 0,
+                        stdout: analysis
+                    )
+                    guard self.errorInfo?.id == errorID else { return }
+                    self.errorAnalysisResult = analysis
+                } catch is CancellationError {
+                    self.cliActivityStore.finishActivity(
+                        id: activityID,
+                        status: .cancelled,
+                        summary: "已取消报错分析"
+                    )
+                } catch let error as AgentBridgeError {
+                    let status: CLIActivityStatus
+                    switch error {
+                    case .cancelled: status = .cancelled
+                    case .timeout: status = .timedOut
+                    default: status = .failed
+                    }
+                    self.cliActivityStore.finishActivity(
+                        id: activityID,
+                        status: status,
+                        summary: error.localizedDescription,
+                        errorMessage: error.localizedDescription
+                    )
+                    if case .cancelled = error { return }
+                    guard self.errorInfo?.id == errorID else { return }
+                    self.errorAnalysisFailure = error.localizedDescription
+                } catch {
+                    self.cliActivityStore.finishActivity(
+                        id: activityID,
+                        status: .failed,
+                        summary: error.localizedDescription,
+                        errorMessage: error.localizedDescription
+                    )
+                    guard self.errorInfo?.id == errorID else { return }
+                    self.errorAnalysisFailure = error.localizedDescription
+                }
+                return
+            }
+
+            let outcome = await bridge.runHeadlessDetailed(
+                prompt: prompt,
+                workingDirectory: workDir,
+                config: config,
+                extraEnv: extraEnv
+            )
+            if let error = outcome.error {
+                let status: CLIActivityStatus
+                switch error {
+                case .cancelled: status = .cancelled
+                case .timeout: status = .timedOut
+                default: status = .failed
+                }
+                self.cliActivityStore.finishActivity(
+                    id: activityID,
+                    status: status,
+                    command: outcome.command,
+                    summary: error.localizedDescription,
+                    exitCode: outcome.exitCode,
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                    errorMessage: error.localizedDescription
+                )
+                if case .cancelled = error { return }
                 guard self.errorInfo?.id == errorID else { return }
                 self.errorAnalysisFailure = error.localizedDescription
+                return
             }
+
+            let analysis = outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.cliActivityStore.finishActivity(
+                id: activityID,
+                status: .succeeded,
+                command: outcome.command,
+                summary: Self.firstLineSummary(from: analysis),
+                exitCode: outcome.exitCode,
+                stdout: outcome.stdout,
+                stderr: outcome.stderr
+            )
+            guard !Task.isCancelled, self.errorInfo?.id == errorID else { return }
+            self.errorAnalysisResult = analysis
         }
     }
 
@@ -3919,11 +4226,13 @@ final class AppState {
         clearError()
         statusBanner = statusText
 
+        let repoName = repos.first(where: { $0.id == repoID })?.name
         let sshHost = repos.first(where: { $0.id == repoID })?.sshHost
         let git = self.git.scoped(to: sshHost)
-        let generateHandler = self.commitMessageGenerateHandler
+        let customHandler = self.customCommitMessageGenerateHandler
+        let bridge = self.agentBridge
         let sessionTitleContext = self.activeSessionFilterTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let task = Task<String, Error> {
+        let task = Task<String, Error> { [weak self] in
             let context = try await git.commitDiffContext(
                 at: repoPath,
                 files: checkedFiles,
@@ -3936,14 +4245,135 @@ final class AppState {
             } else {
                 diffWithContext = context.diffText
             }
-            let generated = try await generateHandler(
-                diffWithContext,
-                repoPath,
-                config,
-                context.previousMessage
+            let prompt = AgentPromptBuilder.buildCommitMessagePrompt(
+                diffContext: diffWithContext,
+                amendMessage: context.previousMessage,
+                config: config
             )
+            let commandPreview = Self.previewHeadlessCommand(for: config)
+            let activityID = self?.cliActivityStore.beginActivity(
+                kind: .commitMessage,
+                mode: .headless,
+                title: amend ? "生成提交信息（Amend）" : "生成提交信息",
+                agentPreset: config.preset,
+                model: config.effectiveUtilityModel,
+                command: commandPreview,
+                workingDirectory: repoPath,
+                repoName: repoName,
+                prompt: prompt
+            )
+
+            if let customHandler {
+                do {
+                    let generated = try await customHandler(
+                        diffWithContext,
+                        repoPath,
+                        config,
+                        context.previousMessage
+                    )
+                    try Task.checkCancellation()
+                    if let activityID {
+                        self?.cliActivityStore.finishActivity(
+                            id: activityID,
+                            status: .succeeded,
+                            summary: Self.firstLineSummary(from: generated),
+                            exitCode: 0,
+                            stdout: generated
+                        )
+                    }
+                    return generated
+                } catch is CancellationError {
+                    if let activityID {
+                        self?.cliActivityStore.finishActivity(
+                            id: activityID,
+                            status: .cancelled,
+                            summary: "已取消生成提交信息"
+                        )
+                    }
+                    throw CancellationError()
+                } catch let error as AgentBridgeError {
+                    if let activityID {
+                        let status: CLIActivityStatus
+                        switch error {
+                        case .cancelled: status = .cancelled
+                        case .timeout: status = .timedOut
+                        default: status = .failed
+                        }
+                        self?.cliActivityStore.finishActivity(
+                            id: activityID,
+                            status: status,
+                            summary: error.localizedDescription,
+                            errorMessage: error.localizedDescription
+                        )
+                    }
+                    if case .cancelled = error {
+                        throw CancellationError()
+                    }
+                    throw error
+                } catch {
+                    if let activityID {
+                        self?.cliActivityStore.finishActivity(
+                            id: activityID,
+                            status: .failed,
+                            summary: error.localizedDescription,
+                            errorMessage: error.localizedDescription
+                        )
+                    }
+                    throw error
+                }
+            }
+
+            let extraEnv = self?.makeAgentBridgeEnv(for: repoPath) ?? [
+                IPCProtocol.envRepoKey: repoPath,
+                IPCProtocol.envRequestIDKey: UUID().uuidString
+            ]
+            let outcome = await bridge.runHeadlessDetailed(
+                prompt: prompt,
+                workingDirectory: repoPath,
+                config: config,
+                extraEnv: extraEnv
+            )
+            if let error = outcome.error {
+                if let activityID {
+                    let status: CLIActivityStatus
+                    switch error {
+                    case .cancelled: status = .cancelled
+                    case .timeout: status = .timedOut
+                    default: status = .failed
+                    }
+                    self?.cliActivityStore.finishActivity(
+                        id: activityID,
+                        status: status,
+                        command: outcome.command,
+                        summary: error.localizedDescription,
+                        exitCode: outcome.exitCode,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                        errorMessage: error.localizedDescription
+                    )
+                }
+                if case .cancelled = error {
+                    throw CancellationError()
+                }
+                throw error
+            }
+
+            let sanitized = AgentPromptBuilder.sanitizeCommitMessage(
+                outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            if let activityID {
+                self?.cliActivityStore.finishActivity(
+                    id: activityID,
+                    status: .succeeded,
+                    command: outcome.command,
+                    summary: Self.firstLineSummary(from: sanitized),
+                    exitCode: outcome.exitCode,
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr
+                )
+            }
             try Task.checkCancellation()
-            return generated
+            return sanitized
         }
         generateMessageTask = task
 
@@ -4489,6 +4919,92 @@ final class AppState {
             }
         }
         evaluateMarkdownWebHostIdleState()
+        if isDetachedEditorWindow && workspaceTabs.isEmpty {
+            onCloseWindowRequested?()
+        }
+    }
+
+    func extractWorkspaceTab(id: UUID) -> WorkspaceTab? {
+        syncActiveTabFromCurrentDiffState()
+        guard let idx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let extracted = workspaceTabs.remove(at: idx)
+        let wasActive = (activeWorkspaceTabID == id)
+        if wasActive {
+            diffLoadTask?.cancel()
+            diffLoadTask = nil
+            if workspaceTabs.isEmpty {
+                inFileFindState.close(restoreEditorFocus: false)
+                activeWorkspaceTabID = nil
+                diffTarget = nil
+                diffResult = nil
+                editedRightContent = ""
+                hasUnsavedDiffEdits = false
+                diffClearToken += 1
+            } else {
+                let nextIdx = min(idx, workspaceTabs.count - 1)
+                applyActiveTabState(workspaceTabs[nextIdx], activateFileView: !showTerminalOverlay)
+            }
+        }
+        evaluateMarkdownWebHostIdleState()
+        return extracted
+    }
+
+    func adoptWorkspaceTab(_ tab: WorkspaceTab) {
+        syncActiveTabFromCurrentDiffState()
+        let existingIdx: Int?
+        switch tab.kind {
+        case .sourceFile:
+            existingIdx = workspaceTabs.firstIndex(where: {
+                $0.kind == .sourceFile && $0.target.filePath == tab.target.filePath
+            })
+        case .diffPreview:
+            existingIdx = workspaceTabs.firstIndex(where: {
+                $0.kind == .diffPreview && $0.target == tab.target
+            })
+        }
+
+        let targetTab: WorkspaceTab
+        if let existingIdx {
+            if tab.hasUnsavedEdits || (tab.diffResult != nil && workspaceTabs[existingIdx].diffResult == nil) {
+                workspaceTabs[existingIdx] = tab
+            } else if workspaceTabs[existingIdx].diffResult == nil && tab.diffResult != nil {
+                workspaceTabs[existingIdx].diffResult = tab.diffResult
+                workspaceTabs[existingIdx].editedRightContent = tab.editedRightContent
+                workspaceTabs[existingIdx].hasUnsavedEdits = tab.hasUnsavedEdits
+                workspaceTabs[existingIdx].displayMode = tab.displayMode
+            }
+            targetTab = workspaceTabs[existingIdx]
+        } else {
+            workspaceTabs.append(tab)
+            targetTab = tab
+        }
+
+        applyActiveTabState(targetTab, activateFileView: true)
+        if targetTab.diffResult == nil {
+            switch targetTab.target {
+            case let .workingFile(file):
+                Task { [weak self] in
+                    await self?.openWorkingDiff(
+                        for: file,
+                        preferredMode: targetTab.displayMode,
+                        openAsSourceTab: targetTab.kind == .sourceFile,
+                        autoScrollToDiff: targetTab.kind == .diffPreview
+                    )
+                }
+            case let .commitFile(commitHash, file):
+                Task { [weak self] in
+                    await self?.openCommitDiff(commitHash: commitHash, file: file, autoScrollToDiff: true)
+                }
+            }
+        }
+    }
+
+    func moveWorkspaceTab(id: UUID, toIndex destinationIndex: Int) {
+        guard let fromIndex = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = min(max(destinationIndex, 0), workspaceTabs.count - 1)
+        guard fromIndex != clamped else { return }
+        let item = workspaceTabs.remove(at: fromIndex)
+        workspaceTabs.insert(item, at: clamped)
     }
 
     func closeOtherWorkspaceTabs(keeping id: UUID) {
@@ -4919,7 +5435,11 @@ final class AppState {
 
             hasUnsavedDiffEdits = false
             statusBanner = "已保存 \(file.path)"
-            await refreshWorkingStatusOnly()
+            if isDetachedEditorWindow {
+                onDetachedFileSaved?(self, repo.id)
+            } else {
+                await refreshWorkingStatusOnly()
+            }
             return true
         } catch let writeError as FaithfulWriteError {
             if case .diskConflict = writeError {
@@ -5272,6 +5792,7 @@ final class AppState {
         launchInteractiveAgentOrCopy(
             prompt: prompt,
             title: "Agent · 解决冲突",
+            kind: .conflictResolution,
             copyFallbackBanner: "已复制冲突解决 Prompt（请粘贴给 Agent）"
         )
     }
@@ -5301,6 +5822,7 @@ final class AppState {
         launchInteractiveAgentOrCopy(
             prompt: prompt,
             title: "Agent · 修复报错",
+            kind: .errorFix,
             copyFallbackBanner: "已复制报错修复 Prompt（请粘贴给 Agent）"
         )
     }
@@ -5316,6 +5838,7 @@ final class AppState {
         launchInteractiveAgentOrCopy(
             prompt: prompt,
             title: "Agent · 扫描运行配置",
+            kind: .runConfigDiscovery,
             copyFallbackBanner: "已复制运行配置扫描 Prompt（请粘贴给 Agent）"
         )
     }
@@ -5327,6 +5850,7 @@ final class AppState {
         launchInteractiveAgentOrCopy(
             prompt: prompt,
             title: "Agent · 固化运行配置",
+            kind: .freezeTerminal,
             copyFallbackBanner: "已复制固化运行配置 Prompt（请粘贴给 Agent）"
         )
     }
@@ -5342,6 +5866,7 @@ final class AppState {
         launchInteractiveAgentOrCopy(
             prompt: prompt,
             title: "Agent · 诊断运行失败",
+            kind: .diagnoseRunFailure,
             copyFallbackBanner: "已复制运行失败诊断 Prompt（请粘贴给 Agent）"
         )
     }
@@ -5349,6 +5874,7 @@ final class AppState {
     func launchInteractiveAgentOrCopy(
         prompt: String,
         title: String,
+        kind: CLIActivityKind = .interactiveAgent,
         copyFallbackBanner: String
     ) {
         guard let repo = activeRepo else { return }
@@ -5373,14 +5899,59 @@ final class AppState {
                 extraEnv: makeAgentBridgeEnv(for: repo.path),
                 fontSize: editorFontSize
             )
+            cliActivityStore.recordImmediate(
+                kind: kind,
+                mode: .interactive,
+                title: title,
+                summary: "已在终端中启动「\(title)」",
+                agentPreset: agentConfig.preset,
+                model: agentConfig.effectiveUtilityModel,
+                command: cmd,
+                workingDirectory: repo.path,
+                repoName: repo.name,
+                status: .launched,
+                prompt: prompt
+            )
             if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: false)
             }
             statusBanner = "已在终端中启动「\(title)」"
         } catch {
+            cliActivityStore.recordImmediate(
+                kind: kind,
+                mode: .interactive,
+                title: title,
+                summary: error.localizedDescription,
+                agentPreset: agentConfig.preset,
+                model: agentConfig.effectiveUtilityModel,
+                command: agentConfig.preset.interactivePreview ?? agentConfig.customInteractiveCommand,
+                workingDirectory: repo.path,
+                repoName: repo.name,
+                status: .failed,
+                prompt: prompt,
+                errorMessage: error.localizedDescription
+            )
             copyTextToPasteboard(prompt)
             statusBanner = "启动 Agent 终端失败，已改为复制 Prompt：\(error.localizedDescription)"
         }
+    }
+
+    private static func previewHeadlessCommand(for config: AgentConfig) -> String {
+        if let built = try? AgentBridge.buildHeadlessCommand(config: config) {
+            return built.command
+        }
+        return config.preset.headlessPreview ?? config.preset.title
+    }
+
+    private static func firstLineSummary(from text: String, maxLength: Int = 120) -> String {
+        let first = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        if first.count <= maxLength {
+            return first
+        }
+        return String(first.prefix(maxLength)) + "…"
     }
 
     private func copyTextToPasteboard(_ text: String) {

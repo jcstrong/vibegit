@@ -2076,6 +2076,7 @@ struct VibeGitTests {
         #expect(ShortcutAction.openSettings.defaultShortcut == KeyShortcut(key: .comma, modifiers: [.command]))
         #expect(ShortcutAction.runSelected.defaultShortcut == KeyShortcut(key: .r, modifiers: [.control]))
         #expect(ShortcutAction.saveDiff.defaultShortcut == KeyShortcut(key: .s, modifiers: [.command]))
+        #expect(ShortcutAction.copyAbsolutePath.defaultShortcut == KeyShortcut(key: .c, modifiers: [.option, .command]))
     }
 
     @Test("ShortcutManager customizes, detects conflicts, unbinds, persists, and resets")
@@ -4065,6 +4066,70 @@ struct VibeGitTests {
         #expect(state.diffResult?.rightHighlights.isEmpty == true)
         #expect(state.diffResult?.hunks.isEmpty == true)
         #expect(state.diffResult?.unifiedDiff == "")
+    }
+
+    @Test("copyAbsolutePath copies local and remote absolute paths via shortcut action")
+    @MainActor
+    func copyAbsolutePathShortcutAction() {
+        let state = AppState()
+
+        // No repo, no file selected/opened
+        #expect(state.canExecute(.copyAbsolutePath) == false)
+
+        // Local repo with no file selected/opened
+        let localRepoPath = "/tmp/vibegit-copy-path-test"
+        let localRepo = RepoItem(
+            name: "CopyPathRepo",
+            path: localRepoPath,
+            branch: "main",
+            dirtyCount: 0,
+            worktrees: [],
+            isWorktree: false
+        )
+        state.repos = [localRepo]
+        state.activeRepoID = localRepo.id
+        #expect(state.canExecute(.copyAbsolutePath) == false)
+
+        // Working file selected
+        let workingFile = FileChange(path: "Sources/App/Main.swift", status: .modified)
+        state.diffTarget = .workingFile(workingFile)
+        #expect(state.canExecute(.copyAbsolutePath) == true)
+        let expectedWorkingAbsPath = "\(localRepoPath)/Sources/App/Main.swift"
+        #expect(state.absolutePath(for: workingFile.path) == expectedWorkingAbsPath)
+
+        state.executeShortcutAction(.copyAbsolutePath)
+        #expect(NSPasteboard.general.string(forType: .string) == expectedWorkingAbsPath)
+        #expect(state.statusBanner == "已复制绝对路径：\(expectedWorkingAbsPath)")
+
+        // Commit file selected
+        let commitFile = FileChange(path: "docs/README.md", status: .added)
+        state.diffTarget = .commitFile(commitHash: "abc1234", file: commitFile)
+        #expect(state.canExecute(.copyAbsolutePath) == true)
+        let expectedCommitAbsPath = "\(localRepoPath)/docs/README.md"
+        state.executeShortcutAction(.copyAbsolutePath)
+        #expect(NSPasteboard.general.string(forType: .string) == expectedCommitAbsPath)
+        #expect(state.statusBanner == "已复制绝对路径：\(expectedCommitAbsPath)")
+
+        // SSH remote repo
+        let sshHost = SSHHostConfig(host: "macmini", user: "jun")
+        let remotePath = "/Users/jun/code/remote-repo"
+        let remoteRepo = RepoItem(
+            name: "RemoteRepo",
+            path: remotePath,
+            location: .ssh(host: sshHost, remotePath: remotePath),
+            branch: "main",
+            dirtyCount: 0,
+            worktrees: [],
+            isWorktree: false
+        )
+        state.repos = [remoteRepo]
+        state.activeRepoID = remoteRepo.id
+        #expect(state.canExecute(.copyAbsolutePath) == true)
+        let expectedRemoteAbsPath = "\(remotePath)/docs/README.md"
+        #expect(state.absolutePath(for: commitFile.path) == expectedRemoteAbsPath)
+        state.executeShortcutAction(.copyAbsolutePath)
+        #expect(NSPasteboard.general.string(forType: .string) == expectedRemoteAbsPath)
+        #expect(state.statusBanner == "已复制绝对路径：\(expectedRemoteAbsPath)")
     }
 
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {

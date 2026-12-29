@@ -199,6 +199,10 @@ struct ProjectFileExplorerView: View {
                     appState.revealInFinder(relativePath: entry.relativePath)
                 }
             }
+
+            Button("复制绝对路径") {
+                appState.copyAbsolutePath(relativePath: entry.relativePath)
+            }
         }
     }
 

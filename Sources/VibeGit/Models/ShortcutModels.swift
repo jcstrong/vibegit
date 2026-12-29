@@ -423,6 +423,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case cycleDiffMode = "diff.cycleMode"
     case openExternalEditor = "diff.openExternal"
     case revealInFinder = "diff.revealInFinder"
+    case copyAbsolutePath = "diff.copyAbsolutePath"
 
     // View & Tool Windows
     case newWindow = "view.newWindow"
@@ -472,6 +473,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "切换 Diff 显示模式"
         case .openExternalEditor: return "在外部编辑器中打开"
         case .revealInFinder: return "在 Finder 中显示"
+        case .copyAbsolutePath: return "复制文件绝对路径"
         case .newWindow: return "新建窗口"
         case .closeWindow: return "关闭当前窗口"
         case .closeActivePanel: return "关闭当前标签页 / 面板"
@@ -494,7 +496,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return .navigation
         case .focusCommit, .commit, .commitAndPush, .push, .pull, .fetch, .branches, .rollbackFile, .refresh, .toggleAmend, .generateCommitMessage:
             return .git
-        case .findInFile, .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder:
+        case .findInFile, .saveDiff, .nextHunk, .prevHunk, .nextFile, .prevFile, .cycleDiffMode, .openExternalEditor, .revealInFinder, .copyAbsolutePath:
             return .diff
         case .newWindow, .closeWindow, .closeActivePanel, .toggleGitLog, .toggleTerminal, .increaseFontSize, .decreaseFontSize, .resetFontSize, .resetLayout:
             return .view
@@ -532,6 +534,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "rectangle.split.2x1"
         case .openExternalEditor: return "arrow.up.forward.app"
         case .revealInFinder: return "folder"
+        case .copyAbsolutePath: return "doc.on.doc"
         case .newWindow: return "macwindow.badge.plus"
         case .closeWindow: return "xmark.rectangle"
         case .closeActivePanel: return "xmark.square"
@@ -604,6 +607,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(key: .o, modifiers: [.option, .command])
         case .revealInFinder:
             return KeyShortcut(key: .r, modifiers: [.option, .command])
+        case .copyAbsolutePath:
+            return KeyShortcut(key: .c, modifiers: [.option, .command])
         case .newWindow:
             return KeyShortcut(key: .n, modifiers: [.command])
         case .closeWindow:
@@ -662,6 +667,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return "并排 / 单栏 / 仅源码"
         case .openExternalEditor: return "用默认外部编辑器打开"
         case .revealInFinder: return "在 Finder 中定位当前文件"
+        case .copyAbsolutePath: return "复制当前选中或打开文件的绝对路径 (⌥⌘C)"
         case .newWindow: return "打开新窗口以并行操作多个项目 (⌘N)"
         case .closeWindow: return "关闭当前 VibeGit 窗口 (⇧⌘W)"
         case .closeActivePanel: return "关闭当前 Diff、源码标签页或终端窗口（不关闭应用）"
@@ -707,6 +713,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleDiffMode: return ["diff", "mode", "side", "unified", "source", "模式", "并排", "单栏"]
         case .openExternalEditor: return ["external", "editor", "open", "ide", "外部", "编辑器"]
         case .revealInFinder: return ["finder", "reveal", "show", "定位", "显示"]
+        case .copyAbsolutePath: return ["copy", "path", "absolute", "full", "file", "复制", "路径", "绝对路径", "文件"]
         case .newWindow: return ["new", "window", "multi", "project", "workspace", "新建", "窗口", "多窗口", "多项目"]
         case .closeWindow: return ["close", "window", "关闭", "窗口"]
         case .closeActivePanel: return ["close", "tab", "panel", "diff", "editor", "terminal", "window", "关闭", "标签页", "面板", "终端", "源码"]

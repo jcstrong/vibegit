@@ -256,6 +256,8 @@ struct TopBarView: View {
                 .fixedSize()
                 .help("性能诊断指标（可在设置中关闭）")
             }
+
+            CLIActivityBellButton()
         }
         .padding(.leading, isFullScreen ? 12 : 78)
         .padding(.trailing, 10)
@@ -274,6 +276,14 @@ struct TopBarView: View {
                     appState.clearError()
                 }
             }
+        }
+        .sheet(item: $state.selectedCLIActivityRecord) { record in
+            CLIActivityDetailSheet(initialRecord: record)
+                .environment(appState)
+        }
+        .sheet(item: $state.selectedGitTaskSession) { item in
+            GitTaskSessionDetailSheet(item: item)
+                .environment(appState)
         }
     }
 }

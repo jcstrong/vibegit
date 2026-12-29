@@ -38,7 +38,6 @@ struct AgentSessionSidebarView: View {
                 remoteUnsupportedView
             } else {
                 searchBar(text: $bindableStore.searchText)
-                categoryPicker(selection: $bindableStore.categoryFilter)
                 IslandDivider()
                 sessionListArea
             }
@@ -59,6 +58,16 @@ struct AgentSessionSidebarView: View {
             Text("Agent 会话")
                 .font(XcodeTheme.panelHeader)
                 .lineLimit(1)
+
+            if store.regularSessionCount > 0 {
+                Text("\(store.regularSessionCount)")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(XcodeTheme.controlFill)
+                    .clipShape(Capsule())
+            }
 
             Spacer(minLength: 4)
 
@@ -134,19 +143,6 @@ struct AgentSessionSidebarView: View {
         .padding(.vertical, 6)
     }
 
-    private func categoryPicker(selection: Binding<AgentSessionStore.SessionCategoryFilter>) -> some View {
-        Picker("", selection: selection) {
-            Text("开发会话 (\(store.regularSessionCount))")
-                .tag(AgentSessionStore.SessionCategoryFilter.regular)
-            Text("Git 任务 (\(store.gitTaskSessionCount))")
-                .tag(AgentSessionStore.SessionCategoryFilter.gitTasks)
-        }
-        .pickerStyle(.segmented)
-        .controlSize(.small)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
-    }
-
     // MARK: - SSH Remote Unsupported
 
     private var remoteUnsupportedView: some View {
@@ -172,7 +168,7 @@ struct AgentSessionSidebarView: View {
 
     @ViewBuilder
     private var sessionListArea: some View {
-        let filtered = store.filteredGroups
+        let filtered = store.regularFilteredGroups
         let totalVisibleCount = filtered.reduce(0) { $0 + $1.sessions.count }
         let hasAnyError = filtered.contains { $0.error != nil }
         let isFiltering = !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -398,7 +394,7 @@ struct AgentSessionSidebarView: View {
     // MARK: - Keyboard Navigation
 
     private func moveSelection(delta: Int, proxy: ScrollViewProxy) {
-        let items = store.flattenedVisibleSessions
+        let items = store.flattenedRegularVisibleSessions
         guard !items.isEmpty else { return }
         let currentIndex = store.selectedSessionID.flatMap { selectedID in
             items.firstIndex(where: { $0.id == selectedID })
@@ -417,7 +413,7 @@ struct AgentSessionSidebarView: View {
     }
 
     private func openSelectedSession() {
-        let items = store.flattenedVisibleSessions
+        let items = store.flattenedRegularVisibleSessions
         guard let selectedID = store.selectedSessionID,
               let target = items.first(where: { $0.id == selectedID }) else {
             return

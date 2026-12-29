@@ -66,6 +66,7 @@ private final class IdeaDropdownController {
     private weak var parentWindow: NSWindow?
     private var anchorScreenRectProvider: (() -> NSRect?)?
     private var currentCardSize: CGSize = .zero
+    private var alignment: HorizontalAlignment = .leading
     private var pendingResizeTask: DispatchWorkItem?
     private var isDismissingInternally = false
 
@@ -83,6 +84,7 @@ private final class IdeaDropdownController {
 
     func present<Content: View>(
         anchorView: NSView,
+        alignment: HorizontalAlignment = .leading,
         anchorScreenRectProvider: @escaping @MainActor () -> NSRect?,
         onDismiss: @escaping @MainActor () -> Void,
         @ViewBuilder content: @escaping () -> Content
@@ -90,6 +92,7 @@ private final class IdeaDropdownController {
         guard let parentWindow = anchorView.window else { return }
 
         self.parentWindow = parentWindow
+        self.alignment = alignment
         self.anchorScreenRectProvider = anchorScreenRectProvider
 
         let wrapped = AnyView(
@@ -198,7 +201,15 @@ private final class IdeaDropdownController {
         let cardWidth = ceil(cardSize.width)
         let cardHeight = ceil(cardSize.height)
 
-        var cardMinX = anchorRect.minX
+        var cardMinX: CGFloat
+        switch alignment {
+        case .trailing:
+            cardMinX = anchorRect.maxX - cardWidth
+        case .center:
+            cardMinX = anchorRect.midX - cardWidth / 2
+        default:
+            cardMinX = anchorRect.minX
+        }
         var cardMaxY = anchorRect.minY - Self.anchorGap
 
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorRect) }) ?? NSScreen.main
@@ -352,6 +363,7 @@ private struct IdeaDropdownAnchorRepresentable: NSViewRepresentable {
 
 private struct IdeaDropdownPopoverModifier<PopoverContent: View>: ViewModifier {
     @Binding var isPresented: Bool
+    var alignment: HorizontalAlignment = .leading
     @ViewBuilder let popoverContent: () -> PopoverContent
 
     @State private var anchorBox = IdeaDropdownAnchorBox()
@@ -409,6 +421,7 @@ private struct IdeaDropdownPopoverModifier<PopoverContent: View>: ViewModifier {
         }
         controller.present(
             anchorView: anchorView,
+            alignment: alignment,
             anchorScreenRectProvider: {
                 guard let view = anchorBox.view, let window = view.window else { return nil }
                 let rectInWindow = view.convert(view.bounds, to: nil)
@@ -427,8 +440,9 @@ private struct IdeaDropdownPopoverModifier<PopoverContent: View>: ViewModifier {
 extension View {
     func ideaDropdownPopover<Content: View>(
         isPresented: Binding<Bool>,
+        alignment: HorizontalAlignment = .leading,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        modifier(IdeaDropdownPopoverModifier(isPresented: isPresented, popoverContent: content))
+        modifier(IdeaDropdownPopoverModifier(isPresented: isPresented, alignment: alignment, popoverContent: content))
     }
 }

@@ -383,7 +383,7 @@ struct AppSettingsView: View {
                     }
                 }
 
-                Text("用于「生成提交信息」「冲突解决」「报错解释」等轻量任务：自动使用更快的模型与更低思考等级，并在侧栏「Git 任务」中与日常开发会话分开。")
+                Text("用于「生成提交信息」「冲突解决」「报错解释」等轻量任务：自动使用更快的模型与更低思考等级，并在右上角通知中心「Git 任务」中与日常开发会话分开。")
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.secondary)
             }

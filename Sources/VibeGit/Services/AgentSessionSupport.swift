@@ -440,11 +440,12 @@ struct AgentSessionEditedFileFilter: Sendable {
     let homeDirectory: URL
     let candidateRelativePaths: Set<String>
     let candidateFileNames: [String]
+    let hasNonASCIICandidate: Bool
     let since: Date?
     let sinceByRelativePath: [String: Date]
 
-    /// 1-second leeway because `git log -1 --format=%ct` has 1-second resolution.
-    static let sinceToleranceSeconds: TimeInterval = 1.0
+    /// 5-second leeway to absorb commit-hook / filesystem clock jitter and `git log -1 --format=%ct` 1s resolution.
+    static let sinceToleranceSeconds: TimeInterval = 5.0
 
     init(
         repoDirectory: String,
@@ -458,15 +459,21 @@ struct AgentSessionEditedFileFilter: Sendable {
         self.candidateRelativePaths = candidateRelativePaths
         if candidateRelativePaths.isEmpty {
             self.candidateFileNames = []
+            self.hasNonASCIICandidate = false
         } else {
             var names: Set<String> = []
+            var nonASCII = false
             for path in candidateRelativePaths {
                 let name = (path as NSString).lastPathComponent
                 if !name.isEmpty {
                     names.insert(name)
+                    if !nonASCII && name.unicodeScalars.contains(where: { !$0.isASCII }) {
+                        nonASCII = true
+                    }
                 }
             }
             self.candidateFileNames = Array(names)
+            self.hasNonASCIICandidate = nonASCII
         }
         self.since = since
         self.sinceByRelativePath = sinceByRelativePath
@@ -480,6 +487,9 @@ struct AgentSessionEditedFileFilter: Sendable {
     func lineMayContainCandidate(_ line: String) -> Bool {
         guard isPreFilteringActive else { return true }
         for name in candidateFileNames where line.contains(name) {
+            return true
+        }
+        if hasNonASCIICandidate && line.contains("\\u") {
             return true
         }
         return false
@@ -553,6 +563,653 @@ enum AgentSessionPatchPathParser {
             }
         }
         return results
+    }
+}
+
+enum AgentSessionShellPathParser {
+    private static let mutatingVerbs: Set<String> = [
+        "mv", "rm", "cp", "touch", "install", "ln", "rsync",
+        "patch", "tee", "truncate", "unlink", "dd"
+    ]
+
+    private static let mutatingGitSubcommands: Set<String> = [
+        "mv", "rm", "checkout", "restore", "apply"
+    ]
+
+    private static let scriptMutationMarkers: [String] = [
+        // Python
+        "shutil.move", "shutil.copy", "shutil.rmtree",
+        "os.rename", "os.replace", "os.remove", "os.unlink",
+        ".rename(", ".replace(", ".unlink(", ".write_text(", ".write_bytes(",
+        // Node / JS
+        "writeFileSync", "writeFile(", "appendFileSync",
+        "renameSync", "unlinkSync", "rmSync", "copyFileSync", "cpSync",
+        // Ruby / Perl
+        "File.write", "File.delete", "FileUtils.mv", "FileUtils.rm", "FileUtils.cp", "unlink("
+    ]
+
+    private static let pythonWriteOpenPatterns: [String] = [
+        ", \"w\"", ", 'w'", ", \"wb\"", ", 'wb'",
+        ", \"a\"", ", 'a'", ", \"ab\"", ", 'ab'",
+        ", \"x\"", ", 'x'", ", \"xb\"", ", 'xb'",
+        ",\"w\"", ",'w'", ",\"wb\"", ",'wb'",
+        ",\"a\"", ",'a'", ",\"x\"", ",'x'",
+        "mode=\"w\"", "mode='w'", "mode=\"wb\"", "mode='wb'",
+        "mode=\"a\"", "mode='a'", "mode=\"x\"", "mode='x'"
+    ]
+
+    private static let scriptInterpreters: Set<String> = [
+        "python", "python3", "node", "ruby", "perl"
+    ]
+
+    /// Extracts mutated repository-relative paths referenced by a shell command.
+    /// Only matches paths present in `filter.candidateRelativePaths` (no-op when pre-filtering is inactive).
+    /// Read-only commands (e.g. `git status`, `rg`, `cat`, read-only `python3` scripts) return an empty set.
+    static func extractMutatedPaths(
+        from command: String,
+        sessionDir: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> Set<String> {
+        guard filter.isPreFilteringActive else { return [] }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var matched: Set<String> = []
+        let baseDir = sessionDir.isEmpty ? filter.normalizedRepoDirectory : sessionDir
+
+        // Branch A: Inline scripts / heredocs (python/node/ruby/perl with << or -c/-e).
+        if isInlineScriptCommand(trimmed) {
+            if scriptContainsMutationAPI(trimmed) {
+                matched.formUnion(extractPathsFromScript(trimmed, sessionDir: baseDir, filter: filter))
+            }
+            return matched
+        }
+
+        // Branch B: Regular shell commands split into logical segments.
+        let segments = splitShellSegments(trimmed)
+        var currentDir = baseDir
+
+        for segment in segments {
+            let cleanSeg = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanSeg.isEmpty else { continue }
+
+            let rawTokens = tokenize(cleanSeg)
+            guard !rawTokens.isEmpty else { continue }
+
+            let strippedTokens = stripLeadingWrappers(rawTokens)
+            guard let verb = strippedTokens.first else { continue }
+
+            // Track `cd <dir>` across segments so relative paths resolve properly.
+            if verb == "cd" {
+                if strippedTokens.count >= 2 {
+                    let target = strippedTokens[1]
+                    if !target.hasPrefix("-") {
+                        if target.hasPrefix("/") || target.hasPrefix("~") {
+                            currentDir = AgentSessionPathMatcher.normalizePath(target, homeDirectory: filter.homeDirectory)
+                        } else {
+                            let joined = currentDir == "/" ? "/\(target)" : "\(currentDir)/\(target)"
+                            currentDir = AgentSessionPathMatcher.normalizePath(joined, homeDirectory: filter.homeDirectory)
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Skip inline scripts embedded inside a compound command (e.g. `cd repo && python3 - <<'PY'`).
+            if isInlineScriptSegment(cleanSeg, verb: verb) {
+                if scriptContainsMutationAPI(cleanSeg) {
+                    matched.formUnion(extractPathsFromScript(cleanSeg, sessionDir: currentDir, filter: filter))
+                }
+                continue
+            }
+
+            let redirTargets = extractRedirectionTargets(from: cleanSeg)
+            let isMutating = isMutatingSegment(
+                verb: verb,
+                tokens: strippedTokens,
+                hasOutputRedirection: !redirTargets.isEmpty
+            )
+            guard isMutating else { continue }
+
+            // Always check redirection targets if present.
+            for target in redirTargets {
+                if let rel = resolveCandidatePath(target, sessionDir: currentDir, filter: filter) {
+                    matched.insert(rel)
+                }
+            }
+
+            let verbBase = (verb as NSString).lastPathComponent
+            let isMoveOrCopy = verbBase == "mv" || verbBase == "cp" || (verbBase == "git" && strippedTokens.count >= 2 && strippedTokens[1] == "mv")
+
+            // If only output redirection made this segment mutating (e.g. `echo foo > file`, `cat src > dst`),
+            // only attribute redirection targets — avoid falsely attributing read-only sources.
+            let isCommandVerbMutating = isVerbMutating(verb: verb, tokens: strippedTokens)
+            if isCommandVerbMutating {
+                var positionalArgs: [String] = []
+                for token in strippedTokens.dropFirst() {
+                    if let extractedValue = extractFlagPathValue(token) {
+                        if let rel = resolveCandidatePath(extractedValue, sessionDir: currentDir, filter: filter) {
+                            matched.insert(rel)
+                        }
+                        continue
+                    }
+                    if token == ">" || token == ">>" || token == "<" || token == "2>" || token == "2>>" || token == "1>" || token == "1>>" {
+                        continue
+                    }
+                    if token.hasPrefix(">>") {
+                        let p = String(token.dropFirst(2))
+                        if let rel = resolveCandidatePath(p, sessionDir: currentDir, filter: filter) {
+                            matched.insert(rel)
+                        }
+                        continue
+                    }
+                    if token.hasPrefix(">") && !token.hasPrefix(">&") {
+                        let p = String(token.dropFirst(1))
+                        if let rel = resolveCandidatePath(p, sessionDir: currentDir, filter: filter) {
+                            matched.insert(rel)
+                        }
+                        continue
+                    }
+                    if token.hasPrefix("-") {
+                        continue
+                    }
+                    if let rel = resolveCandidatePath(token, sessionDir: currentDir, filter: filter) {
+                        matched.insert(rel)
+                    }
+                    positionalArgs.append(token)
+                }
+
+                // Special handling for `mv` / `cp` / `git mv` into a directory destination.
+                if isMoveOrCopy && positionalArgs.count >= 2 {
+                    let destRaw = positionalArgs.last!
+                    let destDirCandidate = destRaw.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    let resolvedDestDir: String?
+                    if !destDirCandidate.isEmpty {
+                        let normDest: String
+                        if destDirCandidate.hasPrefix("/") || destDirCandidate.hasPrefix("~") {
+                            normDest = AgentSessionPathMatcher.normalizePath(destDirCandidate, homeDirectory: filter.homeDirectory)
+                        } else {
+                            let base = AgentSessionPathMatcher.stripTrailingSlash(currentDir)
+                            let trimmedRel = destDirCandidate.hasPrefix("./") ? String(destDirCandidate.dropFirst(2)) : destDirCandidate
+                            normDest = AgentSessionPathMatcher.normalizePath("\(base)/\(trimmedRel)", homeDirectory: filter.homeDirectory)
+                        }
+                        var isDir: ObjCBool = false
+                        let existsAsDir = FileManager.default.fileExists(atPath: normDest, isDirectory: &isDir) && isDir.boolValue
+                        if destDirCandidate.hasSuffix("/") || existsAsDir {
+                            resolvedDestDir = normDest
+                        } else {
+                            resolvedDestDir = nil
+                        }
+                    } else {
+                        resolvedDestDir = nil
+                    }
+
+                    if let resolvedDestDir {
+                        let sources = positionalArgs.dropLast()
+                        for src in sources {
+                            let cleanSrc = src.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                            let fileName = (cleanSrc as NSString).lastPathComponent
+                            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
+                            let combined = "\(AgentSessionPathMatcher.stripTrailingSlash(resolvedDestDir))/\(fileName)"
+                            if let rel = filter.matchRelativePath(combined) {
+                                matched.insert(rel)
+                            }
+                        }
+                    }
+                }
+
+                // Also catch embedded exact candidate paths (e.g. `-o/abs/path` or glued strings).
+                matched.formUnion(scanEmbeddedCandidatePaths(in: cleanSeg, filter: filter))
+            }
+        }
+
+        return matched
+    }
+
+    // MARK: - Inline Script Detection & Extraction
+
+    private static func isInlineScriptCommand(_ command: String) -> Bool {
+        // Only treat the whole command as an inline script when it is not a multi-statement shell script
+        // whose first segment is something else like `cd ... && ...` (those are handled per segment).
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstToken = tokenize(trimmed).first else { return false }
+        let base = (firstToken as NSString).lastPathComponent
+        return isInlineScriptSegment(trimmed, verb: base)
+    }
+
+    private static func isInlineScriptSegment(_ segment: String, verb: String) -> Bool {
+        let base = (verb as NSString).lastPathComponent
+        guard scriptInterpreters.contains(base) else { return false }
+        return segment.contains("<<") || segment.contains(" -c ") || segment.contains(" -c'") || segment.contains(" -c\"")
+            || segment.contains(" -e ") || segment.contains(" -e'") || segment.contains(" -e\"")
+    }
+
+    private static func scriptContainsMutationAPI(_ script: String) -> Bool {
+        for marker in scriptMutationMarkers where script.contains(marker) {
+            return true
+        }
+        if script.contains("open(") {
+            for pat in pythonWriteOpenPatterns where script.contains(pat) {
+                return true
+            }
+        }
+        if script.contains("rename(") {
+            // Avoid matching plain string methods like str.rename? Still accept common os/fs usage.
+            if script.contains("os.rename(") || script.contains("fs.rename(") || script.contains("Path(") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractPathsFromScript(
+        _ script: String,
+        sessionDir: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> Set<String> {
+        var found: Set<String> = []
+        // Extract quoted string literals first.
+        let literalChars = Array(script)
+        var i = 0
+        while i < literalChars.count {
+            let ch = literalChars[i]
+            if ch == "\"" || ch == "'" {
+                let quote = ch
+                var buf = ""
+                i += 1
+                while i < literalChars.count {
+                    let c = literalChars[i]
+                    if c == "\\" && i + 1 < literalChars.count {
+                        buf.append(literalChars[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if c == quote {
+                        i += 1
+                        break
+                    }
+                    buf.append(c)
+                    i += 1
+                }
+                if !buf.isEmpty {
+                    if let rel = resolveCandidatePath(buf, sessionDir: sessionDir, filter: filter) {
+                        found.insert(rel)
+                    } else if buf.contains("/") {
+                        found.formUnion(scanEmbeddedCandidatePaths(in: buf, filter: filter))
+                    }
+                }
+                continue
+            }
+            i += 1
+        }
+
+        // Also catch exact candidate relative/absolute paths embedded without matching quotes.
+        found.formUnion(scanEmbeddedCandidatePaths(in: script, filter: filter))
+        return found
+    }
+
+    private static func scanEmbeddedCandidatePaths(
+        in text: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> Set<String> {
+        var found: Set<String> = []
+        let repoPrefix = AgentSessionPathMatcher.stripTrailingSlash(filter.normalizedRepoDirectory) + "/"
+        for candidate in filter.candidateRelativePaths {
+            if candidate.contains("/") {
+                if text.contains(candidate) {
+                    found.insert(candidate)
+                }
+            } else {
+                if text.contains(repoPrefix + candidate) {
+                    found.insert(candidate)
+                }
+            }
+        }
+        return found
+    }
+
+    // MARK: - Shell Segmentation, Verb Classification & Tokenization
+
+    private static func splitShellSegments(_ command: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        let chars = Array(command)
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+        var inHeredocMarker: String? = nil
+
+        while i < chars.count {
+            let ch = chars[i]
+
+            if let marker = inHeredocMarker {
+                current.append(ch)
+                if ch == "\n" {
+                    // Check if the next line equals the heredoc terminator.
+                    var j = i + 1
+                    var line = ""
+                    while j < chars.count && chars[j] != "\n" {
+                        line.append(chars[j])
+                        j += 1
+                    }
+                    if line.trimmingCharacters(in: .whitespacesAndNewlines) == marker {
+                        current.append(line)
+                        if j < chars.count {
+                            current.append("\n")
+                            i = j + 1
+                        } else {
+                            i = j
+                        }
+                        inHeredocMarker = nil
+                        segments.append(current)
+                        current = ""
+                        continue
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            if ch == "\\" && !inSingle && i + 1 < chars.count {
+                current.append(ch)
+                current.append(chars[i + 1])
+                i += 2
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble {
+                // Detect heredoc start `<<'EOF'` or `<<EOF` or `<<-EOF`.
+                if ch == "<" && i + 1 < chars.count && chars[i + 1] == "<" && !(i + 2 < chars.count && chars[i + 2] == "<") {
+                    current.append("<<")
+                    i += 2
+                    if i < chars.count && chars[i] == "-" {
+                        current.append("-")
+                        i += 1
+                    }
+                    while i < chars.count && (chars[i] == " " || chars[i] == "\t") {
+                        current.append(chars[i])
+                        i += 1
+                    }
+                    var marker = ""
+                    while i < chars.count {
+                        let m = chars[i]
+                        if m == "\n" || m == " " || m == "\t" || m == ";" || m == "&" || m == "|" {
+                            break
+                        }
+                        current.append(m)
+                        if m != "'" && m != "\"" && m != "\\" {
+                            marker.append(m)
+                        }
+                        i += 1
+                    }
+                    if !marker.isEmpty {
+                        inHeredocMarker = marker
+                    }
+                    continue
+                }
+                if ch == ";" || ch == "\n" {
+                    segments.append(current)
+                    current = ""
+                    i += 1
+                    continue
+                }
+                if (ch == "&" && i + 1 < chars.count && chars[i + 1] == "&")
+                    || (ch == "|" && i + 1 < chars.count && chars[i + 1] == "|") {
+                    segments.append(current)
+                    current = ""
+                    i += 2
+                    continue
+                }
+                if ch == "|" {
+                    segments.append(current)
+                    current = ""
+                    i += 1
+                    continue
+                }
+            }
+            current.append(ch)
+            i += 1
+        }
+        if !current.isEmpty {
+            segments.append(current)
+        }
+        return segments
+    }
+
+    private static func stripLeadingWrappers(_ tokens: [String]) -> [String] {
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "sudo" || tok == "env" || tok == "command" {
+                idx += 1
+                continue
+            }
+            if isEnvAssignment(tok) {
+                idx += 1
+                continue
+            }
+            break
+        }
+        return Array(tokens[idx...])
+    }
+
+    private static func isEnvAssignment(_ token: String) -> Bool {
+        guard let eqIdx = token.firstIndex(of: "="), eqIdx > token.startIndex else { return false }
+        let name = token[..<eqIdx]
+        guard let first = name.unicodeScalars.first,
+              (first.value >= 0x41 && first.value <= 0x5A)
+                || (first.value >= 0x61 && first.value <= 0x7A)
+                || first.value == 0x5F else {
+            return false
+        }
+        return name.unicodeScalars.allSatisfy { s in
+            let v = s.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x5F
+        }
+    }
+
+    private static func isMutatingSegment(
+        verb: String,
+        tokens: [String],
+        hasOutputRedirection: Bool
+    ) -> Bool {
+        if hasOutputRedirection { return true }
+        return isVerbMutating(verb: verb, tokens: tokens)
+    }
+
+    private static func isVerbMutating(verb: String, tokens: [String]) -> Bool {
+        let base = (verb as NSString).lastPathComponent
+        if mutatingVerbs.contains(base) {
+            return true
+        }
+        if base == "git" {
+            // Find the git subcommand skipping global flags like `-C <path>` or `-c k=v`.
+            var idx = 1
+            while idx < tokens.count {
+                let tok = tokens[idx]
+                if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
+                    idx += 2
+                    continue
+                }
+                if tok.hasPrefix("-") {
+                    idx += 1
+                    continue
+                }
+                return mutatingGitSubcommands.contains(tok)
+            }
+            return false
+        }
+        if base == "sed" {
+            return tokens.dropFirst().contains { tok in
+                tok == "-i" || tok == "--in-place" || tok.hasPrefix("-i") || tok.hasPrefix("--in-place=")
+            }
+        }
+        if base == "perl" {
+            return tokens.dropFirst().contains { tok in
+                tok == "-i" || tok.hasPrefix("-i") || (tok.hasPrefix("-") && !tok.hasPrefix("--") && tok.contains("i") && (tok.contains("p") || tok.contains("n") || tok.contains("e")))
+            }
+        }
+        if base == "curl" {
+            return tokens.dropFirst().contains { tok in
+                tok == "-o" || tok == "--output" || tok == "-O" || tok.hasPrefix("--output=") || (tok.hasPrefix("-o") && tok.count > 2)
+            }
+        }
+        if base == "wget" {
+            return !tokens.dropFirst().contains("--spider")
+        }
+        return false
+    }
+
+    private static func extractFlagPathValue(_ token: String) -> String? {
+        if token.hasPrefix("--output=") {
+            return String(token.dropFirst("--output=".count))
+        }
+        if token.hasPrefix("-o=") {
+            return String(token.dropFirst("-o=".count))
+        }
+        if token.hasPrefix("-o") && token.count > 2 && !token.hasPrefix("--") {
+            let value = String(token.dropFirst(2))
+            if value.contains("/") || value.contains(".") {
+                return value
+            }
+        }
+        if token.hasPrefix("of=") {
+            return String(token.dropFirst("of=".count))
+        }
+        return nil
+    }
+
+    private static func extractRedirectionTargets(from segment: String) -> [String] {
+        let tokens = tokenize(segment)
+        var targets: [String] = []
+        var i = 0
+        while i < tokens.count {
+            let tok = tokens[i]
+            if tok == ">" || tok == ">>" || tok == "1>" || tok == "1>>" {
+                if i + 1 < tokens.count {
+                    let target = tokens[i + 1]
+                    if isRealOutputFile(target) {
+                        targets.append(target)
+                    }
+                    i += 2
+                    continue
+                }
+            } else if tok.hasPrefix(">>") {
+                let target = String(tok.dropFirst(2))
+                if isRealOutputFile(target) {
+                    targets.append(target)
+                }
+            } else if tok.hasPrefix("1>>") {
+                let target = String(tok.dropFirst(3))
+                if isRealOutputFile(target) {
+                    targets.append(target)
+                }
+            } else if tok.hasPrefix(">") && !tok.hasPrefix(">&") {
+                let target = String(tok.dropFirst(1))
+                if isRealOutputFile(target) {
+                    targets.append(target)
+                }
+            } else if tok.hasPrefix("1>") && !tok.hasPrefix("1>&") {
+                let target = String(tok.dropFirst(2))
+                if isRealOutputFile(target) {
+                    targets.append(target)
+                }
+            }
+            i += 1
+        }
+        return targets
+    }
+
+    private static func isRealOutputFile(_ target: String) -> Bool {
+        let cleaned = target.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !cleaned.isEmpty else { return false }
+        if cleaned == "/dev/null" || cleaned.hasPrefix("&") {
+            return false
+        }
+        return true
+    }
+
+    private static func tokenize(_ segment: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        let chars = Array(segment)
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" && !inSingle && i + 1 < chars.count {
+                current.append(chars[i + 1])
+                i += 2
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble && (ch == " " || ch == "\t" || ch == "\n" || ch == "\r") {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+                i += 1
+                continue
+            }
+            current.append(ch)
+            i += 1
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    private static func resolveCandidatePath(
+        _ raw: String,
+        sessionDir: String,
+        filter: AgentSessionEditedFileFilter
+    ) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        while let last = cleaned.last, ",;)]".contains(last) {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty,
+              !cleaned.hasPrefix("-"),
+              !cleaned.lowercased().hasPrefix("http://"),
+              !cleaned.lowercased().hasPrefix("https://") else {
+            return nil
+        }
+
+        if !cleaned.hasPrefix("/") && !cleaned.hasPrefix("~") && !cleaned.lowercased().hasPrefix("file://") && !sessionDir.isEmpty {
+            let trimmedRel = cleaned.hasPrefix("./") ? String(cleaned.dropFirst(2)) : cleaned
+            let base = AgentSessionPathMatcher.stripTrailingSlash(sessionDir)
+            if let rel = filter.matchRelativePath("\(base)/\(trimmedRel)") {
+                return rel
+            }
+        }
+        return filter.matchRelativePath(cleaned)
     }
 }
 

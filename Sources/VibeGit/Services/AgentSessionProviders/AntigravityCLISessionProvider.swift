@@ -173,14 +173,42 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
                 if hasStepCount { selectCols.append("step_count") }
                 if hasParent { selectCols.append("parent_conversation_id") }
 
-                let whereClause = hasParent ? "WHERE COALESCE(parent_conversation_id, '') = ''" : ""
                 let sql = """
                 SELECT \(selectCols.joined(separator: ", "))
                 FROM conversation_summaries
-                \(whereClause)
                 ORDER BY last_modified_time DESC
                 """
                 return try conn.query(sql)
+            }
+
+            // Build parent map so subagent transcripts can be aggregated into their root session.
+            var parentByID: [String: String] = [:]
+            if rows.first?.keys.contains("parent_conversation_id") == true {
+                for row in rows {
+                    guard let cid = row["conversation_id"]?.stringValue, !cid.isEmpty,
+                          let pid = row["parent_conversation_id"]?.stringValue, !pid.isEmpty else {
+                        continue
+                    }
+                    parentByID[cid] = pid
+                }
+            }
+
+            func rootID(for conversationID: String) -> String {
+                var current = conversationID
+                var depth = 0
+                while depth < 10, let parent = parentByID[current], !parent.isEmpty, parent != current {
+                    current = parent
+                    depth += 1
+                }
+                return current
+            }
+
+            var childIDsByRootID: [String: [String]] = [:]
+            for (cid, _) in parentByID {
+                let root = rootID(for: cid)
+                if root != cid {
+                    childIDsByRootID[root, default: []].append(cid)
+                }
             }
 
             var items: [AgentSessionItem] = []
@@ -188,6 +216,10 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
                 try Task.checkCancellation()
                 guard let conversationID = row["conversation_id"]?.stringValue,
                       !conversationID.isEmpty else {
+                    continue
+                }
+                // Only emit top-level sessions in lists; subagent transcripts are attached below.
+                if let parentID = row["parent_conversation_id"]?.stringValue, !parentID.isEmpty {
                     continue
                 }
                 guard let rawURIs = row["workspace_uris"]?.stringValue else {
@@ -234,6 +266,24 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
                     if let mtime = (try? transcriptURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                        mtime > updatedAt {
                         updatedAt = mtime
+                    }
+                }
+
+                if let childIDs = childIDsByRootID[conversationID], !childIDs.isEmpty {
+                    var childTranscriptPaths: [String] = []
+                    for childID in childIDs {
+                        if let childURL = locateTranscriptURL(for: childID, dbURL: dbURL) {
+                            childTranscriptPaths.append(childURL.path)
+                            if let mtime = (try? childURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                               mtime > updatedAt {
+                                updatedAt = mtime
+                            }
+                        }
+                    }
+                    if !childTranscriptPaths.isEmpty,
+                       let encoded = try? JSONEncoder().encode(childTranscriptPaths),
+                       let encodedStr = String(data: encoded, encoding: .utf8) {
+                        extra["childTranscriptPaths"] = encodedStr
                     }
                 }
 
@@ -294,7 +344,24 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
         candidateRelativePaths: Set<String>
     ) async -> Set<String> {
         let dbURL = item.extra["dbPath"].map { URL(fileURLWithPath: $0) }
-        guard let transcriptURL = resolveTranscriptURL(for: item, dbURL: dbURL) else {
+        var transcriptURLs: [URL] = []
+        var seenPaths: Set<String> = []
+        let fm = FileManager.default
+
+        if let primary = resolveTranscriptURL(for: item, dbURL: dbURL),
+           seenPaths.insert(primary.path).inserted {
+            transcriptURLs.append(primary)
+        }
+        if let rawChildren = item.extra["childTranscriptPaths"],
+           let data = rawChildren.data(using: .utf8),
+           let childPaths = try? JSONDecoder().decode([String].self, from: data) {
+            for childPath in childPaths where fm.fileExists(atPath: childPath) {
+                if seenPaths.insert(childPath).inserted {
+                    transcriptURLs.append(URL(fileURLWithPath: childPath))
+                }
+            }
+        }
+        guard !transcriptURLs.isEmpty else {
             return []
         }
 
@@ -312,65 +379,153 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
             "replace_file_content",
             "multi_replace_file_content"
         ]
+        let maxCompletionWindowSeconds: TimeInterval = 120
         var matched: Set<String> = []
 
-        try? JSONLLineStreamer.forEachLine(in: transcriptURL) { line in
-            guard line.contains("\"tool_calls\""),
-                  line.contains("write_file") || line.contains("edit_file") || line.contains("write_to_file") || line.contains("replace_file_content"),
-                  filter.lineMayContainCandidate(line) else {
-                return true
+        for transcriptURL in transcriptURLs {
+            if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                break
             }
 
-            guard let data = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return true
-            }
+            var pendingEdits: [(path: String, startTimestamp: Date?)] = []
 
-            let recordTimestamp: Date? = ((obj["created_at"] as? String) ?? (obj["timestamp"] as? String))
-                .flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
-            if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: recordTimestamp) {
-                return true
-            }
+            try? JSONLLineStreamer.forEachLine(in: transcriptURL) { line in
+                // Resolve pending edits from the previous tool_calls line using this line's completion timestamp.
+                var lineObj: [String: Any]?
+                var lineTimestamp: Date?
+                var didParseLine = false
 
-            guard let toolCalls = obj["tool_calls"] as? [[String: Any]] else {
-                return true
-            }
-
-            for call in toolCalls {
-                guard let name = (call["name"] as? String) ?? (call["tool_name"] as? String),
-                      editTools.contains(name) else {
-                    continue
+                if !pendingEdits.isEmpty {
+                    let nextTimestamp = Self.extractTimestampFast(from: line)
+                    for pending in pendingEdits {
+                        let effectiveTs: Date?
+                        if let startTs = pending.startTimestamp, let nextTimestamp, nextTimestamp > startTs {
+                            effectiveTs = min(nextTimestamp, startTs.addingTimeInterval(maxCompletionWindowSeconds))
+                        } else {
+                            effectiveTs = pending.startTimestamp
+                        }
+                        if filter.accepts(relativePath: pending.path, timestamp: effectiveTs) {
+                            matched.insert(pending.path)
+                        }
+                    }
+                    pendingEdits.removeAll(keepingCapacity: true)
+                    if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                        return false
+                    }
                 }
 
-                let argsDict: [String: Any]?
-                if let dict = call["args"] as? [String: Any] {
-                    argsDict = dict
-                } else if let dict = call["arguments"] as? [String: Any] {
-                    argsDict = dict
-                } else if let rawArgs = (call["args"] as? String) ?? (call["arguments"] as? String),
-                          let argsData = rawArgs.data(using: .utf8) {
-                    argsDict = (try? JSONSerialization.jsonObject(with: argsData)) as? [String: Any]
-                } else {
-                    argsDict = nil
+                guard line.contains("\"tool_calls\"") else {
+                    return true
+                }
+                let mayContainEdit = line.contains("write_file")
+                    || line.contains("edit_file")
+                    || line.contains("write_to_file")
+                    || line.contains("replace_file_content")
+                    || line.contains("multi_replace_file_content")
+                let mayContainShell = line.contains("run_command")
+                guard (mayContainEdit || mayContainShell),
+                      filter.lineMayContainCandidate(line) else {
+                    return true
                 }
 
-                guard let argsDict else { continue }
-                for key in ["Path", "path", "TargetFile", "file_path"] {
-                    if let rawPath = argsDict[key] as? String,
-                       let rel = filter.matchRelativePath(rawPath),
-                       filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
-                        matched.insert(rel)
+                if !didParseLine {
+                    guard let data = line.data(using: .utf8),
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                        return true
+                    }
+                    lineObj = obj
+                    lineTimestamp = ((obj["created_at"] as? String) ?? (obj["timestamp"] as? String))
+                        .flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
+                    didParseLine = true
+                }
+
+                guard let obj = lineObj,
+                      let toolCalls = obj["tool_calls"] as? [[String: Any]] else {
+                    return true
+                }
+
+                for call in toolCalls {
+                    guard let name = (call["name"] as? String) ?? (call["tool_name"] as? String) else {
+                        continue
+                    }
+
+                    let argsDict: [String: Any]?
+                    if let dict = call["args"] as? [String: Any] {
+                        argsDict = dict
+                    } else if let dict = call["arguments"] as? [String: Any] {
+                        argsDict = dict
+                    } else if let rawArgs = (call["args"] as? String) ?? (call["arguments"] as? String),
+                              let argsData = rawArgs.data(using: .utf8) {
+                        argsDict = (try? JSONSerialization.jsonObject(with: argsData)) as? [String: Any]
+                    } else {
+                        argsDict = nil
+                    }
+                    guard let argsDict else { continue }
+
+                    if editTools.contains(name) {
+                        for key in ["Path", "path", "TargetFile", "file_path"] {
+                            if let rawPath = argsDict[key] as? String,
+                               let rel = filter.matchRelativePath(rawPath) {
+                                if filter.accepts(relativePath: rel, timestamp: lineTimestamp) {
+                                    matched.insert(rel)
+                                } else if !matched.contains(rel) {
+                                    pendingEdits.append((path: rel, startTimestamp: lineTimestamp))
+                                }
+                            }
+                        }
+                    } else if name == "run_command" {
+                        let rawCmd = (argsDict["CommandLine"] as? String) ?? (argsDict["command"] as? String)
+                        if let rawCmd {
+                            let cmd = AgentSessionPathMatcher.unwrapPossibleJSONString(rawCmd)
+                            let mutated = AgentSessionShellPathParser.extractMutatedPaths(
+                                from: cmd,
+                                sessionDir: item.directory,
+                                filter: filter
+                            )
+                            for rel in mutated {
+                                if filter.accepts(relativePath: rel, timestamp: lineTimestamp) {
+                                    matched.insert(rel)
+                                } else if !matched.contains(rel) {
+                                    pendingEdits.append((path: rel, startTimestamp: lineTimestamp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                    return false
+                }
+                return true
+            }
+
+            // Flush trailing pending edits at EOF using session's updatedAt clamped to a 120s step window.
+            if !pendingEdits.isEmpty {
+                for pending in pendingEdits {
+                    let effectiveTs = pending.startTimestamp.map {
+                        min(max($0, item.updatedAt), $0.addingTimeInterval(maxCompletionWindowSeconds))
+                    }
+                    if filter.accepts(relativePath: pending.path, timestamp: effectiveTs) {
+                        matched.insert(pending.path)
                     }
                 }
             }
-
-            if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
-                return false
-            }
-            return true
         }
 
         return matched
+    }
+
+    private static func extractTimestampFast(from line: String) -> Date? {
+        for key in ["\"created_at\":\"", "\"created_at\": \"", "\"timestamp\":\"", "\"timestamp\": \""] {
+            guard let range = line.range(of: key) else { continue }
+            let rest = line[range.upperBound...]
+            guard let endQuote = rest.firstIndex(of: "\"") else { continue }
+            let raw = String(rest[..<endQuote])
+            if let parsed = AgentSessionPathMatcher.parseTimestamp(raw) {
+                return parsed
+            }
+        }
+        return nil
     }
 
     private func resolveTranscriptURL(for item: AgentSessionItem, dbURL: URL?) -> URL? {

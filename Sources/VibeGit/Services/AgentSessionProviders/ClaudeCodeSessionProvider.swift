@@ -117,9 +117,22 @@ struct ClaudeCodeSessionProvider: AgentSessionProvider {
         guard let filePath = item.extra["filePath"], !filePath.isEmpty else {
             return []
         }
-        let fileURL = URL(fileURLWithPath: filePath)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        let fm = FileManager.default
+        let primaryURL = URL(fileURLWithPath: filePath)
+        guard fm.fileExists(atPath: primaryURL.path) else {
             return []
+        }
+
+        var transcriptURLs: [URL] = [primaryURL]
+        let subagentsDir = primaryURL.deletingPathExtension().appendingPathComponent("subagents", isDirectory: true)
+        if let children = try? fm.contentsOfDirectory(
+            at: subagentsDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children where child.pathExtension.lowercased() == "jsonl" {
+                transcriptURLs.append(child)
+            }
         }
 
         let filter = AgentSessionEditedFileFilter(
@@ -132,48 +145,64 @@ struct ClaudeCodeSessionProvider: AgentSessionProvider {
         let editTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
         var matched: Set<String> = []
 
-        try? JSONLLineStreamer.forEachLine(in: fileURL) { line in
-            guard line.contains("\"tool_use\""),
-                  line.contains("\"Edit\"") || line.contains("\"Write\"") || line.contains("\"MultiEdit\"") || line.contains("\"NotebookEdit\""),
-                  filter.lineMayContainCandidate(line) else {
-                return true
+        for fileURL in transcriptURLs {
+            if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                break
             }
 
-            guard let data = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return true
-            }
-
-            let recordTimestamp: Date? = (obj["timestamp"] as? String).flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
-            if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: recordTimestamp) {
-                return true
-            }
-
-            guard let message = obj["message"] as? [String: Any],
-                  let blocks = message["content"] as? [[String: Any]] else {
-                return true
-            }
-
-            for block in blocks {
-                guard (block["type"] as? String) == "tool_use",
-                      let toolName = block["name"] as? String,
-                      editTools.contains(toolName),
-                      let input = block["input"] as? [String: Any] else {
-                    continue
+            try? JSONLLineStreamer.forEachLine(in: fileURL) { line in
+                guard line.contains("\"tool_use\""),
+                      line.contains("\"Edit\"") || line.contains("\"Write\"") || line.contains("\"MultiEdit\"") || line.contains("\"NotebookEdit\"") || line.contains("\"Bash\""),
+                      filter.lineMayContainCandidate(line) else {
+                    return true
                 }
-                for key in ["file_path", "path", "notebook_path"] {
-                    if let rawPath = input[key] as? String,
-                       let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
-                       filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
-                        matched.insert(rel)
+
+                guard let data = line.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                    return true
+                }
+
+                let recordTimestamp: Date? = (obj["timestamp"] as? String).flatMap { AgentSessionPathMatcher.parseTimestamp($0) }
+                if sinceByRelativePath.isEmpty && !filter.accepts(timestamp: recordTimestamp) {
+                    return true
+                }
+
+                guard let message = obj["message"] as? [String: Any],
+                      let blocks = message["content"] as? [[String: Any]] else {
+                    return true
+                }
+
+                for block in blocks {
+                    guard (block["type"] as? String) == "tool_use",
+                          let toolName = block["name"] as? String,
+                          let input = block["input"] as? [String: Any] else {
+                        continue
+                    }
+                    if editTools.contains(toolName) {
+                        for key in ["file_path", "path", "notebook_path"] {
+                            if let rawPath = input[key] as? String,
+                               let rel = Self.resolveRelative(rawPath, sessionDir: item.directory, filter: filter),
+                               filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
+                                matched.insert(rel)
+                            }
+                        }
+                    } else if toolName == "Bash", let command = input["command"] as? String {
+                        let mutated = AgentSessionShellPathParser.extractMutatedPaths(
+                            from: command,
+                            sessionDir: item.directory,
+                            filter: filter
+                        )
+                        for rel in mutated where filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
+                            matched.insert(rel)
+                        }
                     }
                 }
-            }
 
-            if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
-                return false
+                if filter.isPreFilteringActive && matched.count >= filter.candidateRelativePaths.count {
+                    return false
+                }
+                return true
             }
-            return true
         }
 
         return matched

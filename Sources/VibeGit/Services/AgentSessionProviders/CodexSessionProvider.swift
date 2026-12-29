@@ -237,10 +237,20 @@ struct CodexSessionProvider: AgentSessionProvider {
             since: since,
             sinceByRelativePath: sinceByRelativePath
         )
+        let shellToolNames: Set<String> = ["shell", "exec_command", "shell_command"]
         var matched: Set<String> = []
 
         try? JSONLLineStreamer.forEachLine(in: fileURL) { line in
-            guard line.contains("apply_patch") || line.contains("*** Update File:") || line.contains("*** Add File:") || line.contains("*** Delete File:") || line.contains("*** Move to:"),
+            let mayBePatch = line.contains("apply_patch")
+                || line.contains("*** Update File:")
+                || line.contains("*** Add File:")
+                || line.contains("*** Delete File:")
+                || line.contains("*** Move to:")
+            let mayBeShell = line.contains("exec_command")
+                || line.contains("\"shell\"")
+                || line.contains("shell_command")
+                || line.contains("local_shell_call")
+            guard (mayBePatch || mayBeShell),
                   filter.lineMayContainCandidate(line) else {
                 return true
             }
@@ -257,18 +267,30 @@ struct CodexSessionProvider: AgentSessionProvider {
                 return true
             }
 
+            let payloadType = nonEmptyString(payload?["type"]) ?? ""
             let toolName = nonEmptyString(payload?["name"]) ?? nonEmptyString(obj["name"]) ?? ""
-            guard toolName == "apply_patch" || toolName.isEmpty else {
-                return true
-            }
 
-            let patchTexts = extractPatchTexts(from: payload ?? obj)
-            for patchText in patchTexts {
-                let rawPaths = AgentSessionPatchPathParser.extractPaths(from: patchText)
-                for rawPath in rawPaths {
-                    if let rel = resolveRelativePath(rawPath, sessionDir: item.directory, filter: filter),
-                       filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
+            if shellToolNames.contains(toolName) || payloadType == "local_shell_call" {
+                let commands = extractShellCommands(from: payload ?? obj)
+                for cmd in commands {
+                    let mutated = AgentSessionShellPathParser.extractMutatedPaths(
+                        from: cmd,
+                        sessionDir: item.directory,
+                        filter: filter
+                    )
+                    for rel in mutated where filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
                         matched.insert(rel)
+                    }
+                }
+            } else if toolName == "apply_patch" || toolName.isEmpty {
+                let patchTexts = extractPatchTexts(from: payload ?? obj)
+                for patchText in patchTexts {
+                    let rawPaths = AgentSessionPatchPathParser.extractPaths(from: patchText)
+                    for rawPath in rawPaths {
+                        if let rel = resolveRelativePath(rawPath, sessionDir: item.directory, filter: filter),
+                           filter.accepts(relativePath: rel, timestamp: recordTimestamp) {
+                            matched.insert(rel)
+                        }
                     }
                 }
             }
@@ -280,6 +302,42 @@ struct CodexSessionProvider: AgentSessionProvider {
         }
 
         return matched
+    }
+
+    private func extractShellCommands(from container: [String: Any]) -> [String] {
+        var commands: [String] = []
+
+        func appendCommand(_ value: Any?) {
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { commands.append(trimmed) }
+            } else if let arr = value as? [Any] {
+                let parts = arr.compactMap { $0 as? String }
+                if !parts.isEmpty {
+                    commands.append(parts.joined(separator: " "))
+                }
+            }
+        }
+
+        if let action = container["action"] as? [String: Any] {
+            appendCommand(action["command"])
+            appendCommand(action["cmd"])
+        }
+        appendCommand(container["command"])
+        appendCommand(container["cmd"])
+
+        if let argsStr = container["arguments"] as? String, !argsStr.isEmpty {
+            if let argsData = argsStr.data(using: .utf8),
+               let argsObj = (try? JSONSerialization.jsonObject(with: argsData)) as? [String: Any] {
+                appendCommand(argsObj["cmd"])
+                appendCommand(argsObj["command"])
+            }
+        } else if let argsObj = container["arguments"] as? [String: Any] {
+            appendCommand(argsObj["cmd"])
+            appendCommand(argsObj["command"])
+        }
+
+        return commands
     }
 
     private func extractPatchTexts(from container: [String: Any]) -> [String] {

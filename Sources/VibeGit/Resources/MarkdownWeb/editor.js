@@ -194,7 +194,7 @@
 
       if (attr === "href" && tag === "a") {
         const val = (data.attrValue || "").trim();
-        if (/^(javascript|vbscript|data):/i.test(val)) {
+        if (/^(javascript|vbscript|data|vibegit-repo|vibegit-app):/i.test(val)) {
           data.keepAttr = false;
         }
       }
@@ -205,6 +205,7 @@
     setupDOMPurify();
     if (!window.DOMPurify) return rawHTML;
     return window.DOMPurify.sanitize(rawHTML, {
+      ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|vibegit-repo|vibegit-app):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
       USE_PROFILES: { html: true, svg: true, svgFilters: false },
       ADD_TAGS: ["details", "summary", "picture", "source", "kbd", "sub", "sup", "section", "input", "svg", "path"],
       ADD_ATTR: [
@@ -247,6 +248,10 @@
     }
   }
 
+  function blockRenderKey(block) {
+    return `${block.htmlHash}|${state.repoToken}|${state.markdownDir}|${state.allowRemoteImages ? 1 : 0}`;
+  }
+
   function createBlockWrapper(block, index) {
     const wrapper = document.createElement("div");
     wrapper.className = "vg-block";
@@ -255,7 +260,7 @@
     wrapper.dataset.startLine = String(block.startLine);
     wrapper.dataset.endLine = String(block.endLine);
     wrapper.dataset.kind = block.kind;
-    wrapper.dataset.htmlHash = block.htmlHash;
+    wrapper.dataset.htmlHash = blockRenderKey(block);
 
     if (state.isEditable) {
       wrapper.classList.add("vg-editable");
@@ -382,8 +387,9 @@
         }
 
         const prevHash = existing.dataset.htmlHash;
-        if (prevHash !== block.htmlHash) {
-          existing.dataset.htmlHash = block.htmlHash;
+        const nextHash = blockRenderKey(block);
+        if (prevHash !== nextHash) {
+          existing.dataset.htmlHash = nextHash;
           let content = existing.querySelector(":scope > .vg-block-content");
           if (!content) {
             content = document.createElement("div");

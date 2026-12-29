@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import WebKit
 @testable import VibeGit
 @testable import VibeGitCore
 
@@ -266,5 +267,108 @@ struct MarkdownRenderBlockTests {
 
         let redone = session.redo()
         #expect(redone?.faithful.lines[0].text == "# Demo Updated")
+    }
+
+    @Test("MarkdownWebHost renders local relative repo images and blocks vibegit-repo href links")
+    @MainActor
+    func webViewRendersLocalRepoImagesAndBlocksInternalHref() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-md-webview-\(UUID().uuidString)", isDirectory: true)
+        let imgDir = tmpRoot.appendingPathComponent("web/public", isDirectory: true)
+        try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+
+        let host = MarkdownWebHost()
+        defer {
+            host.teardownImmediately()
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+
+        // Valid 1x1 transparent PNG
+        let oneByOnePNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        try oneByOnePNG.write(to: imgDir.appendingPathComponent("icon-512.png"))
+
+        let readme = """
+        ![Hearth](web/public/icon-512.png)
+
+        <img src="web/public/icon-512.png" width="64" />
+
+        <a href="vibegit-repo://fake/secret.png">link</a>
+        """
+        let file = FaithfulTextFile.parseUTF8(data: Data(readme.utf8))!
+        let doc = MarkdownRenderService.render(file: file, version: 1)
+        let repo = RepoItem(
+            name: "hearth",
+            path: tmpRoot.path,
+            branch: "main",
+            dirtyCount: 0,
+            worktrees: [],
+            isWorktree: false
+        )
+
+        let webView = host.ensureWebView(allowRemoteImages: false)
+        host.applyDocument(
+            doc,
+            repo: repo,
+            markdownRelativePath: "README.md",
+            isEditable: false,
+            fontSize: 14,
+            isDark: false,
+            allowRemoteImages: false
+        )
+
+        let probeJS = """
+        (() => {
+          const imgs = Array.from(document.querySelectorAll("img"));
+          const links = Array.from(document.querySelectorAll("a"));
+          return JSON.stringify({
+            imgCount: imgs.length,
+            imgs: imgs.map(i => ({
+              src: i.getAttribute("src") || "",
+              complete: i.complete,
+              naturalWidth: i.naturalWidth
+            })),
+            linkCount: links.length,
+            firstLinkHasHref: links.length > 0 ? links[0].hasAttribute("href") : null
+          });
+        })()
+        """
+
+        struct ProbeResult: Decodable {
+            struct ImgInfo: Decodable {
+                let src: String
+                let complete: Bool
+                let naturalWidth: Int
+            }
+            let imgCount: Int
+            let imgs: [ImgInfo]
+            let linkCount: Int
+            let firstLinkHasHref: Bool?
+        }
+
+        let deadline = Date().addingTimeInterval(5.0)
+        var lastResult: ProbeResult?
+        while Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            if let json = try? await webView.evaluateJavaScript(probeJS) as? String,
+               let data = json.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode(ProbeResult.self, from: data) {
+                lastResult = parsed
+                let allLoaded = parsed.imgCount == 2 && parsed.imgs.allSatisfy { $0.complete && $0.naturalWidth == 1 }
+                if allLoaded && parsed.linkCount == 1 {
+                    break
+                }
+            }
+        }
+
+        let result = try #require(lastResult, "Timed out waiting for WKWebView DOM probe")
+        #expect(result.imgCount == 2)
+        for img in result.imgs {
+            #expect(img.src.hasPrefix("vibegit-repo://"), "Expected vibegit-repo:// src, got: \(img.src)")
+            #expect(img.src.hasSuffix("/web/public/icon-512.png"), "Expected /web/public/icon-512.png suffix, got: \(img.src)")
+            #expect(img.complete == true)
+            #expect(img.naturalWidth == 1)
+        }
+        #expect(result.linkCount == 1)
+        #expect(result.firstLinkHasHref == false)
     }
 }

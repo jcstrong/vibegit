@@ -2068,4 +2068,141 @@ struct AgentSessionTests {
         #expect(Set(state.sessionFilterMatches.map(\.session.sessionID)) == Set(["claude-1", "opencode-1"]))
         #expect(state.errorMessage?.contains("boom") == true)
     }
+
+    @Test("BatchSessionCommitProgress tracks phases during sequential commit and resets on completion/cancel")
+    @MainActor
+    func batchCommitProgressAndCancel() async throws {
+        let root = try makeTempDirectory(prefix: "batch-progress-test")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        try runGit(["init"], in: repo)
+        try runGit(["config", "user.name", "Test User"], in: repo)
+        try runGit(["config", "user.email", "test@example.com"], in: repo)
+
+        try "init\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "init\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repo)
+        try runGit(["commit", "-m", "chore: initial"], in: repo)
+
+        try "change A\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "change B\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+
+        let now = Date()
+        let s1 = AgentSessionItem(
+            source: .claude,
+            sessionID: "prog-1",
+            title: "First Task",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(10)
+        )
+        let s2 = AgentSessionItem(
+            source: .opencode,
+            sessionID: "prog-2",
+            title: "Second Task",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(20)
+        )
+        let provider = ScriptedScanProvider(
+            id: "claude",
+            source: .claude,
+            results: [.success([s1, s2])],
+            editedBySessionID: [
+                "prog-1": ["A.swift"],
+                "prog-2": ["B.swift"]
+            ]
+        )
+        let store = AgentSessionStore(providers: [provider])
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        final class SnapshotBox: @unchecked Sendable {
+            weak var state: AppState?
+            var seen: [AppState.BatchSessionCommitProgress] = []
+            var shouldBlockSecond = false
+            var enteredSecondContinuation: CheckedContinuation<Void, Never>?
+        }
+        let box = SnapshotBox()
+
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            enableIPCServer: false,
+            agentSessionStore: store,
+            commitMessageGenerateHandler: { diffContext, _, _, _ in
+                if let progress = await MainActor.run(body: { box.state?.batchCommitProgress }) {
+                    box.seen.append(progress)
+                }
+                if box.shouldBlockSecond && diffContext.contains("Second Task") {
+                    box.enteredSecondContinuation?.resume()
+                    box.enteredSecondContinuation = nil
+                    try await Task.sleep(for: .seconds(10))
+                }
+                return "feat: commit change"
+            }
+        )
+        box.state = state
+        defer { state.terminateAllTerminals() }
+        state.agentConfig.preset = .claudeCode
+
+        let repoItem = RepoItem(
+            name: "repo",
+            path: repo.path,
+            branch: "main",
+            dirtyCount: 2,
+            worktrees: [],
+            isWorktree: false
+        )
+        state.repos = [repoItem]
+        state.activeRepoID = repoItem.id
+        await state.refreshActiveRepo(forceReloadLog: true)
+        await state.scanSessionsForWorkingChanges()
+        #expect(state.sessionFilterMatches.count == 2)
+
+        // 1. Complete both commits and verify progress transitions + cleanup
+        let committed = await state.performSequentialCommitBySessions()
+        #expect(committed == 2)
+        #expect(state.batchCommitProgress == nil)
+        #expect(box.seen.count == 2)
+        #expect(box.seen[0].currentStep == 1)
+        #expect(box.seen[0].totalSteps == 2)
+        #expect(box.seen[0].sessionTitle == "First Task")
+        #expect(box.seen[0].phase == .generatingMessage)
+        #expect(box.seen[0].fraction > 0 && box.seen[0].fraction < box.seen[1].fraction)
+        #expect(box.seen[1].currentStep == 2)
+        #expect(box.seen[1].sessionTitle == "Second Task")
+        #expect(box.seen[1].completedCount == 1)
+
+        // 2. Make two new dirty changes and test clean cancellation via cancelSequentialCommitBySessions()
+        try "change A2\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "change B2\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        await state.refreshActiveRepo(forceReloadLog: true)
+        await state.scanSessionsForWorkingChanges()
+
+        box.shouldBlockSecond = true
+        let secondStarted = AsyncStream<Void> { continuation in
+            Task { @MainActor in
+                await withCheckedContinuation { inner in
+                    box.enteredSecondContinuation = inner
+                }
+                continuation.yield(())
+                continuation.finish()
+            }
+        }
+        state.startSequentialCommitBySessions()
+        for await _ in secondStarted { break }
+        #expect(state.batchCommitProgress?.currentStep == 2)
+
+        state.cancelSequentialCommitBySessions()
+        for _ in 0..<100 where state.isBatchCommittingBySession {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(state.isBatchCommittingBySession == false)
+        #expect(state.batchCommitProgress == nil)
+        #expect(state.errorMessage == nil)
+        #expect(state.statusBanner?.contains("已取消按 Session 依次提交") == true)
+    }
 }

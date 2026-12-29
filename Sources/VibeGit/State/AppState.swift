@@ -254,10 +254,34 @@ final class AppState {
         let dirtyPaths: Set<String>
     }
 
+    struct BatchSessionCommitProgress: Equatable, Sendable {
+        enum Phase: Equatable, Sendable {
+            case generatingMessage
+            case committing
+        }
+
+        let currentStep: Int
+        let totalSteps: Int
+        let sessionTitle: String
+        let sessionSource: AgentSessionSource
+        let fileCount: Int
+        let phase: Phase
+        let completedCount: Int
+
+        var fraction: Double {
+            let phaseOffset = phase == .committing ? 0.68 : 0.28
+            let raw = (Double(currentStep - 1) + phaseOffset) / Double(max(totalSteps, 1))
+            return min(max(raw, 0.08), 0.98)
+        }
+    }
+
     var sessionFilterMatches: [SessionFileMatch] = []
     var isScanningSessionFilter: Bool = false
     var isBatchCommittingBySession: Bool = false
+    var batchCommitProgress: BatchSessionCommitProgress? = nil
     var activeSessionFilterTitle: String? = nil
+    private var batchCommitTask: Task<Int, Never>?
+    private var isBatchCommitCancelRequested: Bool = false
     private var sessionFilterScanTask: Task<Void, Never>?
     private var sessionFilterBackgroundTask: Task<Void, Never>?
     private var inFlightSessionScanSignature: SessionScanSignature?
@@ -380,6 +404,7 @@ final class AppState {
     /// Maps repo-relative file path -> SHA-256 hex digest of our most recent write,
     /// replacing the racy global time-window watcher suppression.
     private var lastSelfWriteHashByPath: [String: String] = [:]
+    private var activeSaveTask: Task<Bool, Never>? = nil
     /// Non-nil when a CAS save or FSEvents reload detects overlapping external disk edits.
     var externalDiskConflictPath: String? = nil
     private var lastKnownHeadHash: String?
@@ -754,7 +779,7 @@ final class AppState {
         if diffDisplayMode == .rendered && mode != .rendered {
             markdownWebHost.commitActiveBlockIfEditing()
         }
-        if mode != .rendered {
+        if isActiveDiffContext && (mode == .sideBySide || mode == .unified) {
             preferredDiffDisplayMode = mode
         }
         diffDisplayMode = mode
@@ -2017,6 +2042,23 @@ final class AppState {
         if let previewTab = workspaceTabs.first(where: { $0.kind == .diffPreview }),
            previewTab.hasUnsavedEdits,
            previewTab.target.filePath != targetPath {
+            if case let .workingFile(file) = previewTab.target,
+               isMarkdownFile(file.path),
+               externalDiskConflictPath != file.path {
+                let previewTabID = previewTab.id
+                let shouldFlushActive = (activeWorkspaceTabID == previewTabID && diffDisplayMode == .rendered)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if shouldFlushActive {
+                        await self.flushActiveMarkdownBlockIntoState()
+                    }
+                    let saved = await self.saveEditedRightContent(tabID: previewTabID)
+                    if saved {
+                        await action()
+                    }
+                }
+                return
+            }
             if activeWorkspaceTabID != previewTab.id {
                 selectWorkspaceTab(id: previewTab.id)
             }
@@ -2824,6 +2866,10 @@ final class AppState {
         sessionFilterScanGeneration += 1
         sessionFilterMatches = []
         isScanningSessionFilter = false
+        batchCommitTask?.cancel()
+        batchCommitTask = nil
+        batchCommitProgress = nil
+        isBatchCommitCancelRequested = false
         isBatchCommittingBySession = false
         activeSessionFilterTitle = nil
         lastSessionScanSignature = nil
@@ -3591,6 +3637,22 @@ final class AppState {
         statusBanner = "已勾选 \(checkedCount) 个未归属文件"
     }
 
+    func startSequentialCommitBySessions() {
+        guard !isBatchCommittingBySession else { return }
+        batchCommitTask = Task { [weak self] in
+            guard let self else { return 0 }
+            return await self.performSequentialCommitBySessions()
+        }
+    }
+
+    func cancelSequentialCommitBySessions() {
+        isBatchCommitCancelRequested = true
+        batchCommitTask?.cancel()
+        if isGeneratingCommitMessage {
+            cancelGenerateCommitMessage()
+        }
+    }
+
     /// Sequentially generates commit messages and commits uncommitted files grouped by each matched session
     /// (ordered chronologically from earliest session to latest).
     @discardableResult
@@ -3630,10 +3692,15 @@ final class AppState {
         let repoPath = repo.path
         let total = queue.count
         var committedCount = 0
+        var wasCancelled = false
 
+        isBatchCommitCancelRequested = false
         isBatchCommittingBySession = true
         isCommitting = true
         defer {
+            batchCommitProgress = nil
+            isBatchCommitCancelRequested = false
+            batchCommitTask = nil
             isCommitting = false
             isBatchCommittingBySession = false
         }
@@ -3641,7 +3708,14 @@ final class AppState {
         clearError()
 
         for (index, match) in queue.enumerated() {
-            guard activeRepoID == repoID, !Task.isCancelled else { break }
+            guard activeRepoID == repoID else { break }
+            if Task.isCancelled || isBatchCommitCancelRequested {
+                wasCancelled = true
+                statusBanner = committedCount > 0
+                    ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
+                    : "已取消按 Session 依次提交"
+                break
+            }
 
             let excluded = excludedVersionPaths
             let targetFiles = workingChanges.filter {
@@ -3661,6 +3735,15 @@ final class AppState {
             isAmend = false
 
             let stepLabel = "(\(index + 1)/\(total))"
+            batchCommitProgress = BatchSessionCommitProgress(
+                currentStep: index + 1,
+                totalSteps: total,
+                sessionTitle: match.session.title,
+                sessionSource: match.session.source,
+                fileCount: targetFiles.count,
+                phase: .generatingMessage,
+                completedCount: committedCount
+            )
             let messageToCommit: String
             do {
                 let generated = try await runCommitMessageGeneration(
@@ -3678,11 +3761,26 @@ final class AppState {
                 commitMessage = generated
                 messageToCommit = generated
             } catch is CancellationError {
+                wasCancelled = true
                 statusBanner = committedCount > 0
                     ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
                     : "已取消按 Session 依次提交"
                 break
             } catch {
+                if case AgentBridgeError.cancelled = error {
+                    wasCancelled = true
+                    statusBanner = committedCount > 0
+                        ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
+                        : "已取消按 Session 依次提交"
+                    break
+                }
+                if isBatchCommitCancelRequested || Task.isCancelled {
+                    wasCancelled = true
+                    statusBanner = committedCount > 0
+                        ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
+                        : "已取消按 Session 依次提交"
+                    break
+                }
                 guard activeRepoID == repoID else { return committedCount }
                 statusBanner = nil
                 reportError(error, title: "按 Session 依次提交中断（已完成 \(committedCount)/\(total)）")
@@ -3695,6 +3793,13 @@ final class AppState {
             }
 
             guard activeRepoID == repoID else { return committedCount }
+            if Task.isCancelled || isBatchCommitCancelRequested {
+                wasCancelled = true
+                statusBanner = committedCount > 0
+                    ? "已取消按 Session 依次提交（已完成 \(committedCount)/\(total)）"
+                    : "已取消按 Session 依次提交"
+                break
+            }
 
             let filesToAdd = targetFiles.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }.map(\.path)
             let filesToRemoveCached = targetFiles.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }.map(\.path)
@@ -3702,6 +3807,15 @@ final class AppState {
                 !$0.isChecked && $0.status == .deleted && $0.hasUntrackedLocalCopy
             }.map(\.path)
 
+            batchCommitProgress = BatchSessionCommitProgress(
+                currentStep: index + 1,
+                totalSteps: total,
+                sessionTitle: match.session.title,
+                sessionSource: match.session.source,
+                fileCount: targetFiles.count,
+                phase: .committing,
+                completedCount: committedCount
+            )
             statusBanner = "正在按 Session 提交 \(stepLabel)：提交「\(match.session.title)」..."
 
             do {
@@ -3737,6 +3851,10 @@ final class AppState {
         lastSessionScanSignature = nil
         lastSessionScanAt = nil
         await scanSessionsForWorkingChanges(showLoadingIndicator: false)
+
+        if wasCancelled {
+            return committedCount
+        }
 
         if committedCount > 0 {
             fireGitEventTriggers(isCommit: true)
@@ -4833,7 +4951,27 @@ final class AppState {
             releaseAgentSessionCacheIfSidebarHidden()
             return
         }
+        let outgoingTabID = activeWorkspaceTabID
+        let shouldAutoSaveOutgoing: Bool
+        if let outgoingTabID,
+           let outgoingIdx = workspaceTabs.firstIndex(where: { $0.id == outgoingTabID }),
+           case let .workingFile(outgoingFile) = workspaceTabs[outgoingIdx].target,
+           isMarkdownFile(outgoingFile.path),
+           externalDiskConflictPath != outgoingFile.path,
+           hasUnsavedDiffEdits {
+            if diffDisplayMode == .rendered {
+                markdownWebHost.commitActiveBlockIfEditing()
+            }
+            shouldAutoSaveOutgoing = true
+        } else {
+            shouldAutoSaveOutgoing = false
+        }
         syncActiveTabFromCurrentDiffState()
+        if shouldAutoSaveOutgoing, let outgoingTabID {
+            Task { @MainActor [weak self] in
+                _ = await self?.saveEditedRightContent(tabID: outgoingTabID)
+            }
+        }
         diffLoadTask?.cancel()
         let tab = workspaceTabs[targetIdx]
         applyActiveTabState(tab)
@@ -4887,6 +5025,22 @@ final class AppState {
         guard let idx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = workspaceTabs[idx]
         if tab.hasUnsavedEdits {
+            if case let .workingFile(file) = tab.target,
+               isMarkdownFile(file.path),
+               externalDiskConflictPath != file.path {
+                let shouldFlushActive = (activeWorkspaceTabID == id && diffDisplayMode == .rendered)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if shouldFlushActive {
+                        await self.flushActiveMarkdownBlockIntoState()
+                    }
+                    let saved = await self.saveEditedRightContent(tabID: id)
+                    if saved {
+                        self.forceCloseWorkspaceTab(id: id)
+                    }
+                }
+                return
+            }
             if activeWorkspaceTabID != id {
                 selectWorkspaceTab(id: id)
             }
@@ -5055,6 +5209,9 @@ final class AppState {
         if let explicitMode {
             return (file.status == .deleted && explicitMode == .sourceOnly) ? .unified : explicitMode
         }
+        if !isCommitFile {
+            return preferredDiffDisplayMode == .sourceOnly ? .sideBySide : preferredDiffDisplayMode
+        }
         if isMarkdownFile(file.path) {
             return .rendered
         }
@@ -5082,7 +5239,7 @@ final class AppState {
         let repoID = repo.id
         let repoPath = repo.path
         let runner = gitRunner(for: repo)
-        if diffDisplayMode == .rendered {
+        if diffDisplayMode == .rendered && diffTarget?.filePath != file.path {
             markdownWebHost.commitActiveBlockIfEditing()
         }
         syncActiveTabFromCurrentDiffState()
@@ -5180,10 +5337,13 @@ final class AppState {
                     suppressDiff: isUnversioned
                 )
                 guard !Task.isCancelled, self.activeRepoID == repoID else { return }
-                var finalMode = initialMode
-                if !isUnversioned && preferredMode == nil && finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
-                    finalMode = .unified
+                if !activateTab {
+                    let targetTabHasUnsaved = self.workspaceTabs.first(where: { $0.id == tabID })?.hasUnsavedEdits ?? false
+                    if targetTabHasUnsaved || (self.activeWorkspaceTabID == tabID && self.hasUnsavedDiffEdits) {
+                        return
+                    }
                 }
+                let finalMode = initialMode
                 if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
                     self.workspaceTabs[idx].diffResult = parsed
                     self.workspaceTabs[idx].editedRightContent = parsed.rightContent
@@ -5380,20 +5540,67 @@ final class AppState {
     }
 
     @discardableResult
-    func saveEditedRightContent(forceOverwrite: Bool = false) async -> Bool {
-        guard let repo = activeRepo,
-              case let .workingFile(file) = diffTarget,
-              let result = diffResult,
+    func saveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> Bool {
+        var lastWaitedResult: Bool?
+        while let existing = activeSaveTask {
+            lastWaitedResult = await existing.value
+        }
+        if let lastWaitedResult, !forceOverwrite {
+            let isStillDirty: Bool
+            if let tabID, tabID != activeWorkspaceTabID {
+                isStillDirty = workspaceTabs.first(where: { $0.id == tabID })?.hasUnsavedEdits ?? false
+            } else {
+                isStillDirty = hasUnsavedDiffEdits
+            }
+            if !isStillDirty {
+                return lastWaitedResult
+            }
+        }
+
+        let task = Task { @MainActor [weak self] () -> Bool in
+            guard let self else { return false }
+            return await self.performSaveEditedRightContent(forceOverwrite: forceOverwrite, tabID: tabID)
+        }
+        activeSaveTask = task
+        let result = await task.value
+        activeSaveTask = nil
+        return result
+    }
+
+    private func performSaveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> Bool {
+        guard let repo = activeRepo else { return false }
+        let targetTabID = tabID ?? activeWorkspaceTabID
+        let isTargetingActive = (targetTabID == nil || targetTabID == activeWorkspaceTabID)
+
+        let target: DiffTarget
+        let result: DiffSideResult
+        let contentToSave: String
+        if isTargetingActive {
+            guard let activeTarget = diffTarget,
+                  let activeResult = diffResult else { return false }
+            target = activeTarget
+            result = activeResult
+            contentToSave = editedRightContent
+        } else {
+            guard let targetTabID,
+                  let idx = workspaceTabs.firstIndex(where: { $0.id == targetTabID }),
+                  let tabResult = workspaceTabs[idx].diffResult else { return false }
+            target = workspaceTabs[idx].target
+            result = tabResult
+            contentToSave = workspaceTabs[idx].editedRightContent
+        }
+
+        guard case let .workingFile(file) = target,
               result.guardReason == nil,
               !result.isTruncatedPreview,
               !result.isNonUTF8 else { return false }
         do {
-            var updatedFaithful = result.workingFaithfulFile?.applyingNormalizedText(editedRightContent)
+            var updatedFaithful = result.workingFaithfulFile?.applyingNormalizedText(contentToSave)
             let payloadData: Data
             if let faithful = updatedFaithful {
                 payloadData = faithful.serialize()
             } else {
-                guard let utf8 = editedRightContent.data(using: .utf8) else {
+                guard let utf8 = contentToSave.data(using: .utf8) else {
                     throw GitError.invalidInput("无效的 UTF-8 内容")
                 }
                 payloadData = utf8
@@ -5414,26 +5621,53 @@ final class AppState {
                 externalDiskConflictPath = nil
             }
 
+            let currentlyActive = (targetTabID == nil || targetTabID == activeWorkspaceTabID)
             if var faithful = updatedFaithful {
                 faithful.diskSHA256 = writtenHash
                 updatedFaithful = faithful
                 let refreshedResult = result.updatingWorkingFile(faithful)
-                diffResult = refreshedResult
-                editedRightContent = refreshedResult.rightContent
-                if let activeID = activeWorkspaceTabID,
-                   let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                if currentlyActive {
+                    diffResult = refreshedResult
+                    if editedRightContent == contentToSave {
+                        editedRightContent = refreshedResult.rightContent
+                        hasUnsavedDiffEdits = false
+                    } else {
+                        hasUnsavedDiffEdits = (editedRightContent != refreshedResult.rightContent)
+                    }
+                    if let activeID = activeWorkspaceTabID,
+                       let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                        workspaceTabs[idx].diffResult = refreshedResult
+                        workspaceTabs[idx].editedRightContent = editedRightContent
+                        workspaceTabs[idx].hasUnsavedEdits = hasUnsavedDiffEdits
+                    }
+                } else if let targetTabID,
+                          let idx = workspaceTabs.firstIndex(where: { $0.id == targetTabID }) {
                     workspaceTabs[idx].diffResult = refreshedResult
-                    workspaceTabs[idx].editedRightContent = refreshedResult.rightContent
-                    workspaceTabs[idx].hasUnsavedEdits = false
+                    if workspaceTabs[idx].editedRightContent == contentToSave {
+                        workspaceTabs[idx].editedRightContent = refreshedResult.rightContent
+                        workspaceTabs[idx].hasUnsavedEdits = false
+                    } else {
+                        workspaceTabs[idx].hasUnsavedEdits = (workspaceTabs[idx].editedRightContent != refreshedResult.rightContent)
+                    }
                 }
             } else {
-                if let activeID = activeWorkspaceTabID,
-                   let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
-                    workspaceTabs[idx].hasUnsavedEdits = false
+                if currentlyActive {
+                    if editedRightContent == contentToSave {
+                        hasUnsavedDiffEdits = false
+                    }
+                    if let activeID = activeWorkspaceTabID,
+                       let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                        workspaceTabs[idx].editedRightContent = editedRightContent
+                        workspaceTabs[idx].hasUnsavedEdits = hasUnsavedDiffEdits
+                    }
+                } else if let targetTabID,
+                          let idx = workspaceTabs.firstIndex(where: { $0.id == targetTabID }) {
+                    if workspaceTabs[idx].editedRightContent == contentToSave {
+                        workspaceTabs[idx].hasUnsavedEdits = false
+                    }
                 }
             }
 
-            hasUnsavedDiffEdits = false
             statusBanner = "已保存 \(file.path)"
             if isDetachedEditorWindow {
                 onDetachedFileSaved?(self, repo.id)
@@ -5566,7 +5800,63 @@ final class AppState {
 
     // MARK: - Markdown Render-First Hybrid Editor Actions
 
-    func updateMarkdownBlockDraft(startLine: Int, endLine: Int, draftText: String) {
+    func autoSaveMarkdownOnBlurIfNeeded(expectedFilePath: String? = nil) {
+        guard hasUnsavedDiffEdits,
+              case let .workingFile(file) = diffTarget,
+              isMarkdownFile(file.path),
+              expectedFilePath == nil || expectedFilePath!.isEmpty || expectedFilePath == file.path,
+              let result = diffResult,
+              result.guardReason == nil,
+              !result.isTruncatedPreview,
+              !result.isNonUTF8,
+              externalDiskConflictPath != file.path else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            _ = await self?.saveEditedRightContent()
+        }
+    }
+
+    private func flushActiveMarkdownBlockIntoState() async {
+        guard diffDisplayMode == .rendered,
+              let flushed = await markdownWebHost.flushActiveBlockEditIfEditing() else {
+            return
+        }
+        if flushed.changed {
+            commitMarkdownBlockEdit(
+                filePath: flushed.filePath,
+                startLine: flushed.startLine,
+                endLine: flushed.endLine,
+                newText: flushed.text,
+                autoSave: false
+            )
+        } else if flushed.hadDraft {
+            updateMarkdownBlockDraft(
+                filePath: flushed.filePath,
+                startLine: flushed.startLine,
+                endLine: flushed.endLine,
+                draftText: flushed.text
+            )
+        }
+    }
+
+    func flushAndAutoSaveActiveMarkdownIfNeeded() async {
+        await flushActiveMarkdownBlockIntoState()
+        guard hasUnsavedDiffEdits,
+              case let .workingFile(file) = diffTarget,
+              isMarkdownFile(file.path),
+              let result = diffResult,
+              result.guardReason == nil,
+              !result.isTruncatedPreview,
+              !result.isNonUTF8,
+              externalDiskConflictPath != file.path else {
+            return
+        }
+        _ = await saveEditedRightContent()
+    }
+
+    func updateMarkdownBlockDraft(filePath: String = "", startLine: Int, endLine: Int, draftText: String) {
+        guard filePath.isEmpty || diffTarget?.filePath == filePath else { return }
         let previewText = markdownSession.previewNormalizedText(
             startLine: startLine,
             endLine: endLine,
@@ -5575,7 +5865,14 @@ final class AppState {
         updateEditedRightContent(previewText)
     }
 
-    func commitMarkdownBlockEdit(startLine: Int, endLine: Int, newText: String) {
+    func commitMarkdownBlockEdit(
+        filePath: String = "",
+        startLine: Int,
+        endLine: Int,
+        newText: String,
+        autoSave: Bool = true
+    ) {
+        guard filePath.isEmpty || diffTarget?.filePath == filePath else { return }
         let (updatedFaithful, doc) = markdownSession.commitBlockPatch(
             startLine: startLine,
             endLine: endLine,
@@ -5584,6 +5881,9 @@ final class AppState {
         markdownHeadings = doc.headings
         updateEditedRightContent(updatedFaithful.normalizedText)
         markdownDocumentSyncToken += 1
+        if autoSave {
+            autoSaveMarkdownOnBlurIfNeeded(expectedFilePath: filePath)
+        }
     }
 
     func toggleMarkdownTaskCheckbox(atLine line: Int) {

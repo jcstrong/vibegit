@@ -40,31 +40,52 @@ struct MainView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
 
-            // Floating auto-dismiss status Toast (replaces permanent green text in TopBar)
-            if let banner = appState.statusBanner, !banner.isEmpty {
+            // Floating status / batch session commit HUD (elevated glass card)
+            if appState.batchCommitProgress != nil || (appState.statusBanner?.isEmpty == false) {
                 VStack {
                     Spacer()
-                    StatusToastView(
-                        message: banner,
-                        actionTitle: appState.pendingTriggeredRunConfig != nil ? "立即运行" : nil,
-                        onAction: {
-                            if let cfg = appState.pendingTriggeredRunConfig {
-                                appState.pendingTriggeredRunConfig = nil
-                                appState.statusBanner = nil
-                                appState.runConfiguration(cfg)
+                    if let progress = appState.batchCommitProgress {
+                        BatchSessionCommitFloatingHUD(
+                            progress: progress,
+                            onCancel: {
+                                appState.cancelSequentialCommitBySessions()
                             }
-                        },
-                        onDismiss: {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                appState.pendingTriggeredRunConfig = nil
-                                appState.statusBanner = nil
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 24)
+                        .transition(
+                            .move(edge: .bottom)
+                                .combined(with: .scale(scale: 0.94))
+                                .combined(with: .opacity)
+                        )
+                    } else if let banner = appState.statusBanner, !banner.isEmpty {
+                        StatusToastView(
+                            message: banner,
+                            actionTitle: appState.pendingTriggeredRunConfig != nil ? "立即运行" : nil,
+                            onAction: {
+                                if let cfg = appState.pendingTriggeredRunConfig {
+                                    appState.pendingTriggeredRunConfig = nil
+                                    appState.statusBanner = nil
+                                    appState.runConfiguration(cfg)
+                                }
+                            },
+                            onDismiss: {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    appState.pendingTriggeredRunConfig = nil
+                                    appState.statusBanner = nil
+                                }
                             }
-                        }
-                    )
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 24)
+                        .transition(
+                            .move(edge: .bottom)
+                                .combined(with: .scale(scale: 0.94))
+                                .combined(with: .opacity)
+                        )
+                    }
                 }
-                .allowsHitTesting(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .zIndex(90)
             }
 
@@ -74,6 +95,7 @@ struct MainView: View {
                     .zIndex(100)
             }
         }
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: appState.batchCommitProgress)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.statusBanner)
         .onChange(of: appState.statusBanner) { _, newValue in
             scheduleToastAutoDismiss(for: newValue)
@@ -371,7 +393,147 @@ struct MainView: View {
     }
 }
 
+struct BatchSessionCommitFloatingHUD: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isCancelHovered = false
+
+    let progress: AppState.BatchSessionCommitProgress
+    let onCancel: () -> Void
+
+    private var phaseLabel: String {
+        progress.phase == .generatingMessage ? "正在生成提交信息" : "正在提交更改"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let rimGradient = LinearGradient(
+            colors: colorScheme == .dark
+                ? [Color.white.opacity(0.24), Color.white.opacity(0.08)]
+                : [Color.white.opacity(0.95), Color.black.opacity(0.10)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(XcodeTheme.brandAccent.opacity(colorScheme == .dark ? 0.20 : 0.14))
+                        .frame(width: 22, height: 22)
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                }
+
+                Text("按 Session 依次提交")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Text("\(progress.currentStep)/\(progress.totalSteps)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(XcodeTheme.brandAccent)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(XcodeTheme.brandAccent.opacity(colorScheme == .dark ? 0.18 : 0.12))
+                    )
+
+                Spacer(minLength: 8)
+
+                Button(action: onCancel) {
+                    Text("取消")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isCancelHovered ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    isCancelHovered
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+                                        : (colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.045))
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .onHover { isCancelHovered = $0 }
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: progress.sessionSource.systemImage)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(XcodeTheme.brandAccent.opacity(0.9))
+
+                HStack(spacing: 4) {
+                    Text(phaseLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Text("·")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary)
+                    Text(progress.sessionTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.9))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 6)
+
+                Text("\(progress.fileCount) 个文件")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    XcodeTheme.brandAccent.opacity(0.85),
+                                    XcodeTheme.brandAccent
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(geo.size.width * progress.fraction, 8))
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: progress.fraction)
+                }
+            }
+            .frame(height: 3.5)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(width: 390)
+        .background {
+            ZStack {
+                shape.fill(.ultraThickMaterial)
+                shape.fill(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.45))
+            }
+        }
+        .clipShape(shape)
+        .overlay(
+            shape
+                .strokeBorder(rimGradient, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.14), radius: 24, x: 0, y: 12)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 4, x: 0, y: 2)
+    }
+}
+
 struct StatusToastView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isDismissHovered = false
+
     let message: String
     var actionTitle: String? = nil
     var onAction: (() -> Void)? = nil
@@ -381,49 +543,105 @@ struct StatusToastView: View {
         message.contains("正在") || message.hasSuffix("...")
     }
 
+    private var isNoticeOrWarning: Bool {
+        message.contains("未检测到")
+            || message.contains("请先")
+            || message.contains("没有可")
+            || message.contains("已取消")
+            || message.contains("无法")
+    }
+
+    private var badgeTint: Color {
+        if isProgress {
+            return XcodeTheme.brandAccent
+        }
+        if isNoticeOrWarning {
+            return .orange
+        }
+        return XcodeTheme.brandAccent
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            if isProgress {
-                ProgressView()
-                    .controlSize(.mini)
-            } else {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(XcodeTheme.brandAccent)
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let rimGradient = LinearGradient(
+            colors: colorScheme == .dark
+                ? [Color.white.opacity(0.22), Color.white.opacity(0.07)]
+                : [Color.white.opacity(0.95), Color.black.opacity(0.10)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
+        HStack(spacing: 9) {
+            ZStack {
+                Circle()
+                    .fill(badgeTint.opacity(colorScheme == .dark ? 0.20 : 0.13))
+                    .frame(width: 22, height: 22)
+                if isProgress {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.72)
+                } else if isNoticeOrWarning {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(badgeTint)
+                } else {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(badgeTint)
+                }
             }
 
             Text(message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let actionTitle, let onAction {
                 Button(actionTitle, action: onAction)
                     .font(.system(size: 11, weight: .semibold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    .fixedSize()
             }
 
             if !isProgress {
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    ZStack {
+                        Circle()
+                            .fill(
+                                isDismissHovered
+                                    ? (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+                                    : Color.clear
+                            )
+                            .frame(width: 20, height: 20)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(isDismissHovered ? Color.primary : Color.secondary)
+                    }
                 }
                 .buttonStyle(.plain)
+                .onHover { isDismissHovered = $0 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            Capsule(style: .continuous)
-                .fill(XcodeTheme.islandSurface)
-        )
+        .padding(.leading, 10)
+        .padding(.trailing, isProgress ? 14 : 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 480, alignment: .leading)
+        .background {
+            ZStack {
+                shape.fill(.ultraThickMaterial)
+                shape.fill(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.45))
+            }
+        }
+        .clipShape(shape)
         .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(XcodeTheme.islandBorder, lineWidth: 1)
+            shape
+                .strokeBorder(rimGradient, lineWidth: 1)
+                .allowsHitTesting(false)
         )
-        .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.13), radius: 22, x: 0, y: 10)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.07), radius: 4, x: 0, y: 2)
     }
 }
 

@@ -501,7 +501,7 @@ private struct SessionFilterPopoverView: View {
 
                 Button {
                     isPresented = false
-                    Task { await appState.performSequentialCommitBySessions() }
+                    appState.startSequentialCommitBySessions()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles.rectangle.stack")

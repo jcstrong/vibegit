@@ -1,6 +1,6 @@
 import Foundation
 
-enum RunCommandRiskLevel: String, Codable, Sendable, Comparable, Hashable {
+public enum RunCommandRiskLevel: String, Codable, Sendable, Comparable, Hashable {
     case medium
     case high
 
@@ -11,20 +11,20 @@ enum RunCommandRiskLevel: String, Codable, Sendable, Comparable, Hashable {
         }
     }
 
-    static func < (lhs: RunCommandRiskLevel, rhs: RunCommandRiskLevel) -> Bool {
+    public static func < (lhs: RunCommandRiskLevel, rhs: RunCommandRiskLevel) -> Bool {
         lhs.rank < rhs.rank
     }
 }
 
-struct RunCommandRiskWarning: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
-    var level: RunCommandRiskLevel
-    var stepIndex: Int
-    var stepName: String
-    var reason: String
-    var matchedPattern: String
+public struct RunCommandRiskWarning: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var level: RunCommandRiskLevel
+    public var stepIndex: Int
+    public var stepName: String
+    public var reason: String
+    public var matchedPattern: String
 
-    init(
+    public init(
         id: UUID = UUID(),
         level: RunCommandRiskLevel,
         stepIndex: Int,
@@ -41,7 +41,7 @@ struct RunCommandRiskWarning: Identifiable, Codable, Equatable, Hashable, Sendab
     }
 }
 
-enum RunCommandSafetyChecker {
+public enum RunCommandSafetyChecker {
     private struct Rule {
         let level: RunCommandRiskLevel
         let pattern: String
@@ -130,7 +130,7 @@ enum RunCommandSafetyChecker {
         )
     ]
 
-    static func inspect(_ config: RunConfiguration, workspaceRoot: String? = nil) -> [RunCommandRiskWarning] {
+    public static func inspect(_ config: RunConfiguration, workspaceRoot: String? = nil) -> [RunCommandRiskWarning] {
         var warnings: [RunCommandRiskWarning] = []
         var seen = Set<String>()
 

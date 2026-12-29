@@ -1,14 +1,14 @@
 import Foundation
 
-struct RunConfigurationStore: Sendable {
-    static let projectDirectoryName = ".vibegit"
-    static let projectConfigFileName = "run-configs.json"
-    static let localOverrideFileName = "run-configs.local.json"
-    static let localOverrideExcludeEntry = ".vibegit/run-configs.local.json"
+public struct RunConfigurationStore: Sendable {
+    public static let projectDirectoryName = ".vibegit"
+    public static let projectConfigFileName = "run-configs.json"
+    public static let localOverrideFileName = "run-configs.local.json"
+    public static let localOverrideExcludeEntry = ".vibegit/run-configs.local.json"
 
-    let fileURL: URL
+    public let fileURL: URL
 
-    init(fileURL: URL? = nil) {
+    public init(fileURL: URL? = nil) {
         if let fileURL {
             self.fileURL = fileURL
         } else {
@@ -20,13 +20,13 @@ struct RunConfigurationStore: Sendable {
         }
     }
 
-    static func projectConfigURL(for repoPath: String) -> URL {
+    public static func projectConfigURL(for repoPath: String) -> URL {
         URL(fileURLWithPath: repoPath, isDirectory: true)
             .appendingPathComponent(projectDirectoryName, isDirectory: true)
             .appendingPathComponent(projectConfigFileName)
     }
 
-    static func localOverrideURL(for repoPath: String) -> URL {
+    public static func localOverrideURL(for repoPath: String) -> URL {
         URL(fileURLWithPath: repoPath, isDirectory: true)
             .appendingPathComponent(projectDirectoryName, isDirectory: true)
             .appendingPathComponent(localOverrideFileName)
@@ -34,7 +34,7 @@ struct RunConfigurationStore: Sendable {
 
     // MARK: - AppSupport Store (Selected ID, Remote Repos, Legacy Fallback)
 
-    func loadAll() -> [String: RepoRunConfigurationState] {
+    public func loadAll() -> [String: RepoRunConfigurationState] {
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let data = try? Data(contentsOf: fileURL),
               !data.isEmpty,
@@ -44,7 +44,7 @@ struct RunConfigurationStore: Sendable {
         return decoded
     }
 
-    func saveAll(_ states: [String: RepoRunConfigurationState]) {
+    public func saveAll(_ states: [String: RepoRunConfigurationState]) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
@@ -55,7 +55,7 @@ struct RunConfigurationStore: Sendable {
 
     /// Loads merged project configurations when `.vibegit/run-configs.json` (or `.local.json`) exists;
     /// otherwise falls back to the AppSupport store. Never creates `.vibegit/`.
-    func state(for repoPath: String) -> RepoRunConfigurationState? {
+    public func state(for repoPath: String) -> RepoRunConfigurationState? {
         let appSupportState = loadAll()[repoPath]
         if let projectConfigs = loadProjectConfigurations(for: repoPath) {
             return RepoRunConfigurationState(
@@ -66,14 +66,14 @@ struct RunConfigurationStore: Sendable {
         return appSupportState
     }
 
-    func saveState(_ state: RepoRunConfigurationState, for repoPath: String) {
+    public func saveState(_ state: RepoRunConfigurationState, for repoPath: String) {
         var all = loadAll()
         all[repoPath] = state
         saveAll(all)
     }
 
     /// Persists only the selected configuration ID in AppSupport without touching `.vibegit/`.
-    func saveSelectedConfigurationID(_ id: UUID?, for repoPath: String) {
+    public func saveSelectedConfigurationID(_ id: UUID?, for repoPath: String) {
         var all = loadAll()
         var entry = all[repoPath] ?? RepoRunConfigurationState()
         entry.selectedConfigurationID = id
@@ -81,7 +81,7 @@ struct RunConfigurationStore: Sendable {
         saveAll(all)
     }
 
-    func removeState(for repoPath: String) {
+    public func removeState(for repoPath: String) {
         var all = loadAll()
         guard all.removeValue(forKey: repoPath) != nil else { return }
         saveAll(all)
@@ -89,7 +89,7 @@ struct RunConfigurationStore: Sendable {
 
     // MARK: - Project-Level `.vibegit/run-configs.json` & `.local.json`
 
-    func hasProjectConfigFile(for repoPath: String) -> Bool {
+    public func hasProjectConfigFile(for repoPath: String) -> Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: Self.projectConfigURL(for: repoPath).path)
             || fm.fileExists(atPath: Self.localOverrideURL(for: repoPath).path)
@@ -97,7 +97,7 @@ struct RunConfigurationStore: Sendable {
 
     /// Reads and merges `.vibegit/run-configs.json` with optional `.vibegit/run-configs.local.json`.
     /// Returns `nil` when neither project file exists. Never creates directories or files.
-    func loadProjectConfigurations(for repoPath: String) -> [RunConfiguration]? {
+    public func loadProjectConfigurations(for repoPath: String) -> [RunConfiguration]? {
         let fm = FileManager.default
         let sharedURL = Self.projectConfigURL(for: repoPath)
         let localURL = Self.localOverrideURL(for: repoPath)
@@ -123,7 +123,7 @@ struct RunConfigurationStore: Sendable {
         return configs
     }
 
-    static func mergeLocalOverrides(
+    public static func mergeLocalOverrides(
         _ localDoc: RunLocalOverrideDocument,
         into base: [RunConfiguration]
     ) -> [RunConfiguration] {
@@ -191,7 +191,7 @@ struct RunConfigurationStore: Sendable {
 
     /// Writes shared project configurations to `<repoPath>/.vibegit/run-configs.json`.
     /// Creates `.vibegit/` strictly on this explicit save call.
-    func saveProjectConfigurations(_ configs: [RunConfiguration], for repoPath: String) {
+    public func saveProjectConfigurations(_ configs: [RunConfiguration], for repoPath: String) {
         let sharedURL = Self.projectConfigURL(for: repoPath)
         let dir = sharedURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -207,7 +207,7 @@ struct RunConfigurationStore: Sendable {
 
     /// Writes machine-local overrides to `<repoPath>/.vibegit/run-configs.local.json`
     /// and automatically registers it in `<repo>/.git/info/exclude` without touching `.gitignore`.
-    func saveLocalOverrideDocument(_ doc: RunLocalOverrideDocument, for repoPath: String) {
+    public func saveLocalOverrideDocument(_ doc: RunLocalOverrideDocument, for repoPath: String) {
         let localURL = Self.localOverrideURL(for: repoPath)
         let dir = localURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -221,7 +221,7 @@ struct RunConfigurationStore: Sendable {
     }
 
     /// Ensures `entry` is listed in `<gitDir>/info/exclude` (supports standard `.git` dir and worktree `.git` file).
-    func ensureExcludedInGitInfo(repoPath: String, entry: String) {
+    public func ensureExcludedInGitInfo(repoPath: String, entry: String) {
         let fm = FileManager.default
         guard let gitDirURL = Self.resolveGitDirectory(for: repoPath, fileManager: fm) else {
             return

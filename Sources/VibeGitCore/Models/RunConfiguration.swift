@@ -1,11 +1,11 @@
 import Foundation
 
-enum RunConfigurationSource: String, Codable, Sendable, Hashable {
+public enum RunConfigurationSource: String, Codable, Sendable, Hashable {
     case detected
     case manual
     case agent
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let raw = try container.decode(String.self)
         switch raw {
@@ -21,11 +21,11 @@ enum RunConfigurationSource: String, Codable, Sendable, Hashable {
     }
 }
 
-enum RunTaskMode: String, Codable, Sendable, Hashable, CaseIterable {
+public enum RunTaskMode: String, Codable, Sendable, Hashable, CaseIterable {
     case oneshot
     case service
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .oneshot: return "一次性流程"
         case .service: return "常驻服务"
@@ -33,11 +33,11 @@ enum RunTaskMode: String, Codable, Sendable, Hashable, CaseIterable {
     }
 }
 
-enum RunStepFailurePolicy: String, Codable, Sendable, Hashable, CaseIterable {
+public enum RunStepFailurePolicy: String, Codable, Sendable, Hashable, CaseIterable {
     case abort
     case `continue`
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .abort: return "失败即中止"
         case .continue: return "忽略并继续"
@@ -45,13 +45,13 @@ enum RunStepFailurePolicy: String, Codable, Sendable, Hashable, CaseIterable {
     }
 }
 
-struct RunEnvVar: Identifiable, Codable, Hashable, Sendable {
-    let id: UUID
-    var key: String
-    var value: String
-    var isEnabled: Bool
+public struct RunEnvVar: Identifiable, Codable, Hashable, Sendable {
+    public let id: UUID
+    public var key: String
+    public var value: String
+    public var isEnabled: Bool
 
-    init(
+    public init(
         id: UUID = UUID(),
         key: String = "",
         value: String = "",
@@ -67,7 +67,7 @@ struct RunEnvVar: Identifiable, Codable, Hashable, Sendable {
         case id, key, value, isEnabled
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.key = try container.decodeIfPresent(String.self, forKey: .key) ?? ""
@@ -76,16 +76,16 @@ struct RunEnvVar: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-struct RunStep: Identifiable, Codable, Hashable, Sendable {
-    var id: UUID
-    var name: String
-    var command: String
-    var workingDirectory: String
-    var environmentVariables: [RunEnvVar]
-    var onFailure: RunStepFailurePolicy
-    var timeoutSeconds: Int?
+public struct RunStep: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var command: String
+    public var workingDirectory: String
+    public var environmentVariables: [RunEnvVar]
+    public var onFailure: RunStepFailurePolicy
+    public var timeoutSeconds: Int?
 
-    init(
+    public init(
         id: UUID = UUID(),
         name: String = "",
         command: String,
@@ -103,7 +103,7 @@ struct RunStep: Identifiable, Codable, Hashable, Sendable {
         self.timeoutSeconds = timeoutSeconds
     }
 
-    var displayName: String {
+    public var displayName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             return trimmed
@@ -116,7 +116,7 @@ struct RunStep: Identifiable, Codable, Hashable, Sendable {
         case id, name, command, workingDirectory, environmentVariables, onFailure, timeoutSeconds
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
@@ -128,12 +128,12 @@ struct RunStep: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-enum RunRestartPolicy: String, Codable, Sendable, Hashable, CaseIterable {
+public enum RunRestartPolicy: String, Codable, Sendable, Hashable, CaseIterable {
     case gracefulPortKill
     case processNameKill
     case none
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .gracefulPortKill: return "释放端口后重启"
         case .processNameKill: return "终止同名进程后重启"
@@ -142,13 +142,13 @@ enum RunRestartPolicy: String, Codable, Sendable, Hashable, CaseIterable {
     }
 }
 
-struct RunPostStartAction: Codable, Hashable, Sendable {
-    var healthCheckURL: String?
-    var healthCheckTimeoutSeconds: Int
-    var openURLOnReady: String?
-    var notifyOnComplete: Bool
+public struct RunPostStartAction: Codable, Hashable, Sendable {
+    public var healthCheckURL: String?
+    public var healthCheckTimeoutSeconds: Int
+    public var openURLOnReady: String?
+    public var notifyOnComplete: Bool
 
-    init(
+    public init(
         healthCheckURL: String? = nil,
         healthCheckTimeoutSeconds: Int = 30,
         openURLOnReady: String? = nil,
@@ -164,7 +164,7 @@ struct RunPostStartAction: Codable, Hashable, Sendable {
         case healthCheckURL, healthCheckTimeoutSeconds, openURLOnReady, notifyOnComplete
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.healthCheckURL = try container.decodeIfPresent(String.self, forKey: .healthCheckURL)
         self.healthCheckTimeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .healthCheckTimeoutSeconds) ?? 30
@@ -173,14 +173,14 @@ struct RunPostStartAction: Codable, Hashable, Sendable {
     }
 }
 
-struct RunLifecycleConfig: Codable, Hashable, Sendable {
-    var port: Int?
-    var processName: String?
-    var restartPolicy: RunRestartPolicy
-    var gracefulTimeoutSeconds: Int
-    var postStart: RunPostStartAction?
+public struct RunLifecycleConfig: Codable, Hashable, Sendable {
+    public var port: Int?
+    public var processName: String?
+    public var restartPolicy: RunRestartPolicy
+    public var gracefulTimeoutSeconds: Int
+    public var postStart: RunPostStartAction?
 
-    init(
+    public init(
         port: Int? = nil,
         processName: String? = nil,
         restartPolicy: RunRestartPolicy = .gracefulPortKill,
@@ -198,7 +198,7 @@ struct RunLifecycleConfig: Codable, Hashable, Sendable {
         case port, processName, restartPolicy, gracefulTimeoutSeconds, postStart
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.port = try container.decodeIfPresent(Int.self, forKey: .port)
         self.processName = try container.decodeIfPresent(String.self, forKey: .processName)
@@ -208,11 +208,11 @@ struct RunLifecycleConfig: Codable, Hashable, Sendable {
     }
 }
 
-enum RunWatchAction: String, Codable, Sendable, Hashable, CaseIterable {
+public enum RunWatchAction: String, Codable, Sendable, Hashable, CaseIterable {
     case prompt
     case autoRun
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .prompt: return "提示重新运行"
         case .autoRun: return "自动执行"
@@ -220,13 +220,13 @@ enum RunWatchAction: String, Codable, Sendable, Hashable, CaseIterable {
     }
 }
 
-struct RunTriggerConfig: Codable, Hashable, Sendable {
-    var watchPaths: [String]
-    var watchAction: RunWatchAction
-    var onGitCommit: Bool
-    var onBranchSwitch: Bool
+public struct RunTriggerConfig: Codable, Hashable, Sendable {
+    public var watchPaths: [String]
+    public var watchAction: RunWatchAction
+    public var onGitCommit: Bool
+    public var onBranchSwitch: Bool
 
-    init(
+    public init(
         watchPaths: [String] = [],
         watchAction: RunWatchAction = .prompt,
         onGitCommit: Bool = false,
@@ -242,7 +242,7 @@ struct RunTriggerConfig: Codable, Hashable, Sendable {
         case watchPaths, watchAction, onGitCommit, onBranchSwitch
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.watchPaths = try container.decodeIfPresent([String].self, forKey: .watchPaths) ?? []
         self.watchAction = try container.decodeIfPresent(RunWatchAction.self, forKey: .watchAction) ?? .prompt
@@ -251,7 +251,7 @@ struct RunTriggerConfig: Codable, Hashable, Sendable {
     }
 
     /// Returns `true` if any changed relative path matches one of `watchPaths` (prefix, exact match, or `*` glob).
-    func matchesWatchPaths(_ relativePaths: [String]) -> Bool {
+    public func matchesWatchPaths(_ relativePaths: [String]) -> Bool {
         let patterns = watchPaths
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
@@ -289,14 +289,14 @@ struct RunTriggerConfig: Codable, Hashable, Sendable {
 
 // MARK: - Runtime Execution State
 
-enum RunStepStatus: Equatable, Sendable {
+public enum RunStepStatus: Equatable, Sendable {
     case pending
     case running(startedAt: Date)
     case succeeded(durationMs: Int)
     case failed(exitCode: Int32, durationMs: Int)
     case skipped
 
-    var isFinished: Bool {
+    public var isFinished: Bool {
         switch self {
         case .succeeded, .failed, .skipped:
             return true
@@ -306,13 +306,13 @@ enum RunStepStatus: Equatable, Sendable {
     }
 }
 
-struct RunStepExecutionState: Identifiable, Equatable, Sendable {
-    let id: UUID
-    let stepIndex: Int
-    var name: String
-    var status: RunStepStatus
+public struct RunStepExecutionState: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let stepIndex: Int
+    public var name: String
+    public var status: RunStepStatus
 
-    init(
+    public init(
         id: UUID = UUID(),
         stepIndex: Int,
         name: String,
@@ -325,7 +325,7 @@ struct RunStepExecutionState: Identifiable, Equatable, Sendable {
     }
 }
 
-enum RunPortStatus: Equatable, Sendable {
+public enum RunPortStatus: Equatable, Sendable {
     case idle
     case starting
     case listening(port: Int)
@@ -335,24 +335,24 @@ enum RunPortStatus: Equatable, Sendable {
 
 // MARK: - RunConfiguration
 
-struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
-    let id: UUID
-    var name: String
-    var description: String
-    var mode: RunTaskMode
-    var steps: [RunStep]
-    var workingDirectory: String
-    var environmentVariables: [RunEnvVar]
-    var lifecycle: RunLifecycleConfig?
-    var triggers: RunTriggerConfig?
-    var source: RunConfigurationSource
+public struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var description: String
+    public var mode: RunTaskMode
+    public var steps: [RunStep]
+    public var workingDirectory: String
+    public var environmentVariables: [RunEnvVar]
+    public var lifecycle: RunLifecycleConfig?
+    public var triggers: RunTriggerConfig?
+    public var source: RunConfigurationSource
     /// Runtime-only marker for entries originating from `.vibegit/run-configs.local.json`.
-    var isLocalOverride: Bool
+    public var isLocalOverride: Bool
     /// Runtime-only marker for extra configurations that exist solely in `.vibegit/run-configs.local.json`.
-    var isLocalOnly: Bool
+    public var isLocalOnly: Bool
 
     /// Backward-compatible single-command accessor mapped to the first step.
-    var command: String {
+    public var command: String {
         get { steps.first?.command ?? "" }
         set {
             if steps.isEmpty {
@@ -363,7 +363,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
-    init(
+    public init(
         id: UUID = UUID(),
         name: String,
         description: String = "",
@@ -392,7 +392,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
     }
 
     /// Backward-compatible initializer for single-command configurations.
-    init(
+    public init(
         id: UUID = UUID(),
         name: String,
         command: String,
@@ -428,7 +428,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
         case source
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         let decodedName = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
@@ -452,7 +452,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
-    func encode(to encoder: Encoder) throws {
+    public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
@@ -469,20 +469,20 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
     }
 
     /// Steps with non-empty commands ready to execute.
-    var effectiveSteps: [RunStep] {
+    public var effectiveSteps: [RunStep] {
         steps.filter { !$0.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    var hasExecutableSteps: Bool {
+    public var hasExecutableSteps: Bool {
         !effectiveSteps.isEmpty
     }
 
-    var targetPort: Int? {
+    public var targetPort: Int? {
         guard let port = lifecycle?.port, port > 0, port <= 65535 else { return nil }
         return port
     }
 
-    var displayName: String {
+    public var displayName: String {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedName.isEmpty {
             return trimmedName
@@ -491,7 +491,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
         return trimmedCommand.isEmpty ? "未命名配置" : trimmedCommand
     }
 
-    var commandSummary: String {
+    public var commandSummary: String {
         let active = effectiveSteps
         guard !active.isEmpty else { return "" }
         if active.count == 1 {
@@ -500,7 +500,7 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
         return "\(active.count) 步: \(active.map(\.displayName).joined(separator: " → "))"
     }
 
-    func resolvedWorkingDirectory(repoPath: String) -> String {
+    public func resolvedWorkingDirectory(repoPath: String) -> String {
         let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "." {
             return repoPath
@@ -514,11 +514,11 @@ struct RunConfiguration: Identifiable, Codable, Hashable, Sendable {
 
 // MARK: - Project & Local Override Documents
 
-struct RunConfigFileDocument: Codable, Equatable, Sendable {
-    var schemaVersion: Int
-    var configurations: [RunConfiguration]
+public struct RunConfigFileDocument: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var configurations: [RunConfiguration]
 
-    init(schemaVersion: Int = 2, configurations: [RunConfiguration] = []) {
+    public init(schemaVersion: Int = 2, configurations: [RunConfiguration] = []) {
         self.schemaVersion = schemaVersion
         self.configurations = configurations
     }
@@ -527,22 +527,22 @@ struct RunConfigFileDocument: Codable, Equatable, Sendable {
         case schemaVersion, configurations
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 2
         self.configurations = try container.decodeIfPresent([RunConfiguration].self, forKey: .configurations) ?? []
     }
 }
 
-struct RunLocalOverrideEntry: Codable, Equatable, Sendable {
-    var id: UUID?
-    var name: String?
-    var port: Int?
-    var workingDirectory: String?
-    var environmentVariables: [RunEnvVar]?
-    var disabled: Bool?
+public struct RunLocalOverrideEntry: Codable, Equatable, Sendable {
+    public var id: UUID?
+    public var name: String?
+    public var port: Int?
+    public var workingDirectory: String?
+    public var environmentVariables: [RunEnvVar]?
+    public var disabled: Bool?
 
-    init(
+    public init(
         id: UUID? = nil,
         name: String? = nil,
         port: Int? = nil,
@@ -559,12 +559,12 @@ struct RunLocalOverrideEntry: Codable, Equatable, Sendable {
     }
 }
 
-struct RunLocalOverrideDocument: Codable, Equatable, Sendable {
-    var schemaVersion: Int
-    var overrides: [RunLocalOverrideEntry]
-    var extraConfigurations: [RunConfiguration]
+public struct RunLocalOverrideDocument: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var overrides: [RunLocalOverrideEntry]
+    public var extraConfigurations: [RunConfiguration]
 
-    init(
+    public init(
         schemaVersion: Int = 2,
         overrides: [RunLocalOverrideEntry] = [],
         extraConfigurations: [RunConfiguration] = []
@@ -578,7 +578,7 @@ struct RunLocalOverrideDocument: Codable, Equatable, Sendable {
         case schemaVersion, overrides, extraConfigurations
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 2
         self.overrides = try container.decodeIfPresent([RunLocalOverrideEntry].self, forKey: .overrides) ?? []
@@ -586,11 +586,11 @@ struct RunLocalOverrideDocument: Codable, Equatable, Sendable {
     }
 }
 
-struct RepoRunConfigurationState: Codable, Equatable, Sendable {
-    var configurations: [RunConfiguration]
-    var selectedConfigurationID: UUID?
+public struct RepoRunConfigurationState: Codable, Equatable, Sendable {
+    public var configurations: [RunConfiguration]
+    public var selectedConfigurationID: UUID?
 
-    init(
+    public init(
         configurations: [RunConfiguration] = [],
         selectedConfigurationID: UUID? = nil
     ) {

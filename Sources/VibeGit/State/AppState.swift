@@ -404,7 +404,9 @@ final class AppState {
     /// Maps repo-relative file path -> SHA-256 hex digest of our most recent write,
     /// replacing the racy global time-window watcher suppression.
     private var lastSelfWriteHashByPath: [String: String] = [:]
-    private var activeSaveTask: Task<Bool, Never>? = nil
+    private var activeSaveTask: Task<(saved: Bool, savedRepoID: String?), Never>? = nil
+    private var activeSaveToken: UUID? = nil
+    private var foregroundDiffLoadCount: Int = 0
     /// Non-nil when a CAS save or FSEvents reload detects overlapping external disk edits.
     var externalDiskConflictPath: String? = nil
     private var lastKnownHeadHash: String?
@@ -5236,6 +5238,17 @@ final class AppState {
         activateTab: Bool = true
     ) async {
         guard let repo = activeRepo else { return }
+        if !activateTab && foregroundDiffLoadCount > 0 {
+            return
+        }
+        if activateTab {
+            foregroundDiffLoadCount += 1
+        }
+        defer {
+            if activateTab {
+                foregroundDiffLoadCount = max(0, foregroundDiffLoadCount - 1)
+            }
+        }
         let repoID = repo.id
         let repoPath = repo.path
         let runner = gitRunner(for: repo)
@@ -5543,7 +5556,7 @@ final class AppState {
     func saveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> Bool {
         var lastWaitedResult: Bool?
         while let existing = activeSaveTask {
-            lastWaitedResult = await existing.value
+            lastWaitedResult = await existing.value.saved
         }
         if let lastWaitedResult, !forceOverwrite {
             let isStillDirty: Bool
@@ -5557,18 +5570,32 @@ final class AppState {
             }
         }
 
-        let task = Task { @MainActor [weak self] () -> Bool in
-            guard let self else { return false }
+        let saveToken = UUID()
+        let task = Task { @MainActor [weak self] () -> (saved: Bool, savedRepoID: String?) in
+            guard let self else { return (false, nil) }
+            defer {
+                if self.activeSaveToken == saveToken {
+                    self.activeSaveTask = nil
+                    self.activeSaveToken = nil
+                }
+            }
             return await self.performSaveEditedRightContent(forceOverwrite: forceOverwrite, tabID: tabID)
         }
+        activeSaveToken = saveToken
         activeSaveTask = task
-        let result = await task.value
-        activeSaveTask = nil
-        return result
+        let outcome = await task.value
+        if outcome.saved, let repoID = outcome.savedRepoID {
+            if isDetachedEditorWindow {
+                onDetachedFileSaved?(self, repoID)
+            } else {
+                await refreshWorkingStatusOnly()
+            }
+        }
+        return outcome.saved
     }
 
-    private func performSaveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> Bool {
-        guard let repo = activeRepo else { return false }
+    private func performSaveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> (saved: Bool, savedRepoID: String?) {
+        guard let repo = activeRepo else { return (false, nil) }
         let targetTabID = tabID ?? activeWorkspaceTabID
         let isTargetingActive = (targetTabID == nil || targetTabID == activeWorkspaceTabID)
 
@@ -5577,14 +5604,14 @@ final class AppState {
         let contentToSave: String
         if isTargetingActive {
             guard let activeTarget = diffTarget,
-                  let activeResult = diffResult else { return false }
+                  let activeResult = diffResult else { return (false, nil) }
             target = activeTarget
             result = activeResult
             contentToSave = editedRightContent
         } else {
             guard let targetTabID,
                   let idx = workspaceTabs.firstIndex(where: { $0.id == targetTabID }),
-                  let tabResult = workspaceTabs[idx].diffResult else { return false }
+                  let tabResult = workspaceTabs[idx].diffResult else { return (false, nil) }
             target = workspaceTabs[idx].target
             result = tabResult
             contentToSave = workspaceTabs[idx].editedRightContent
@@ -5593,7 +5620,7 @@ final class AppState {
         guard case let .workingFile(file) = target,
               result.guardReason == nil,
               !result.isTruncatedPreview,
-              !result.isNonUTF8 else { return false }
+              !result.isNonUTF8 else { return (false, nil) }
         do {
             var updatedFaithful = result.workingFaithfulFile?.applyingNormalizedText(contentToSave)
             let payloadData: Data
@@ -5669,23 +5696,18 @@ final class AppState {
             }
 
             statusBanner = "已保存 \(file.path)"
-            if isDetachedEditorWindow {
-                onDetachedFileSaved?(self, repo.id)
-            } else {
-                await refreshWorkingStatusOnly()
-            }
-            return true
+            return (true, repo.id)
         } catch let writeError as FaithfulWriteError {
             if case .diskConflict = writeError {
                 externalDiskConflictPath = file.path
                 statusBanner = "保存已暂停：\(file.path) 在磁盘上已被外部进程修改，请选择保留本地或重新加载"
-                return false
+                return (false, nil)
             }
             reportError(writeError, title: "保存文件失败")
-            return false
+            return (false, nil)
         } catch {
             reportError(error, title: "保存文件失败")
-            return false
+            return (false, nil)
         }
     }
 

@@ -175,7 +175,7 @@ public enum AgentPreset: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public var defaultUtilityModel: String {
         switch self {
-        case .claudeCode: return "haiku"
+        case .claudeCode: return ""
         case .antigravity: return ""
         case .opencode: return ""
         case .codex: return "gpt-5.1-codex-mini"

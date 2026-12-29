@@ -1450,11 +1450,18 @@ struct AgentSessionTests {
         let explicitAgyCmd = try AgentBridge.buildHeadlessCommand(config: loaded).command
         #expect(explicitAgyCmd == "agy --output-format text --disable-slash-commands --model 'gemini-4-neon-low' --effort low -p=\"$(cat)\"")
 
+        #expect(AgentPreset.claudeCode.defaultUtilityModel == "")
         let claudeDefault = AgentConfig(preset: .claudeCode)
         let claudeCmd = try AgentBridge.buildHeadlessCommand(config: claudeDefault).command
         #expect(claudeCmd.contains("--no-session-persistence"))
-        #expect(claudeCmd.contains("--model 'haiku'"))
+        #expect(!claudeCmd.contains("--model"))
         #expect(claudeCmd.contains("--effort low"))
+
+        let claudeHaiku = AgentConfig(preset: .claudeCode, utilityModel: "haiku")
+        let claudeHaikuCmd = try AgentBridge.buildHeadlessCommand(config: claudeHaiku).command
+        #expect(claudeHaikuCmd.contains("--no-session-persistence"))
+        #expect(claudeHaikuCmd.contains("--model 'haiku'"))
+        #expect(claudeHaikuCmd.contains("--effort low"))
 
         let agyDefault = AgentConfig(preset: .antigravity)
         let agyCmd = try AgentBridge.buildHeadlessCommand(config: agyDefault).command
@@ -1845,5 +1852,220 @@ struct AgentSessionTests {
         let checked = Set(state.workingChanges.filter(\.isChecked).map(\.path))
         #expect(checked == Set(["Sources/Manual.txt", "Package.resolved"]))
         #expect(state.activeSessionFilterTitle == nil)
+    }
+
+    @Test("AgentBridge.formatNonZeroExitDetail prioritizes stdout when stderr only contains unrecognized_model noise")
+    func formatNonZeroExitDetailPrioritization() {
+        #expect(
+            AgentBridge.formatNonZeroExitDetail(stdout: "", stderr: "real stderr error\n")
+                == "real stderr error"
+        )
+        #expect(
+            AgentBridge.formatNonZeroExitDetail(stdout: "real stdout error\n", stderr: "")
+                == "real stdout error"
+        )
+        let noise = "[claude-code:unrecognized_model] {\"model\":\"zai/glm-5.3-flash:max[1m]\",\"query_source\":\"sdk\"}"
+        #expect(
+            AgentBridge.formatNonZeroExitDetail(stdout: "API Error: timeout", stderr: noise)
+                == "API Error: timeout\n\(noise)"
+        )
+        #expect(
+            AgentBridge.formatNonZeroExitDetail(stdout: "some stdout", stderr: "fatal: bad flag")
+                == "fatal: bad flag\nsome stdout"
+        )
+    }
+
+    private actor ScriptedScanProvider: AgentSessionProvider {
+        let id: String
+        let source: AgentSessionSource
+        let displayName: String
+        nonisolated let homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        nonisolated let executableOverride: String? = nil
+        nonisolated let dataDirectoryOverride: URL? = nil
+        private let results: [Result<[AgentSessionItem], AgentSessionProviderError>]
+        private let editedBySessionID: [String: Set<String>]
+        private(set) var fetchCount = 0
+
+        init(
+            id: String,
+            source: AgentSessionSource,
+            results: [Result<[AgentSessionItem], AgentSessionProviderError>],
+            editedBySessionID: [String: Set<String>] = [:]
+        ) {
+            self.id = id
+            self.source = source
+            self.displayName = source.displayName
+            self.results = results
+            self.editedBySessionID = editedBySessionID
+        }
+
+        func fetchSessions(query: AgentSessionQuery) async throws -> [AgentSessionItem] {
+            let idx = min(fetchCount, results.count - 1)
+            fetchCount += 1
+            return try results[idx].get()
+        }
+
+        func editedFilePaths(
+            for item: AgentSessionItem,
+            since: Date?,
+            directory: String,
+            candidateRelativePaths: Set<String>
+        ) async -> Set<String> {
+            (editedBySessionID[item.sessionID] ?? []).intersection(candidateRelativePaths)
+        }
+
+        nonisolated func resumeCommand(for item: AgentSessionItem) -> String { "stub" }
+        nonisolated func newSessionCommand(in directory: String) -> String { "stub" }
+    }
+
+    @Test("scanMatchingSessionsDetailed retries once on transient errors and flags persistent failures only")
+    func scanMatchingSessionsRetriesAndFailedProviderIDs() async {
+        let now = Date()
+        let repoPath = "/tmp/retry-scan-repo"
+        let claudeItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "c1",
+            title: "Claude Session",
+            directory: repoPath,
+            updatedAt: now
+        )
+        let retryOnceProvider = ScriptedScanProvider(
+            id: "claude",
+            source: .claude,
+            results: [
+                .failure(.io(message: "database is locked")),
+                .success([claudeItem])
+            ],
+            editedBySessionID: ["c1": ["A.swift"]]
+        )
+        let persistentFailProvider = ScriptedScanProvider(
+            id: "opencode",
+            source: .opencode,
+            results: [
+                .failure(.io(message: "busy")),
+                .failure(.io(message: "still busy"))
+            ]
+        )
+        let notInstalledProvider = ScriptedScanProvider(
+            id: "codex",
+            source: .codex,
+            results: [.failure(.notInstalled(executable: "codex"))]
+        )
+        let missingDataProvider = ScriptedScanProvider(
+            id: "antigravityCLI",
+            source: .antigravityCLI,
+            results: [.failure(.dataNotFound(path: "/nonexistent"))]
+        )
+
+        let result = await AgentSessionStore.scanMatchingSessionsDetailed(
+            providers: [retryOnceProvider, persistentFailProvider, notInstalledProvider, missingDataProvider],
+            directory: repoPath,
+            dirtyRelativePaths: ["A.swift"]
+        )
+
+        #expect(await retryOnceProvider.fetchCount == 2)
+        #expect(await persistentFailProvider.fetchCount == 2)
+        #expect(await notInstalledProvider.fetchCount == 1)
+        #expect(await missingDataProvider.fetchCount == 1)
+        #expect(result.matches.map(\.session.sessionID) == ["c1"])
+        #expect(result.failedProviderIDs == Set(["opencode"]))
+    }
+
+    @Test("AppState preserves cached matches across transient scan failures and failed sequential commit with 0 commits")
+    @MainActor
+    func appStatePreservesMatchesOnTransientFailureAndFailedCommit() async throws {
+        let root = try makeTempDirectory(prefix: "preserve-matches-test")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        try runGit(["init"], in: repo)
+        try runGit(["config", "user.name", "Test User"], in: repo)
+        try runGit(["config", "user.email", "test@example.com"], in: repo)
+
+        try "init\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "init\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try runGit(["add", "."], in: repo)
+        try runGit(["commit", "-m", "chore: initial"], in: repo)
+
+        try "changed A\n".write(to: repo.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "changed B\n".write(to: repo.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+
+        let now = Date()
+        let claudeItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "claude-1",
+            title: "Claude Work",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(10)
+        )
+        let opencodeItem = AgentSessionItem(
+            source: .opencode,
+            sessionID: "opencode-1",
+            title: "OpenCode Work",
+            directory: repo.path,
+            updatedAt: now.addingTimeInterval(20)
+        )
+
+        let claudeProvider = ScriptedScanProvider(
+            id: "claude",
+            source: .claude,
+            results: [.success([claudeItem])],
+            editedBySessionID: ["claude-1": ["A.swift"]]
+        )
+        let flakyOpencodeProvider = ScriptedScanProvider(
+            id: "opencode",
+            source: .opencode,
+            results: [
+                .success([opencodeItem]),
+                .failure(.io(message: "SQLITE_BUSY")),
+                .failure(.io(message: "SQLITE_BUSY"))
+            ],
+            editedBySessionID: ["opencode-1": ["B.swift"]]
+        )
+        let store = AgentSessionStore(providers: [claudeProvider, flakyOpencodeProvider])
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            enableIPCServer: false,
+            agentSessionStore: store,
+            commitMessageGenerateHandler: { _, _, _, _ in
+                throw AgentBridgeError.nonZeroExit(code: 1, stderr: "boom")
+            }
+        )
+        defer { state.terminateAllTerminals() }
+        state.agentConfig.preset = .claudeCode
+
+        let repoItem = RepoItem(
+            name: "repo",
+            path: repo.path,
+            branch: "main",
+            dirtyCount: 2,
+            worktrees: [],
+            isWorktree: false
+        )
+        state.repos = [repoItem]
+        state.activeRepoID = repoItem.id
+        await state.refreshActiveRepo(forceReloadLog: true)
+
+        await state.scanSessionsForWorkingChanges()
+        #expect(Set(state.sessionFilterMatches.map(\.session.sessionID)) == Set(["claude-1", "opencode-1"]))
+        #expect(state.unattributedWorkingPaths.isEmpty)
+
+        // Second scan hits transient failures for opencode; cached match must be preserved.
+        await state.scanSessionsForWorkingChanges()
+        #expect(Set(state.sessionFilterMatches.map(\.session.sessionID)) == Set(["claude-1", "opencode-1"]))
+        #expect(state.unattributedWorkingPaths.isEmpty)
+
+        // Failed sequential commit with 0 commits must keep existing sessionFilterMatches intact.
+        let committed = await state.performSequentialCommitBySessions()
+        #expect(committed == 0)
+        #expect(Set(state.sessionFilterMatches.map(\.session.sessionID)) == Set(["claude-1", "opencode-1"]))
+        #expect(state.errorMessage?.contains("boom") == true)
     }
 }

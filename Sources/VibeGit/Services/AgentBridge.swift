@@ -73,6 +73,14 @@ private final class LockedProcessBox: @unchecked Sendable {
     }
 }
 
+struct AgentCLIExecutionOutcome: Sendable {
+    let command: String
+    let exitCode: Int32?
+    let stdout: String
+    let stderr: String
+    let error: AgentBridgeError?
+}
+
 /// Bridges VibeGit UI buttons to locally installed, already-authenticated Agent CLIs.
 struct AgentBridge: Sendable {
     static func resolveLoginShell() -> String {
@@ -86,6 +94,27 @@ struct AgentBridge: Sendable {
 
     static func shellSingleQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func formatNonZeroExitDetail(stdout: String, stderr: String) -> String {
+        let trimmedStdout = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedStderr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedStderr.isEmpty {
+            return trimmedStdout
+        }
+        if trimmedStdout.isEmpty {
+            return trimmedStderr
+        }
+        let nonEmptyStderrLines = trimmedStderr
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let onlyUnrecognizedModelNoise = !nonEmptyStderrLines.isEmpty &&
+            nonEmptyStderrLines.allSatisfy { $0.contains("[claude-code:unrecognized_model]") }
+        if onlyUnrecognizedModelNoise {
+            return "\(trimmedStdout)\n\(trimmedStderr)"
+        }
+        return "\(trimmedStderr)\n\(trimmedStdout)"
     }
 
     static func detectInstalledAgents() async -> [AgentPreset: AgentAvailability] {
@@ -208,8 +237,22 @@ struct AgentBridge: Sendable {
         for preset: AgentPreset,
         timeoutSeconds: TimeInterval = 15
     ) async throws -> [AgentModelOption] {
+        let result = await fetchAvailableModelsDetailed(for: preset, timeoutSeconds: timeoutSeconds)
+        if let error = result.outcome.error {
+            throw error
+        }
+        return result.models
+    }
+
+    static func fetchAvailableModelsDetailed(
+        for preset: AgentPreset,
+        timeoutSeconds: TimeInterval = 15
+    ) async -> (models: [AgentModelOption], outcome: AgentCLIExecutionOutcome) {
         guard preset.supportsLiveModelDiscovery else {
-            return preset.staticSuggestedModels
+            return (
+                preset.staticSuggestedModels,
+                AgentCLIExecutionOutcome(command: "", exitCode: 0, stdout: "", stderr: "", error: nil)
+            )
         }
 
         let command: String
@@ -222,7 +265,10 @@ struct AgentBridge: Sendable {
             command = "opencode models"
             fallbackName = "opencode"
         case .none, .claudeCode, .codex, .gemini, .custom:
-            return preset.staticSuggestedModels
+            return (
+                preset.staticSuggestedModels,
+                AgentCLIExecutionOutcome(command: "", exitCode: 0, stdout: "", stderr: "", error: nil)
+            )
         }
 
         let shell = resolveLoginShell()
@@ -236,8 +282,8 @@ struct AgentBridge: Sendable {
         }
         defer { timeoutTask.cancel() }
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let process = Process()
                     let stdoutPipe = Pipe()
@@ -254,7 +300,13 @@ struct AgentBridge: Sendable {
                     do {
                         try process.run()
                     } catch {
-                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: nil,
+                            stdout: "",
+                            stderr: "",
+                            error: .executableNotFound(fallbackName)
+                        ))
                         return
                     }
 
@@ -280,35 +332,72 @@ struct AgentBridge: Sendable {
                     process.waitUntilExit()
                     group.wait()
 
+                    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+                    let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+                    let exitCode = process.terminationStatus
+
                     let flags = box.status()
                     if flags.cancelled {
-                        continuation.resume(throwing: AgentBridgeError.cancelled)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .cancelled
+                        ))
                         return
                     }
                     if flags.timedOut {
-                        continuation.resume(throwing: AgentBridgeError.timeout)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .timeout
+                        ))
                         return
                     }
 
-                    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
-                    let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
-
-                    if process.terminationStatus == 127 {
-                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                    if exitCode == 127 {
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .executableNotFound(fallbackName)
+                        ))
                         return
                     }
-                    if process.terminationStatus != 0 {
-                        continuation.resume(throwing: AgentBridgeError.nonZeroExit(code: process.terminationStatus, stderr: stderr))
+                    if exitCode != 0 {
+                        let detail = Self.formatNonZeroExitDetail(stdout: stdout, stderr: stderr)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .nonZeroExit(code: exitCode, stderr: detail)
+                        ))
                         return
                     }
 
-                    let parsed = Self.parseAvailableModels(output: stdout, for: preset)
-                    continuation.resume(returning: parsed)
+                    continuation.resume(returning: AgentCLIExecutionOutcome(
+                        command: command,
+                        exitCode: exitCode,
+                        stdout: stdout,
+                        stderr: stderr,
+                        error: nil
+                    ))
                 }
             }
         } onCancel: {
             box.cancel()
         }
+
+        if outcome.error != nil {
+            return ([], outcome)
+        }
+        let parsed = Self.parseAvailableModels(output: outcome.stdout, for: preset)
+        return (parsed, outcome)
     }
 
     private static func effortFlagValue(for effort: AgentThinkingEffort, allowNone: Bool) -> String? {
@@ -472,8 +561,28 @@ struct AgentBridge: Sendable {
         extraEnv: [String: String] = [:],
         timeoutSeconds: TimeInterval = 90
     ) async throws -> String {
+        let outcome = await runHeadlessDetailed(
+            prompt: prompt,
+            workingDirectory: workingDirectory,
+            config: config,
+            extraEnv: extraEnv,
+            timeoutSeconds: timeoutSeconds
+        )
+        if let error = outcome.error {
+            throw error
+        }
+        return outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func runHeadlessDetailed(
+        prompt: String,
+        workingDirectory: String,
+        config: AgentConfig,
+        extraEnv: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 90
+    ) async -> AgentCLIExecutionOutcome {
         guard config.isHeadlessConfigured else {
-            throw AgentBridgeError.notConfigured
+            return AgentCLIExecutionOutcome(command: "", exitCode: nil, stdout: "", stderr: "", error: .notConfigured)
         }
 
         var tempPromptFile: URL?
@@ -487,14 +596,32 @@ struct AgentBridge: Sendable {
         if config.preset == .custom && config.customHeadlessCommand.contains("{prompt_file}") {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("vibegit-agent-prompt-\(UUID().uuidString).txt")
-            try prompt.write(to: tmp, atomically: true, encoding: .utf8)
+            do {
+                try prompt.write(to: tmp, atomically: true, encoding: .utf8)
+            } catch {
+                return AgentCLIExecutionOutcome(
+                    command: config.customHeadlessCommand,
+                    exitCode: nil,
+                    stdout: "",
+                    stderr: error.localizedDescription,
+                    error: .nonZeroExit(code: -1, stderr: "写入临时 Prompt 文件失败：\(error.localizedDescription)")
+                )
+            }
             tempPromptFile = tmp
             promptFilePath = tmp.path
         } else {
             promptFilePath = nil
         }
 
-        let built = try Self.buildHeadlessCommand(config: config, promptFilePath: promptFilePath)
+        let built: (command: String, fallbackName: String, sendViaStdin: Bool)
+        do {
+            built = try Self.buildHeadlessCommand(config: config, promptFilePath: promptFilePath)
+        } catch let error as AgentBridgeError {
+            return AgentCLIExecutionOutcome(command: "", exitCode: nil, stdout: "", stderr: "", error: error)
+        } catch {
+            return AgentCLIExecutionOutcome(command: "", exitCode: nil, stdout: "", stderr: error.localizedDescription, error: .notConfigured)
+        }
+
         let command = built.command
         let fallbackName = built.fallbackName
         let sendPromptViaStdin = built.sendViaStdin
@@ -511,8 +638,8 @@ struct AgentBridge: Sendable {
         }
         defer { timeoutTask.cancel() }
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let process = Process()
                     let stdinPipe = Pipe()
@@ -540,7 +667,13 @@ struct AgentBridge: Sendable {
                     do {
                         try process.run()
                     } catch {
-                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: nil,
+                            stdout: "",
+                            stderr: "",
+                            error: .executableNotFound(fallbackName)
+                        ))
                         return
                     }
 
@@ -577,33 +710,71 @@ struct AgentBridge: Sendable {
                     process.waitUntilExit()
                     group.wait()
 
+                    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+                    let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
+                    let exitCode = process.terminationStatus
+
                     let flags = box.status()
                     if flags.cancelled {
-                        continuation.resume(throwing: AgentBridgeError.cancelled)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .cancelled
+                        ))
                         return
                     }
                     if flags.timedOut {
-                        continuation.resume(throwing: AgentBridgeError.timeout)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .timeout
+                        ))
                         return
                     }
 
-                    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
-                    let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
-
-                    if process.terminationStatus == 127 {
-                        continuation.resume(throwing: AgentBridgeError.executableNotFound(fallbackName))
+                    if exitCode == 127 {
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .executableNotFound(fallbackName)
+                        ))
                         return
                     }
-                    if process.terminationStatus != 0 {
-                        continuation.resume(throwing: AgentBridgeError.nonZeroExit(code: process.terminationStatus, stderr: stderr))
+                    if exitCode != 0 {
+                        let detail = Self.formatNonZeroExitDetail(stdout: stdout, stderr: stderr)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .nonZeroExit(code: exitCode, stderr: detail)
+                        ))
                         return
                     }
                     let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty {
-                        continuation.resume(throwing: AgentBridgeError.emptyOutput)
+                        continuation.resume(returning: AgentCLIExecutionOutcome(
+                            command: command,
+                            exitCode: exitCode,
+                            stdout: stdout,
+                            stderr: stderr,
+                            error: .emptyOutput
+                        ))
                         return
                     }
-                    continuation.resume(returning: trimmed)
+                    continuation.resume(returning: AgentCLIExecutionOutcome(
+                        command: command,
+                        exitCode: exitCode,
+                        stdout: stdout,
+                        stderr: stderr,
+                        error: nil
+                    ))
                 }
             }
         } onCancel: {

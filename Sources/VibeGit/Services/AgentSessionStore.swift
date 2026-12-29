@@ -236,6 +236,36 @@ final class AgentSessionStore {
         filteredGroups.flatMap(\.sessions)
     }
 
+    var regularFilteredGroups: [SourceGroup] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return groups.map { group in
+            var copy = group
+            copy.sessions = group.sessions.filter { item in
+                guard !item.isVibeGitUtilitySession else { return false }
+                guard !query.isEmpty else { return true }
+                return item.title.lowercased().contains(query)
+                    || item.sessionID.lowercased().contains(query)
+            }
+            return copy
+        }
+    }
+
+    var flattenedRegularVisibleSessions: [AgentSessionItem] {
+        regularFilteredGroups.flatMap(\.sessions)
+    }
+
+    var gitTaskSessions: [AgentSessionItem] {
+        groups
+            .flatMap(\.sessions)
+            .filter(\.isVibeGitUtilitySession)
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.id < rhs.id
+            }
+    }
+
     func resumeCommand(for item: AgentSessionItem) -> String? {
         if let groupID = item.extra["groupID"], let provider = providersByID[groupID] {
             return provider.resumeCommand(for: item)
@@ -362,6 +392,26 @@ final class AgentSessionStore {
         }
     }
 
+    struct SessionScanResult: Sendable {
+        let matches: [SessionFileMatch]
+        let failedProviderIDs: Set<String>
+    }
+
+    private nonisolated static func isTransientScanError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let providerError = error as? AgentSessionProviderError {
+            switch providerError {
+            case .notInstalled, .dataNotFound:
+                return false
+            case .formatChanged, .io:
+                return true
+            }
+        }
+        return true
+    }
+
     /// On-demand async scan across enabled providers to find active sessions that edited
     /// any of `dirtyRelativePaths` (using per-file last-commit timestamps when supplied,
     /// or optional global `since` cutoff).
@@ -372,10 +422,26 @@ final class AgentSessionStore {
         sinceByRelativePath: [String: Date] = [:],
         maxSessionsPerProvider: Int = 30
     ) async -> [SessionFileMatch] {
+        await scanMatchingSessionsDetailed(
+            directory: directory,
+            dirtyRelativePaths: dirtyRelativePaths,
+            since: since,
+            sinceByRelativePath: sinceByRelativePath,
+            maxSessionsPerProvider: maxSessionsPerProvider
+        ).matches
+    }
+
+    func scanMatchingSessionsDetailed(
+        directory: String,
+        dirtyRelativePaths: Set<String>,
+        since: Date? = nil,
+        sinceByRelativePath: [String: Date] = [:],
+        maxSessionsPerProvider: Int = 30
+    ) async -> SessionScanResult {
         let snapshotProviders = providers
         let includeSubs = includeSubdirectories
         let homeDir = homeDirectory
-        return await Self.scanMatchingSessions(
+        return await Self.scanMatchingSessionsDetailed(
             providers: snapshotProviders,
             directory: directory,
             includeSubdirectories: includeSubs,
@@ -397,9 +463,35 @@ final class AgentSessionStore {
         maxSessionsPerProvider: Int = 30,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) async -> [SessionFileMatch] {
-        guard !providers.isEmpty, !dirtyRelativePaths.isEmpty else { return [] }
+        await scanMatchingSessionsDetailed(
+            providers: providers,
+            directory: directory,
+            includeSubdirectories: includeSubdirectories,
+            dirtyRelativePaths: dirtyRelativePaths,
+            since: since,
+            sinceByRelativePath: sinceByRelativePath,
+            maxSessionsPerProvider: maxSessionsPerProvider,
+            homeDirectory: homeDirectory
+        ).matches
+    }
+
+    nonisolated static func scanMatchingSessionsDetailed(
+        providers: [any AgentSessionProvider],
+        directory: String,
+        includeSubdirectories: Bool = false,
+        dirtyRelativePaths: Set<String>,
+        since: Date? = nil,
+        sinceByRelativePath: [String: Date] = [:],
+        maxSessionsPerProvider: Int = 30,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) async -> SessionScanResult {
+        guard !providers.isEmpty, !dirtyRelativePaths.isEmpty else {
+            return SessionScanResult(matches: [], failedProviderIDs: [])
+        }
         let normalizedDir = AgentSessionPathMatcher.normalizePath(directory, homeDirectory: homeDirectory)
-        guard !normalizedDir.isEmpty else { return [] }
+        guard !normalizedDir.isEmpty else {
+            return SessionScanResult(matches: [], failedProviderIDs: [])
+        }
 
         let query = AgentSessionQuery(directory: normalizedDir, includeSubdirectories: includeSubdirectories)
 
@@ -418,14 +510,45 @@ final class AgentSessionStore {
         }
 
         // Stage 1: fetch recent sessions concurrently across all enabled providers.
-        let activeCandidates: [(provider: any AgentSessionProvider, item: AgentSessionItem)] = await withTaskGroup(
-            of: [(any AgentSessionProvider, AgentSessionItem)].self
+        struct Stage1ProviderResult: Sendable {
+            let candidates: [(provider: any AgentSessionProvider, item: AgentSessionItem)]
+            let failedProviderID: String?
+        }
+
+        let stage1Results: [Stage1ProviderResult] = await withTaskGroup(
+            of: Stage1ProviderResult.self
         ) { group in
             for provider in providers {
                 group.addTask {
-                    guard let items = try? await provider.fetchSessions(query: query) else {
-                        return []
+                    var fetchedItems: [AgentSessionItem]?
+                    var lastError: Error?
+
+                    for attempt in 0..<2 {
+                        guard !Task.isCancelled else {
+                            return Stage1ProviderResult(candidates: [], failedProviderID: nil)
+                        }
+                        do {
+                            fetchedItems = try await provider.fetchSessions(query: query)
+                            lastError = nil
+                            break
+                        } catch {
+                            lastError = error
+                            if !Self.isTransientScanError(error) {
+                                return Stage1ProviderResult(candidates: [], failedProviderID: nil)
+                            }
+                            if attempt == 0 {
+                                try? await Task.sleep(for: .milliseconds(150))
+                            }
+                        }
                     }
+
+                    guard let items = fetchedItems else {
+                        if let lastError, Self.isTransientScanError(lastError), !Task.isCancelled {
+                            return Stage1ProviderResult(candidates: [], failedProviderID: provider.id)
+                        }
+                        return Stage1ProviderResult(candidates: [], failedProviderID: nil)
+                    }
+
                     let sorted = items.sorted { $0.updatedAt > $1.updatedAt }
                     let filtered = sorted.filter { item in
                         guard !item.isVibeGitUtilitySession else { return false }
@@ -435,17 +558,31 @@ final class AgentSessionStore {
                     let capped = maxSessionsPerProvider > 0
                         ? Array(filtered.prefix(maxSessionsPerProvider))
                         : filtered
-                    return capped.map { (provider, $0) }
+                    return Stage1ProviderResult(
+                        candidates: capped.map { (provider, $0) },
+                        failedProviderID: nil
+                    )
                 }
             }
-            var collected: [(any AgentSessionProvider, AgentSessionItem)] = []
+            var collected: [Stage1ProviderResult] = []
             for await batch in group {
-                collected.append(contentsOf: batch)
+                collected.append(batch)
             }
             return collected
         }
 
-        guard !activeCandidates.isEmpty else { return [] }
+        var activeCandidates: [(provider: any AgentSessionProvider, item: AgentSessionItem)] = []
+        var failedProviderIDs: Set<String> = []
+        for result in stage1Results {
+            activeCandidates.append(contentsOf: result.candidates)
+            if let failedID = result.failedProviderID {
+                failedProviderIDs.insert(failedID)
+            }
+        }
+
+        guard !activeCandidates.isEmpty else {
+            return SessionScanResult(matches: [], failedProviderIDs: failedProviderIDs)
+        }
 
         // Stage 2: concurrently extract edited paths for each active session and intersect with dirty files.
         struct RawMatch: Sendable {
@@ -484,7 +621,9 @@ final class AgentSessionStore {
             return collected
         }
 
-        guard !rawMatches.isEmpty else { return [] }
+        guard !rawMatches.isEmpty else {
+            return SessionScanResult(matches: [], failedProviderIDs: failedProviderIDs)
+        }
 
         // Stage 3: detect multi-session overlapping paths.
         var pathFrequency: [String: Int] = [:]
@@ -504,7 +643,7 @@ final class AgentSessionStore {
             )
         }
 
-        return finalMatches.sorted { lhs, rhs in
+        let sortedMatches = finalMatches.sorted { lhs, rhs in
             if lhs.session.updatedAt != rhs.session.updatedAt {
                 return lhs.session.updatedAt > rhs.session.updatedAt
             }
@@ -513,6 +652,7 @@ final class AgentSessionStore {
             }
             return lhs.id < rhs.id
         }
+        return SessionScanResult(matches: sortedMatches, failedProviderIDs: failedProviderIDs)
     }
 
     private nonisolated static func fetchAllConcurrently(

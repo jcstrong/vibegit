@@ -61,14 +61,14 @@ enum SQLiteValue: Sendable, Equatable {
 // MARK: - ReadOnlySQLite
 
 /// Strictly read-only SQLite wrapper using `SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`
-/// and a 500ms busy timeout. Intentionally NEVER passes `immutable=1` so WAL databases
+/// and a 2000ms busy timeout. Intentionally NEVER passes `immutable=1` so WAL databases
 /// reflect recent commits from live CLI processes. Connections are opened and closed per call.
 struct ReadOnlySQLite: Sendable {
     static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     static func withConnection<T>(
         at path: String,
-        busyTimeoutMs: Int32 = 500,
+        busyTimeoutMs: Int32 = 2000,
         _ body: (ReadOnlySQLiteConnection) throws -> T
     ) throws -> T {
         guard FileManager.default.fileExists(atPath: path) else {

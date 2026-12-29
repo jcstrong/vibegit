@@ -481,6 +481,75 @@ struct GitRunner: Sendable {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    /// Returns the most recent commit timestamp for each tracked path in `trackedPaths`.
+    /// Untracked paths (never committed) are omitted from the returned dictionary.
+    func lastCommitDates(
+        at path: String,
+        forTrackedPaths trackedPaths: Set<String>,
+        maxCommits: Int = 200
+    ) async -> [String: Date] {
+        guard !trackedPaths.isEmpty else { return [:] }
+        let marker = "__VIBEGIT_COMMIT__"
+        guard let output = try? await run(
+            in: path,
+            arguments: ["-c", "core.quotepath=false", "log", "-n", "\(maxCommits)", "--format=\(marker)%ct", "--name-only"]
+        ), output.exitCode == 0 else {
+            return [:]
+        }
+
+        let raw = String(data: output.stdout, encoding: .utf8) ?? ""
+        var datesByPath: [String: Date] = [:]
+        var currentDate: Date?
+        var oldestSeenDate: Date?
+
+        for rawLine in raw.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            if line.hasPrefix(marker) {
+                let tsStr = String(line.dropFirst(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let sec = TimeInterval(tsStr), sec > 0 {
+                    let date = Date(timeIntervalSince1970: sec)
+                    currentDate = date
+                    oldestSeenDate = date
+                } else {
+                    currentDate = nil
+                }
+            } else if !line.isEmpty, let currentDate {
+                if trackedPaths.contains(line), datesByPath[line] == nil {
+                    datesByPath[line] = currentDate
+                    if datesByPath.count >= trackedPaths.count {
+                        break
+                    }
+                }
+            }
+        }
+
+        // For any tracked file not touched within the last `maxCommits`, query individually (capped)
+        // or fall back to the oldest scanned commit date.
+        let remaining = trackedPaths.subtracting(datesByPath.keys)
+        if !remaining.isEmpty {
+            if remaining.count <= 10 {
+                for relPath in remaining {
+                    if let singleOut = try? await run(
+                        in: path,
+                        arguments: ["log", "-1", "--format=%ct", "--", relPath]
+                    ), singleOut.exitCode == 0 {
+                        let tsStr = (String(data: singleOut.stdout, encoding: .utf8) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let sec = TimeInterval(tsStr), sec > 0 {
+                            datesByPath[relPath] = Date(timeIntervalSince1970: sec)
+                        }
+                    }
+                }
+            } else if let oldestSeenDate {
+                for relPath in remaining {
+                    datesByPath[relPath] = oldestSeenDate
+                }
+            }
+        }
+
+        return datesByPath
+    }
+
     func currentBranch(at path: String) async -> String {
         if let branch = try? await runString(in: path, arguments: ["symbolic-ref", "--short", "HEAD"]) {
             let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -884,7 +953,8 @@ struct GitRunner: Sendable {
         at path: String,
         filePath: String,
         status: FileChangeStatus = .modified,
-        forcePreview: Bool = false
+        forcePreview: Bool = false,
+        suppressDiff: Bool = false
     ) async throws -> DiffSideResult {
         // Deleted file: right side is empty, left side comes from HEAD
         if status == .deleted {
@@ -931,6 +1001,25 @@ struct GitRunner: Sendable {
             ? FaithfulTextFile.parseUTF8(data: workingRead.data ?? Data())
             : nil
         let workingContent = workingFaithfulFile?.normalizedText ?? (decodedWorking.text ?? "")
+
+        if suppressDiff {
+            return DiffSideResult(
+                leftContent: "",
+                rightContent: workingContent,
+                leftHighlights: [:],
+                rightHighlights: [:],
+                leftInlineRanges: [:],
+                rightInlineRanges: [:],
+                sideLines: [],
+                hunks: [],
+                unifiedDiff: "",
+                guardReason: nil,
+                isTruncatedPreview: isTruncated,
+                fileSizeBytes: workingRead.sizeBytes,
+                detectedEncodingName: decodedWorking.encodingName,
+                workingFaithfulFile: workingFaithfulFile
+            )
+        }
 
         // Untracked or newly added (including unborn HEAD): left is empty, all right lines are added
         if status == .untracked || status == .added {

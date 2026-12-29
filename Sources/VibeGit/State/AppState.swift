@@ -482,9 +482,7 @@ final class AppState {
             if wasLastInPane, repoKey == self.activeTerminalRepoKey {
                 if closedPane == .overlay {
                     self.showTerminalOverlay = false
-                    if self.activeSidebarTab != .agentSessions {
-                        self.agentSessionStore.cancelAndReleaseCache()
-                    }
+                    self.releaseAgentSessionCacheIfSidebarHidden()
                     if self.isTerminalVisible {
                         self.showBottomPanel = false
                         UserDefaults.standard.set(false, forKey: self.showLogPanelDefaultsKey)
@@ -943,11 +941,15 @@ final class AppState {
         toggleBottomPanel(.terminal)
     }
 
-    func closeTerminalOverlay() {
-        showTerminalOverlay = false
+    private func releaseAgentSessionCacheIfSidebarHidden() {
         if activeSidebarTab != .agentSessions {
             agentSessionStore.cancelAndReleaseCache()
         }
+    }
+
+    func closeTerminalOverlay() {
+        showTerminalOverlay = false
+        releaseAgentSessionCacheIfSidebarHidden()
         if activeBottomPanel == .terminal {
             showBottomPanel = false
             UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -1532,16 +1534,17 @@ final class AppState {
     func toggleBottomPanel(_ mode: BottomPanelMode) {
         switch mode {
         case .terminal:
-            if showTerminalOverlay {
+            if showTerminalOverlay && activeSidebarTab == .agentSessions {
                 showTerminalOverlay = false
-                if activeSidebarTab != .agentSessions {
-                    agentSessionStore.cancelAndReleaseCache()
-                }
+                activeSidebarTab = nil
+                agentSessionStore.cancelAndReleaseCache()
                 if activeBottomPanel == .terminal {
                     showBottomPanel = false
                     UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
                 }
             } else {
+                activeSidebarTab = .agentSessions
+                lastSidebarTab = .agentSessions
                 activeBottomPanel = .terminal
                 showBottomPanel = true
                 showTerminalOverlay = true
@@ -1554,9 +1557,7 @@ final class AppState {
                     pane: .overlay
                 )
                 terminalManager.focusRequestToken += 1
-                if activeSidebarTab == .agentSessions {
-                    refreshAgentSessions(force: false)
-                }
+                refreshAgentSessions(force: false)
             }
         case .gitLog:
             if showBottomPanel && activeBottomPanel == .gitLog && isB1Visible {
@@ -1621,7 +1622,7 @@ final class AppState {
         if wasLast {
             if pane == .overlay {
                 showTerminalOverlay = false
-                agentSessionStore.cancelAndReleaseCache()
+                releaseAgentSessionCacheIfSidebarHidden()
                 if isTerminalVisible {
                     showBottomPanel = false
                     UserDefaults.standard.set(false, forKey: showLogPanelDefaultsKey)
@@ -2653,9 +2654,9 @@ final class AppState {
                 fontSize: editorFontSize
             )
             terminalManager.focusRequestToken += 1
-            if activeSidebarTab == .agentSessions {
-                refreshAgentSessions(force: true)
-            }
+        }
+        if activeSidebarTab == .agentSessions {
+            refreshAgentSessions(force: true)
         }
         await refreshActiveRepo(forceReloadLog: true)
         startWatchingActiveRepo()
@@ -4391,7 +4392,7 @@ final class AppState {
         hasUnsavedDiffEdits = tab.hasUnsavedEdits
         if activateFileView {
             showTerminalOverlay = false
-            agentSessionStore.cancelAndReleaseCache()
+            releaseAgentSessionCacheIfSidebarHidden()
         }
     }
 
@@ -4399,7 +4400,7 @@ final class AppState {
         guard let targetIdx = workspaceTabs.firstIndex(where: { $0.id == id }) else { return }
         if activeWorkspaceTabID == id {
             showTerminalOverlay = false
-            agentSessionStore.cancelAndReleaseCache()
+            releaseAgentSessionCacheIfSidebarHidden()
             return
         }
         syncActiveTabFromCurrentDiffState()
@@ -4572,7 +4573,7 @@ final class AppState {
         diffLoadTask?.cancel()
         if activateTab {
             showTerminalOverlay = false
-            agentSessionStore.cancelAndReleaseCache()
+            releaseAgentSessionCacheIfSidebarHidden()
         }
 
         let isUnversioned = isUnversionedWorkingFile(file)
@@ -4768,7 +4769,7 @@ final class AppState {
         syncActiveTabFromCurrentDiffState()
         diffLoadTask?.cancel()
         showTerminalOverlay = false
-        agentSessionStore.cancelAndReleaseCache()
+        releaseAgentSessionCacheIfSidebarHidden()
 
         let target: DiffTarget = .commitFile(commitHash: commitHash, file: file)
         let initialMode = resolvedDisplayMode(for: file, isCommitFile: true, isUnversioned: false)

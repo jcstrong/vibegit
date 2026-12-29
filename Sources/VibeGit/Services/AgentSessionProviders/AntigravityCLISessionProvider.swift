@@ -65,29 +65,40 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
             .appendingPathComponent("conversations", isDirectory: true)
     }
 
-    private func candidateDatabaseURLs(onlyResumableInCLI: Bool) -> [URL] {
-        if dataDirectoryOverride != nil || onlyResumableInCLI {
+    var appConversationsDirectoryURL: URL {
+        homeDirectory
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("antigravity", isDirectory: true)
+            .appendingPathComponent("conversations", isDirectory: true)
+    }
+
+    private func candidateDatabaseURLs() -> [URL] {
+        if dataDirectoryOverride != nil {
             return [databaseURL]
         }
         return [databaseURL, appDatabaseURL]
     }
 
-    private func existingCLITrajectoryIDs() -> Set<String>? {
+    private func existingLocalTrajectoryIDs() -> Set<String>? {
         let fm = FileManager.default
-        let dir = cliConversationsDirectoryURL
-        guard fm.fileExists(atPath: dir.path),
-              let entries = try? fm.contentsOfDirectory(atPath: dir.path) else {
-            return nil
-        }
+        let dirs = dataDirectoryOverride != nil
+            ? [cliConversationsDirectoryURL]
+            : [cliConversationsDirectoryURL, appConversationsDirectoryURL]
+        var foundAnyDir = false
         var ids = Set<String>()
-        for name in entries {
-            if name.hasSuffix(".db") {
-                ids.insert(String(name.dropLast(3)))
-            } else if name.hasSuffix(".pb") {
-                ids.insert(String(name.dropLast(3)))
+        for dir in dirs {
+            guard fm.fileExists(atPath: dir.path),
+                  let entries = try? fm.contentsOfDirectory(atPath: dir.path) else {
+                continue
+            }
+            foundAnyDir = true
+            for name in entries {
+                if name.hasSuffix(".db") || name.hasSuffix(".pb") {
+                    ids.insert(String(name.dropLast(3)))
+                }
             }
         }
-        return ids
+        return foundAnyDir ? ids : nil
     }
 
     private var effectiveExecutable: String {
@@ -96,7 +107,7 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
 
     func fetchSessions(query: AgentSessionQuery) async throws -> [AgentSessionItem] {
         let fm = FileManager.default
-        let existingDBs = candidateDatabaseURLs(onlyResumableInCLI: query.onlyResumableInCLI)
+        let existingDBs = candidateDatabaseURLs()
             .filter { fm.fileExists(atPath: $0.path) }
         guard !existingDBs.isEmpty else {
             let exeName = (executableOverride?.isEmpty == false) ? executableOverride! : "agy"
@@ -106,7 +117,7 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
             throw AgentSessionProviderError.dataNotFound(path: databaseURL.path)
         }
 
-        let cliTrajectoryIDs = query.onlyResumableInCLI ? existingCLITrajectoryIDs() : nil
+        let localTrajectoryIDs = query.onlyResumableInCLI ? existingLocalTrajectoryIDs() : nil
 
         var mergedByID: [String: AgentSessionItem] = [:]
         var firstError: AgentSessionProviderError?
@@ -118,7 +129,7 @@ struct AntigravityCLISessionProvider: AgentSessionProvider {
                 let dbItems = try fetchSessionsFromDatabase(at: dbURL, query: query)
                 succeededAtLeastOnce = true
                 for item in dbItems {
-                    if let cliTrajectoryIDs, !cliTrajectoryIDs.contains(item.sessionID) {
+                    if let localTrajectoryIDs, !localTrajectoryIDs.contains(item.sessionID) {
                         continue
                     }
                     if let existing = mergedByID[item.sessionID] {

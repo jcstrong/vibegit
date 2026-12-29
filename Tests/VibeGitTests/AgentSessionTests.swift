@@ -1270,6 +1270,91 @@ struct AgentSessionTests {
         #expect(state.activeSidebarTab == .agentSessions)
     }
 
+    @Test("Closing last terminal tab preserves agent session list when agentSessions sidebar is active")
+    @MainActor
+    func closingLastTerminalTabPreservesAgentSessions() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(repoDefaults: defaults, autoLoadSavedRepos: false)
+        defer { state.terminateAllTerminals() }
+
+        let sessionItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-keep-1",
+            title: "Keep me visible",
+            directory: state.activeTerminalWorkingDirectory,
+            updatedAt: Date()
+        )
+        let provider = CountingStubProvider(id: "claude", source: .claude, result: .success([sessionItem]))
+        state.agentSessionStore.updateProviders([provider])
+        state.selectSidebarTab(.agentSessions)
+        await state.agentSessionStore.refreshAndWait(
+            directory: state.activeTerminalWorkingDirectory,
+            isRemote: false,
+            force: true
+        )
+        #expect(state.agentSessionStore.groups.first?.sessions.map(\.sessionID) == ["sess-keep-1"])
+
+        // Close last tab directly via closeTerminalTab
+        let tab1 = try #require(state.openAgentSession(sessionItem, startProcess: false))
+        #expect(state.showTerminalOverlay == true)
+        state.closeTerminalTab(id: tab1.id, pane: .overlay)
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.agentSessionStore.groups.first?.sessions.map(\.sessionID) == ["sess-keep-1"])
+
+        // Close last tab via closeActivePanel
+        _ = try #require(state.openAgentSession(sessionItem, startProcess: false))
+        #expect(state.showTerminalOverlay == true)
+        state.closeActivePanel()
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.agentSessionStore.groups.first?.sessions.map(\.sessionID) == ["sess-keep-1"])
+    }
+
+    @Test("Merged terminal icon toggles Agent Sessions sidebar and Terminal overlay while preserving terminal across sidebar switches")
+    @MainActor
+    func mergedTerminalAndAgentSessionsToggle() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let state = AppState(repoDefaults: defaults, autoLoadSavedRepos: false)
+        defer { state.terminateAllTerminals() }
+
+        // Start on Git with terminal closed
+        state.activeSidebarTab = .git
+        state.showTerminalOverlay = false
+
+        // 1. Clicking merged Terminal icon opens Agent Sessions sidebar + Terminal overlay
+        state.toggleTerminalOverlay()
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.showTerminalOverlay == true)
+
+        // 2. Clicking File Explorer replaces left sidebar without closing right Terminal overlay
+        state.selectSidebarTab(.files)
+        #expect(state.activeSidebarTab == .files)
+        #expect(state.showTerminalOverlay == true)
+
+        // 3. Clicking Terminal icon while on Files switches left sidebar back to Agent Sessions and keeps Terminal open
+        state.toggleTerminalOverlay()
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.showTerminalOverlay == true)
+
+        // 4. Clicking Terminal icon while both Agent Sessions and Terminal are active closes both
+        state.toggleTerminalOverlay()
+        #expect(state.showTerminalOverlay == false)
+        #expect(state.activeSidebarTab == nil)
+
+        // 5. When Agent Sessions sidebar is open without Terminal, clicking Terminal icon re-opens Terminal and keeps sidebar
+        state.selectSidebarTab(.agentSessions)
+        #expect(state.activeSidebarTab == .agentSessions)
+        #expect(state.showTerminalOverlay == false)
+        state.toggleTerminalOverlay()
+        #expect(state.showTerminalOverlay == true)
+        #expect(state.activeSidebarTab == .agentSessions)
+    }
+
     @Test("Git utility sessions are tagged, classified, and separated from regular dev sessions")
     @MainActor
     func utilitySessionClassificationAndFiltering() async throws {
@@ -1441,9 +1526,10 @@ struct AgentSessionTests {
         let cliDir = home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
         let cliConvDir = cliDir.appendingPathComponent("conversations", isDirectory: true)
         let appDir = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        let appConvDir = appDir.appendingPathComponent("conversations", isDirectory: true)
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: cliConvDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: appConvDir, withIntermediateDirectories: true)
 
         let ddl = """
         CREATE TABLE conversation_summaries (
@@ -1469,25 +1555,26 @@ struct AgentSessionTests {
         // Only `cli-resumable.db` exists inside antigravity-cli/conversations/.
         try Data("stub".utf8).write(to: cliConvDir.appendingPathComponent("cli-resumable.db"))
 
-        // App DB contains an App-only session.
+        // App DB contains an App-only session with a local trajectory DB in antigravity/conversations/.
         try execSQLite("""
         \(ddl)
         INSERT INTO conversation_summaries VALUES
           ('app-only', 'Desktop App Only', '', 8, '2026-12-28 12:00:00+00:00', '["\(repoURI)"]', '');
         """, at: appDir.appendingPathComponent("conversation_summaries.db"))
+        try Data("stub".utf8).write(to: appConvDir.appendingPathComponent("app-only.db"))
 
         let provider = AntigravityCLISessionProvider(
             homeDirectory: home,
             executableDetector: AgentExecutableDetector { _ in true }
         )
 
-        // Sidebar query: onlyResumableInCLI = true -> ONLY cli-resumable!
+        // Sidebar query: onlyResumableInCLI = true -> includes sessions backed by local trajectory DB in either CLI or App dirs, excludes stale summary.
         let resumable = try await provider.fetchSessions(
             query: AgentSessionQuery(directory: repo.path, onlyResumableInCLI: true)
         )
-        #expect(resumable.map(\.sessionID) == ["cli-resumable"])
+        #expect(Set(resumable.map(\.sessionID)) == Set(["cli-resumable", "app-only"]))
 
-        // Attribution query: onlyResumableInCLI = false -> includes App sessions too!
+        // Attribution query: onlyResumableInCLI = false -> includes orphaned summary too!
         let all = try await provider.fetchSessions(
             query: AgentSessionQuery(directory: repo.path, onlyResumableInCLI: false)
         )

@@ -2549,15 +2549,28 @@ struct VibeGitTests {
         #expect(appState.isCommitDetailVisible == false)
         #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .runBottom).count == 1)
 
-        // 3. Opening Terminal overlay covers Diff without hiding bottom-right panes
+        // 3. Opening Terminal opens both Terminal overlay and Agent Sessions sidebar
         appState.toggleRunPanel() // close Run -> activeSidebarTab is still .git
         #expect(appState.isB1Visible == true)
         #expect(appState.isCommitDetailVisible == true)
 
         appState.toggleTerminalOverlay()
         #expect(appState.showTerminalOverlay == true)
-        #expect(appState.isCommitDetailVisible == true)
+        #expect(appState.activeSidebarTab == .agentSessions)
+        #expect(appState.isB1Visible == false)
+        #expect(appState.isCommitDetailVisible == false)
         #expect(appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .overlay).count == 1)
+
+        // Switching left sidebar to Files keeps Terminal overlay active
+        appState.selectSidebarTab(.files)
+        #expect(appState.activeSidebarTab == .files)
+        #expect(appState.showTerminalOverlay == true)
+
+        // Switching back to Git restores b1 and b2+b3 while keeping Terminal overlay active
+        appState.selectSidebarTab(.git)
+        #expect(appState.isB1Visible == true)
+        #expect(appState.isCommitDetailVisible == true)
+        #expect(appState.showTerminalOverlay == true)
 
         appState.terminateAllTerminals()
     }

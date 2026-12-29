@@ -2,9 +2,12 @@ import SwiftUI
 
 struct DiffWorkspaceView: View {
     @Environment(AppState.self) private var appState
+    @Environment(AppCoordinator.self) private var coordinator: AppCoordinator?
     @State private var currentHunkIndex: Int = 0
     @State private var scrollToken: Int = 0
     @State private var scrollTarget: SideBySideDiffScrollTarget?
+    @State private var tabFrames: [UUID: CGRect] = [:]
+    @State private var draggingTabID: UUID?
 
     private var overlayTerminalTabs: [TerminalTab] {
         appState.terminalManager.tabs(for: appState.activeTerminalRepoKey, pane: .overlay)
@@ -450,11 +453,17 @@ struct DiffWorkspaceView: View {
                     HStack(spacing: 4) {
                         ForEach(appState.workspaceTabs) { tab in
                             let showDisambiguator = (fileNameCounts[tab.fileName] ?? 0) > 1
+                            let showsDiffBadge = appState.isDiffContext(target: tab.target, tabKind: tab.kind)
+                            let canDetach = !(appState.isDetachedEditorWindow && appState.workspaceTabs.count <= 1)
+                            let canDockToMain = coordinator?.canDockToMainWindow(for: appState) ?? false
                             WorkspaceTabPill(
                                 tab: tab,
                                 isSelected: !appState.showTerminalOverlay && tab.id == appState.activeWorkspaceTabID,
                                 showParentFolder: showDisambiguator,
-                                showsDiffBadge: appState.isDiffContext(target: tab.target, tabKind: tab.kind),
+                                showsDiffBadge: showsDiffBadge,
+                                isBeingDragged: draggingTabID == tab.id,
+                                canDetach: canDetach,
+                                canDockToMain: canDockToMain,
                                 onSelect: {
                                     appState.selectWorkspaceTab(id: tab.id)
                                 },
@@ -477,6 +486,26 @@ struct DiffWorkspaceView: View {
                                 },
                                 onRevealInFinder: {
                                     appState.revealInFinder(relativePath: tab.target.filePath)
+                                },
+                                onDetachToWindow: {
+                                    coordinator?.detachTab(tab.id, from: appState)
+                                },
+                                onDockToMainWindow: {
+                                    coordinator?.dockTabToMainWindow(tab.id, from: appState)
+                                },
+                                onDragChanged: { _ in
+                                    handleTabDragChanged(tab: tab, showsDiffBadge: showsDiffBadge)
+                                },
+                                onDragEnded: { value in
+                                    handleTabDragEnded(tab: tab, value: value)
+                                }
+                            )
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: WorkspaceTabFramesPreferenceKey.self,
+                                        value: [tab.id: proxy.frame(in: .named("workspaceTabBar"))]
+                                    )
                                 }
                             )
                             .id(tab.id)
@@ -513,6 +542,10 @@ struct DiffWorkspaceView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
+                    .coordinateSpace(name: "workspaceTabBar")
+                    .onPreferenceChange(WorkspaceTabFramesPreferenceKey.self) { frames in
+                        tabFrames = frames
+                    }
                 }
                 .onChange(of: appState.activeWorkspaceTabID) { _, newID in
                     if !appState.showTerminalOverlay, let newID {
@@ -610,11 +643,127 @@ struct DiffWorkspaceView: View {
                             appState.createNewTerminalTab(in: .overlay)
                         }
                     }
+
+                    if appState.isDetachedEditorWindow,
+                       (coordinator?.canDockToMainWindow(for: appState) ?? false),
+                       let activeID = appState.activeWorkspaceTabID {
+                        IslandIconButton(
+                            systemImage: "arrow.down.right.and.arrow.up.left",
+                            helpText: "移回主窗口"
+                        ) {
+                            coordinator?.dockTabToMainWindow(activeID, from: appState)
+                        }
+                    }
+                }
+                .padding(.trailing, 8)
+            } else if appState.isDetachedEditorWindow,
+                      (coordinator?.canDockToMainWindow(for: appState) ?? false),
+                      let activeID = appState.activeWorkspaceTabID {
+                HStack(spacing: 6) {
+                    IslandIconButton(
+                        systemImage: "arrow.down.right.and.arrow.up.left",
+                        helpText: "移回主窗口"
+                    ) {
+                        coordinator?.dockTabToMainWindow(activeID, from: appState)
+                    }
                 }
                 .padding(.trailing, 8)
             }
         }
         .background(XcodeTheme.islandHeaderSurface)
+        .background(TabBarAnchorView(appState: appState))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(
+                    coordinator?.tabDropTargetWindowID == appState.windowID
+                        ? XcodeTheme.brandAccent
+                        : Color.clear,
+                    lineWidth: 2
+                )
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func handleTabDragChanged(tab: WorkspaceTab, showsDiffBadge: Bool) {
+        let screenPoint = NSEvent.mouseLocation
+        if draggingTabID != tab.id {
+            draggingTabID = tab.id
+            WorkspaceTabDragController.shared.beginDrag(
+                tab: tab,
+                showsDiffBadge: showsDiffBadge,
+                at: screenPoint
+            )
+        }
+
+        let intent = resolveTabDragIntent(for: tab, at: screenPoint)
+        WorkspaceTabDragController.shared.updateDrag(at: screenPoint, intent: intent)
+    }
+
+    private func handleTabDragEnded(tab: WorkspaceTab, value: DragGesture.Value) {
+        let screenPoint = NSEvent.mouseLocation
+        let dropTarget = coordinator?.findTabDropTarget(at: screenPoint, excluding: appState)
+        let shouldDetach = shouldDetachTab(at: screenPoint)
+
+        WorkspaceTabDragController.shared.endDrag()
+        draggingTabID = nil
+        coordinator?.tabDropTargetWindowID = nil
+
+        if let dropTarget {
+            coordinator?.transferTab(tab.id, from: appState, to: dropTarget)
+            return
+        }
+
+        if shouldDetach {
+            coordinator?.detachTab(tab.id, from: appState, at: screenPoint)
+            return
+        }
+
+        let sortedIDs = appState.workspaceTabs.map(\.id)
+        var targetIndex = 0
+        for candidateID in sortedIDs {
+            if candidateID == tab.id { continue }
+            if let frame = tabFrames[candidateID], value.location.x > frame.midX {
+                targetIndex += 1
+            }
+        }
+        appState.moveWorkspaceTab(id: tab.id, toIndex: targetIndex)
+    }
+
+    private func resolveTabDragIntent(for tab: WorkspaceTab, at screenPoint: NSPoint) -> TabDragIntent {
+        if let target = coordinator?.findTabDropTarget(at: screenPoint, excluding: appState) {
+            coordinator?.tabDropTargetWindowID = target.windowID
+            let title = target.isDetachedEditorWindow
+                ? (target.activeWorkspaceTab?.fileName ?? "编辑器窗口")
+                : (target.activeRepo?.name ?? "主窗口")
+            return .mergeIntoWindow(title: title)
+        }
+
+        coordinator?.tabDropTargetWindowID = nil
+        if shouldDetachTab(at: screenPoint) {
+            return .detach
+        }
+        return .reorder
+    }
+
+    private func shouldDetachTab(at screenPoint: NSPoint) -> Bool {
+        if appState.isDetachedEditorWindow && appState.workspaceTabs.count <= 1 {
+            return false
+        }
+        let windowFrame = appState.hostWindow?.frame
+        let isOutsideWindow = windowFrame.map { !$0.contains(screenPoint) } ?? false
+        let verticalDistance: CGFloat
+        if let tabBarRect = WorkspaceTabDragController.tabBarScreenRect(for: appState) {
+            if screenPoint.y < tabBarRect.minY {
+                verticalDistance = tabBarRect.minY - screenPoint.y
+            } else if screenPoint.y > tabBarRect.maxY {
+                verticalDistance = screenPoint.y - tabBarRect.maxY
+            } else {
+                verticalDistance = 0
+            }
+        } else {
+            verticalDistance = 0
+        }
+        return isOutsideWindow || verticalDistance > 36
     }
 
     @ViewBuilder
@@ -725,11 +874,22 @@ struct DiffWorkspaceView: View {
     }
 }
 
+private struct WorkspaceTabFramesPreferenceKey: PreferenceKey {
+    nonisolated(unsafe) static var defaultValue: [UUID: CGRect] = [:]
+
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 private struct WorkspaceTabPill: View {
     let tab: WorkspaceTab
     let isSelected: Bool
     let showParentFolder: Bool
     let showsDiffBadge: Bool
+    let isBeingDragged: Bool
+    let canDetach: Bool
+    let canDockToMain: Bool
     let onSelect: () -> Void
     let onDoubleClick: () -> Void
     let onClose: () -> Void
@@ -737,6 +897,10 @@ private struct WorkspaceTabPill: View {
     let onCloseAll: () -> Void
     let onOpenExternal: () -> Void
     let onRevealInFinder: () -> Void
+    let onDetachToWindow: () -> Void
+    let onDockToMainWindow: () -> Void
+    let onDragChanged: (DragGesture.Value) -> Void
+    let onDragEnded: (DragGesture.Value) -> Void
 
     @State private var isHovering = false
     @State private var lastTapTimestamp: TimeInterval = 0
@@ -812,6 +976,11 @@ private struct WorkspaceTabPill: View {
                     onSelect()
                 }
             }
+            .gesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .named("workspaceTabBar"))
+                    .onChanged(onDragChanged)
+                    .onEnded(onDragEnded)
+            )
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -844,12 +1013,22 @@ private struct WorkspaceTabPill: View {
         .onHover { hovering in
             isHovering = hovering
         }
+        .opacity(isBeingDragged ? 0.35 : 1.0)
         .help(tab.target.filePath)
         .contextMenu {
             if tab.kind == .diffPreview, case let .workingFile(file) = tab.target, file.status != .deleted {
                 Button("固定为源码标签页") {
                     onDoubleClick()
                 }
+                Divider()
+            }
+            if canDetach {
+                Button("移到独立窗口", action: onDetachToWindow)
+            }
+            if canDockToMain {
+                Button("移回主窗口", action: onDockToMainWindow)
+            }
+            if canDetach || canDockToMain {
                 Divider()
             }
             Button("关闭标签页", action: onClose)

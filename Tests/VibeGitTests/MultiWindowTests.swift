@@ -326,4 +326,171 @@ struct MultiWindowTests {
         await window1.confirmDiscardAndProceed()
         #expect(closeCount == 1)
     }
+
+    @Test("Detaching a tab creates an isolated detached editor window preserving unsaved edits")
+    @MainActor
+    func detachTabCreatesIsolatedDetachedWindowPreservingUnsavedEdits() async throws {
+        let repoA = try makeTempRepo(prefix: "vg-detach-a", initialFile: "a.txt", modifiedLine: "delta-a")
+        defer { try? FileManager.default.removeItem(at: repoA) }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let suiteName = "vibegit.test.mw.detach.\(shortID)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = AppCoordinator(
+            runConfigStore: RunConfigurationStore(fileURL: repoA.appendingPathComponent(".detach-configs.json")),
+            shortcutManager: ShortcutManager(defaults: defaults, keyPrefix: "mw.detach"),
+            repoDefaults: defaults,
+            enableIPCServer: false
+        )
+        defer { coordinator.handleApplicationWillTerminate() }
+
+        var openDetachedCount = 0
+        coordinator.registerOpenDetachedEditorWindowAction {
+            openDetachedCount += 1
+        }
+
+        let window1 = coordinator.createWindowState(autoLoadSavedRepos: false)
+        _ = await window1.addRepo(at: repoA.path, selectAfterAdd: true, persist: false)
+        let file = try #require(window1.workingChanges.first)
+        await window1.openWorkingDiff(for: file)
+        window1.updateEditedRightContent("unsaved-detached-edit\n")
+        let tabID = try #require(window1.activeWorkspaceTabID)
+
+        let dropPoint = NSPoint(x: 400, y: 500)
+        #expect(coordinator.detachTab(tabID, from: window1, at: dropPoint) == true)
+        #expect(openDetachedCount == 1)
+        #expect(window1.workspaceTabs.isEmpty)
+        #expect(window1.hasUnsavedDiffEdits == false)
+
+        let created = coordinator.createDetachedEditorWindowState()
+        let detached = created.state
+        #expect(created.initialScreenPoint == dropPoint)
+        #expect(detached.isDetachedEditorWindow == true)
+        #expect(detached.workspaceTabs.count == 1)
+        #expect(detached.activeWorkspaceTabID == tabID)
+        #expect(detached.hasUnsavedDiffEdits == true)
+        #expect(detached.editedRightContent == "unsaved-detached-edit\n")
+
+        // Single-tab detached window cannot be detached again into a duplicate window
+        #expect(coordinator.detachTab(tabID, from: detached, at: NSPoint(x: 450, y: 520)) == false)
+        #expect(openDetachedCount == 1)
+
+        // Detached editor window does not pollute main workspace active repo indicators
+        #expect(coordinator.otherWindowActiveRepoIDs(excluding: window1.windowID).isEmpty)
+    }
+
+    @Test("Docking a detached tab back to the main window transfers edits and auto-closes the empty window")
+    @MainActor
+    func dockAndTransferTabBetweenWindowsAndAutoCloseEmptyDetachedWindow() async throws {
+        let repoA = try makeTempRepo(prefix: "vg-dock-a", initialFile: "a.txt", modifiedLine: "delta-a")
+        defer { try? FileManager.default.removeItem(at: repoA) }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let suiteName = "vibegit.test.mw.dock.\(shortID)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = AppCoordinator(
+            runConfigStore: RunConfigurationStore(fileURL: repoA.appendingPathComponent(".dock-configs.json")),
+            shortcutManager: ShortcutManager(defaults: defaults, keyPrefix: "mw.dock"),
+            repoDefaults: defaults,
+            enableIPCServer: false
+        )
+        defer { coordinator.handleApplicationWillTerminate() }
+
+        let window1 = coordinator.createWindowState(autoLoadSavedRepos: false)
+        _ = await window1.addRepo(at: repoA.path, selectAfterAdd: true, persist: false)
+        let file = try #require(window1.workingChanges.first)
+        await window1.openWorkingDiff(for: file)
+        window1.updateEditedRightContent("roundtrip-edit\n")
+        let tabID = try #require(window1.activeWorkspaceTabID)
+
+        #expect(coordinator.detachTab(tabID, from: window1, at: nil) == true)
+        let detached = coordinator.createDetachedEditorWindowState().state
+        #expect(coordinator.canDockToMainWindow(for: detached) == true)
+
+        var closeCount = 0
+        detached.onCloseWindowRequested = {
+            closeCount += 1
+        }
+
+        #expect(coordinator.dockTabToMainWindow(tabID, from: detached) == true)
+        #expect(detached.workspaceTabs.isEmpty)
+        #expect(closeCount == 1)
+        #expect(window1.workspaceTabs.count == 1)
+        #expect(window1.activeWorkspaceTabID == tabID)
+        #expect(window1.hasUnsavedDiffEdits == true)
+        #expect(window1.editedRightContent == "roundtrip-edit\n")
+    }
+
+    @Test("Closing the last tab in a detached editor window requests window close")
+    @MainActor
+    func closingLastTabInDetachedWindowRequestsWindowClose() async throws {
+        let repoA = try makeTempRepo(prefix: "vg-close-det", initialFile: "a.txt", modifiedLine: "delta-a")
+        defer { try? FileManager.default.removeItem(at: repoA) }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let suiteName = "vibegit.test.mw.closedet.\(shortID)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = AppCoordinator(
+            runConfigStore: RunConfigurationStore(fileURL: repoA.appendingPathComponent(".closedet-configs.json")),
+            shortcutManager: ShortcutManager(defaults: defaults, keyPrefix: "mw.closedet"),
+            repoDefaults: defaults,
+            enableIPCServer: false
+        )
+        defer { coordinator.handleApplicationWillTerminate() }
+
+        let window1 = coordinator.createWindowState(autoLoadSavedRepos: false)
+        _ = await window1.addRepo(at: repoA.path, selectAfterAdd: true, persist: false)
+        let file = try #require(window1.workingChanges.first)
+        await window1.openWorkingDiff(for: file)
+        let tabID = try #require(window1.activeWorkspaceTabID)
+
+        #expect(coordinator.detachTab(tabID, from: window1, at: nil) == true)
+        let detached = coordinator.createDetachedEditorWindowState().state
+        var closeCount = 0
+        detached.onCloseWindowRequested = {
+            closeCount += 1
+        }
+
+        detached.closeWorkspaceTab(id: tabID)
+        #expect(detached.workspaceTabs.isEmpty)
+        #expect(closeCount == 1)
+    }
+
+    @Test("moveWorkspaceTab reorders tabs within the tab bar")
+    @MainActor
+    func moveWorkspaceTabReordersTabs() async throws {
+        let repoA = try makeTempRepo(prefix: "vg-reorder", initialFile: "a.txt", modifiedLine: "delta-a")
+        defer { try? FileManager.default.removeItem(at: repoA) }
+        let fileB = repoA.appendingPathComponent("b.txt")
+        try "second\n".write(to: fileB, atomically: true, encoding: .utf8)
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let suiteName = "vibegit.test.mw.reorder.\(shortID)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = AppCoordinator(
+            runConfigStore: RunConfigurationStore(fileURL: repoA.appendingPathComponent(".reorder-configs.json")),
+            shortcutManager: ShortcutManager(defaults: defaults, keyPrefix: "mw.reorder"),
+            repoDefaults: defaults,
+            enableIPCServer: false
+        )
+        defer { coordinator.handleApplicationWillTerminate() }
+
+        let window1 = coordinator.createWindowState(autoLoadSavedRepos: false)
+        _ = await window1.addRepo(at: repoA.path, selectAfterAdd: true, persist: false)
+        await window1.openWorkingDiff(for: FileChange(path: "a.txt", status: .modified), openAsSourceTab: true)
+        await window1.openWorkingDiff(for: FileChange(path: "b.txt", status: .untracked), openAsSourceTab: true)
+        #expect(window1.workspaceTabs.map(\.fileName) == ["a.txt", "b.txt"])
+
+        let bTabID = try #require(window1.workspaceTabs.last?.id)
+        window1.moveWorkspaceTab(id: bTabID, toIndex: 0)
+        #expect(window1.workspaceTabs.map(\.fileName) == ["b.txt", "a.txt"])
+    }
 }

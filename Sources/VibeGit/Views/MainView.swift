@@ -371,7 +371,7 @@ struct MainView: View {
     }
 }
 
-private struct StatusToastView: View {
+struct StatusToastView: View {
     let message: String
     var actionTitle: String? = nil
     var onAction: (() -> Void)? = nil

@@ -119,23 +119,25 @@ struct DiffWorkspaceView: View {
                 Spacer()
 
                 if let target = appState.diffTarget {
-                    // Display Mode Picker: Side-by-Side / Unified / Source
-                    let modes = DiffDisplayMode.availableModes(for: target.filePath, isSourceTab: false)
-                    Picker("", selection: Binding(
-                        get: { appState.diffDisplayMode },
-                        set: { appState.setUserDiffDisplayMode($0) }
-                    )) {
-                        ForEach(modes) { mode in
-                            Label(mode.title, systemImage: mode.systemImage)
-                                .tag(mode)
+                    // Display Mode Picker: restrict side-by-side/unified to active diff contexts
+                    let modes = appState.availableDiffDisplayModes
+                    if modes.count > 1 {
+                        Picker("", selection: Binding(
+                            get: { appState.diffDisplayMode },
+                            set: { appState.setUserDiffDisplayMode($0) }
+                        )) {
+                            ForEach(modes) { mode in
+                                Label(mode.title, systemImage: mode.systemImage)
+                                    .tag(mode)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: modes.count >= 4 ? 228 : (modes.count == 3 ? 176 : 116))
+                        .fixedSize()
+                        .help(appState.shortcutManager.tooltip("切换显示模式", for: .cycleDiffMode))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: modes.count >= 4 ? 228 : 176)
-                    .fixedSize()
-                    .help(appState.shortcutManager.tooltip("切换显示模式", for: .cycleDiffMode))
 
                     // In-file Find, External Editor & Finder buttons
                     if isShowingRenderedMarkdown && !appState.markdownHeadings.isEmpty {
@@ -452,6 +454,7 @@ struct DiffWorkspaceView: View {
                                 tab: tab,
                                 isSelected: !appState.showTerminalOverlay && tab.id == appState.activeWorkspaceTabID,
                                 showParentFolder: showDisambiguator,
+                                showsDiffBadge: appState.isDiffContext(target: tab.target, tabKind: tab.kind),
                                 onSelect: {
                                     appState.selectWorkspaceTab(id: tab.id)
                                 },
@@ -557,7 +560,7 @@ struct DiffWorkspaceView: View {
                         if isActiveMarkdownDocument {
                             let mdModes = DiffDisplayMode.availableModes(
                                 for: appState.diffTarget?.filePath ?? "README.md",
-                                isSourceTab: true
+                                supportsDiff: false
                             )
                             Picker("", selection: Binding(
                                 get: { appState.diffDisplayMode == .rendered ? .rendered : .sourceOnly },
@@ -726,6 +729,7 @@ private struct WorkspaceTabPill: View {
     let tab: WorkspaceTab
     let isSelected: Bool
     let showParentFolder: Bool
+    let showsDiffBadge: Bool
     let onSelect: () -> Void
     let onDoubleClick: () -> Void
     let onClose: () -> Void
@@ -744,7 +748,7 @@ private struct WorkspaceTabPill: View {
     }
 
     private var diffBadgeLabel: String? {
-        guard tab.kind == .diffPreview else { return nil }
+        guard tab.kind == .diffPreview && showsDiffBadge else { return nil }
         switch tab.target {
         case .workingFile:
             return "Diff"

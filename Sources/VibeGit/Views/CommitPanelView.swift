@@ -31,10 +31,10 @@ struct CommitPanelView: View {
         }
         let count = appState.sessionFilterMatches.count
         if count >= 2 {
-            return "检测到 \(count) 个活跃 Session 的未提交改动（点击筛选或依次提交）"
+            return "检测到 \(count) 个关联 Session 的未提交改动（点击筛选或依次提交）"
         }
         if count == 1 {
-            return "按 Session 筛选文件（当前检测到 1 个活跃 Session）"
+            return "按 Session 筛选文件（当前检测到 1 个关联 Session）"
         }
         return "按 Session 筛选文件"
     }
@@ -244,10 +244,12 @@ struct CommitPanelView: View {
                                 if appState.doubleClickOpensExternal {
                                     appState.openInExternalEditor(relativePath: file.path)
                                 } else {
+                                    let mode: DiffDisplayMode = FileTypeIcon.descriptor(for: file.path).language == .markdown ? .rendered : .sourceOnly
                                     Task {
                                         await appState.openWorkingDiff(
                                             for: file,
-                                            preferredMode: .sourceOnly,
+                                            preferredMode: mode,
+                                            openAsSourceTab: true,
                                             autoScrollToDiff: false
                                         )
                                     }
@@ -255,10 +257,12 @@ struct CommitPanelView: View {
                             },
                             onOpenInBuiltInEditor: { file in
                                 guard file.status != .deleted else { return }
+                                let mode: DiffDisplayMode = FileTypeIcon.descriptor(for: file.path).language == .markdown ? .rendered : .sourceOnly
                                 Task {
                                     await appState.openWorkingDiff(
                                         for: file,
-                                        preferredMode: .sourceOnly,
+                                        preferredMode: mode,
+                                        openAsSourceTab: true,
                                         autoScrollToDiff: false
                                     )
                                 }
@@ -381,6 +385,11 @@ private struct SessionFilterPopoverView: View {
     @Environment(AppState.self) private var appState
     @Binding var isPresented: Bool
     @State private var isSequentialCommitHovered: Bool = false
+    @State private var isUnattributedHovered: Bool = false
+
+    private var unattributedPaths: Set<String> {
+        appState.unattributedWorkingPaths
+    }
 
     private var canSequentialCommit: Bool {
         !appState.sessionFilterMatches.isEmpty &&
@@ -397,18 +406,48 @@ private struct SessionFilterPopoverView: View {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.8)
-                    Text("正在扫描活跃 Session...")
+                    Text("正在扫描关联 Session...")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
             } else if appState.sessionFilterMatches.isEmpty {
-                Text("未检测到关联的活跃 Session")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("未检测到关联的 Session")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    if !unattributedPaths.isEmpty {
+                        Text("当前 \(unattributedPaths.count) 个未提交文件暂无会话编辑记录（如手动修改、删除或构建产物）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            appState.applyUnattributedFilesFilter()
+                            isPresented = false
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "checkmark.square")
+                                    .font(.system(size: 11))
+                                Text("勾选全部 \(unattributedPaths.count) 个未归属文件")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(XcodeTheme.brandAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                                    .fill(isUnattributedHovered ? XcodeTheme.rowHoverFill : XcodeTheme.brandAccent.opacity(0.08))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isUnattributedHovered = $0 }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -417,6 +456,41 @@ private struct SessionFilterPopoverView: View {
                                 appState.applySessionFilter(match)
                                 isPresented = false
                             }
+                        }
+
+                        if !unattributedPaths.isEmpty {
+                            Button {
+                                appState.applyUnattributedFilesFilter()
+                                isPresented = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "doc.questionmark")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 14)
+
+                                    Text("未归属文件")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+
+                                    Text("· \(unattributedPaths.count) 个文件")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize()
+
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: XcodeTheme.rowCornerRadius, style: .continuous)
+                                        .fill(isUnattributedHovered ? XcodeTheme.rowHoverFill : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { isUnattributedHovered = $0 }
+                            .help("勾选当前未匹配到任何 Session 的未提交文件")
                         }
                     }
                 }

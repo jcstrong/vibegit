@@ -3932,6 +3932,128 @@ struct VibeGitTests {
         #expect(t2Restored.hasUntrackedLocalCopy == false)
     }
 
+    @MainActor
+    @Test("Markdown defaults to preview, unversioned files suppress diff, and diff modes are restricted to active diffs")
+    func markdownPreviewUnversionedNoDiffAndModeRestrictions() async throws {
+        let suiteName = "vibegit.test.md.unversioned.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-md-unversioned-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        let readmeURL = tempDir.appendingPathComponent("README.md")
+        try "# Initial\n\nline 1\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        let codeURL = tempDir.appendingPathComponent("app.swift")
+        try "let x = 1\n".write(to: codeURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+        let headHash = try runSyncGitOutput(["rev-parse", "HEAD"], in: repoPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Working tree changes: modified md, untracked md, untracked txt
+        try "# Updated\n\nline 2\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        try "let x = 2\n".write(to: codeURL, atomically: true, encoding: .utf8)
+        let draftMDURL = tempDir.appendingPathComponent("notes.md")
+        try "# Draft Notes\n".write(to: draftMDURL, atomically: true, encoding: .utf8)
+        let scratchURL = tempDir.appendingPathComponent("scratch.txt")
+        try "hello\nworld\n".write(to: scratchURL, atomically: true, encoding: .utf8)
+
+        let state = AppState(repoDefaults: defaults)
+        state.repos = [RepoItem(name: "TestRepo", path: repoPath, branch: "main", dirtyCount: 0, worktrees: [], isWorktree: false)]
+        state.activeRepoID = repoPath
+        state.preferredDiffDisplayMode = .sideBySide
+        state.diffDisplayMode = .sideBySide
+        await state.refreshWorkingStatusOnly()
+
+        // 1. Markdown opens in .rendered across working diff (modified & untracked), commit diff, and promotePreviewTabToSource
+        let modifiedMD = FileChange(path: "README.md", status: .modified)
+        await state.openWorkingDiff(for: modifiedMD)
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.isActiveDiffContext == true)
+        #expect(state.availableDiffDisplayModes == [.rendered, .sideBySide, .unified, .sourceOnly])
+
+        let untrackedMD = FileChange(path: "notes.md", status: .untracked)
+        await state.openWorkingDiff(for: untrackedMD)
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.isActiveDiffContext == true)
+        #expect(state.availableDiffDisplayModes == [.rendered, .sideBySide, .unified, .sourceOnly])
+        #expect(state.diffResult?.rightHighlights.isEmpty == false)
+
+        await state.openCommitDiff(commitHash: headHash, file: FileChange(path: "README.md", status: .modified, isChecked: false))
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.isActiveDiffContext == true)
+        #expect(state.availableDiffDisplayModes == [.rendered, .sideBySide, .unified, .sourceOnly])
+
+        // Promote a working md preview tab to source tab -> stays .rendered and drops diff modes
+        await state.openWorkingDiff(for: modifiedMD)
+        let previewTabID = try #require(state.activeWorkspaceTabID)
+        state.promotePreviewTabToSource(id: previewTabID)
+        #expect(state.activeWorkspaceTab?.kind == .sourceFile)
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.isActiveDiffContext == false)
+        #expect(state.availableDiffDisplayModes == [.rendered, .sourceOnly])
+        // Trying to force sideBySide/unified on non-diff tab is ignored
+        state.setUserDiffDisplayMode(.sideBySide)
+        #expect(state.diffDisplayMode == .rendered)
+        state.setUserDiffDisplayMode(.unified)
+        #expect(state.diffDisplayMode == .rendered)
+
+        // 2. Non-markdown source tab only allows .sourceOnly
+        let modifiedSwift = FileChange(path: "app.swift", status: .modified)
+        await state.openWorkingDiff(for: modifiedSwift, preferredMode: .sourceOnly, openAsSourceTab: true)
+        #expect(state.isActiveDiffContext == false)
+        #expect(state.availableDiffDisplayModes == [.sourceOnly])
+        state.setUserDiffDisplayMode(.sideBySide)
+        #expect(state.diffDisplayMode == .sourceOnly)
+
+        // 3. Moving active untracked non-md file to .unversioned suppresses diff immediately, and back restores it
+        let scratch = FileChange(path: "scratch.txt", status: .untracked)
+        await state.openWorkingDiff(for: scratch)
+        #expect(state.isActiveDiffContext == true)
+        #expect(state.diffDisplayMode == .unified)
+        #expect(state.diffResult?.rightHighlights.isEmpty == false)
+        #expect(state.availableDiffDisplayModes == [.sideBySide, .unified, .sourceOnly])
+
+        await state.moveWorkingFiles(["scratch.txt"], from: .untracked, to: .unversioned)
+        #expect(state.isActiveDiffContext == false)
+        #expect(state.diffDisplayMode == .sourceOnly)
+        #expect(state.availableDiffDisplayModes == [.sourceOnly])
+        #expect(state.diffResult?.leftHighlights.isEmpty == true)
+        #expect(state.diffResult?.rightHighlights.isEmpty == true)
+        #expect(state.diffResult?.hunks.isEmpty == true)
+        #expect(state.diffResult?.unifiedDiff == "")
+        #expect(state.diffResult?.rightContent == "hello\nworld\n")
+        state.setUserDiffDisplayMode(.sideBySide)
+        #expect(state.diffDisplayMode == .sourceOnly)
+
+        await state.moveWorkingFiles(["scratch.txt"], from: .unversioned, to: .untracked)
+        #expect(state.isActiveDiffContext == true)
+        #expect(state.diffDisplayMode == .unified)
+        #expect(state.availableDiffDisplayModes == [.sideBySide, .unified, .sourceOnly])
+        #expect(state.diffResult?.rightHighlights.isEmpty == false)
+
+        // 4. Moving active untracked md file to .unversioned stays .rendered with no highlights and only [.rendered, .sourceOnly]
+        await state.openWorkingDiff(for: untrackedMD)
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.diffResult?.rightHighlights.isEmpty == false)
+        await state.moveWorkingFiles(["notes.md"], from: .untracked, to: .unversioned)
+        #expect(state.isActiveDiffContext == false)
+        #expect(state.diffDisplayMode == .rendered)
+        #expect(state.availableDiffDisplayModes == [.rendered, .sourceOnly])
+        #expect(state.diffResult?.rightHighlights.isEmpty == true)
+        #expect(state.diffResult?.hunks.isEmpty == true)
+        #expect(state.diffResult?.unifiedDiff == "")
+    }
+
     private func runSyncGitOutput(_ args: [String], in directory: String) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")

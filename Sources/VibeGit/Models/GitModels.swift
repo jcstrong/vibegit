@@ -353,9 +353,9 @@ enum DiffDisplayMode: String, CaseIterable, Identifiable, Sendable {
         [.sideBySide, .unified, .sourceOnly]
     }
 
-    static func availableModes(for filePath: String, isSourceTab: Bool) -> [DiffDisplayMode] {
+    static func availableModes(for filePath: String, supportsDiff: Bool) -> [DiffDisplayMode] {
         let isMarkdown = FileTypeIcon.descriptor(for: filePath).language == .markdown
-        if isSourceTab {
+        if !supportsDiff {
             return isMarkdown ? [.rendered, .sourceOnly] : [.sourceOnly]
         }
         return isMarkdown ? [.rendered, .sideBySide, .unified, .sourceOnly] : standardModes

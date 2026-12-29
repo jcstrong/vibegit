@@ -98,10 +98,12 @@ struct MarkdownWorkspacePaneView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer()
-            Button("查看对比") {
-                appState.setUserDiffDisplayMode(.sideBySide)
+            if appState.isActiveDiffContext {
+                Button("查看对比") {
+                    appState.setUserDiffDisplayMode(.sideBySide)
+                }
+                .controlSize(.small)
             }
-            .controlSize(.small)
             Button("保留本地并保存") {
                 Task { await appState.saveEditedRightContent(forceOverwrite: true) }
             }

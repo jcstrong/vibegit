@@ -36,14 +36,15 @@ struct VibeGitApp: App {
         }
         .defaultSize(width: 1440, height: 880)
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            VibeGitCommands(coordinator: coordinator)
-        }
 
         WindowGroup("VibeGit 编辑器", id: AppCoordinator.detachedEditorWindowID) {
             DetachedEditorWindowView(coordinator: coordinator, appDelegate: appDelegate)
         }
         .defaultSize(width: 960, height: 700)
+        // 放在最后一个 WindowGroup 上，避免后续 Scene 的默认 File -> Close (⌘W / performClose:) 覆盖自定义命令
+        .commands {
+            VibeGitCommands(coordinator: coordinator)
+        }
     }
 }
 

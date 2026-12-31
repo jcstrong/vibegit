@@ -21,6 +21,22 @@ public enum AgentTaskKind: String, CaseIterable, Identifiable, Codable, Sendable
 
     public var id: String { rawValue }
 
+    public var defaultEffortForTask: AgentThinkingEffort {
+        switch self {
+        case .commitMessage: return .low
+        case .conflictResolution: return .medium
+        case .errorAnalysis: return .medium
+        }
+    }
+
+    public var settingsTitle: String {
+        switch self {
+        case .commitMessage: return "生成提交信息"
+        case .conflictResolution: return "解决冲突任务"
+        case .errorAnalysis: return "处理报错任务"
+        }
+    }
+
     public var title: String {
         switch self {
         case .commitMessage: return "生成提交信息"
@@ -52,8 +68,8 @@ public enum AgentTaskKind: String, CaseIterable, Identifiable, Codable, Sendable
         switch self {
         case .commitMessage:
             var parts: [String] = [
-                "You are an expert software engineer writing concise, accurate Git commit messages.",
-                "Keep the subject line clear and within 72 characters. Add brief bullet points in the body only when there are multiple distinct changes."
+                "You are an expert software engineer writing ultra-concise, high-signal Git commit messages.",
+                "Output a single crisp subject line (within 72 characters) summarizing the core intent of the change. Do NOT add bullet points, per-file listings, class/function names, or filler phrases like 'add unit tests' or 'update styles'. Only add a 1-2 line body if truly essential to explain why."
             ]
             switch language {
             case .zh:
@@ -253,6 +269,16 @@ public struct AgentAvailability: Equatable, Sendable {
     }
 }
 
+public struct AgentTaskModelConfig: Equatable, Codable, Sendable {
+    public var model: String
+    public var effort: AgentThinkingEffort
+
+    public init(model: String = "", effort: AgentThinkingEffort = .low) {
+        self.model = model
+        self.effort = effort
+    }
+}
+
 /// Local Agent CLI integration settings.
 /// VibeGit intentionally stores NO API keys, NO tokens, and NO LLM endpoint URLs.
 public struct AgentConfig: Equatable, Codable, Sendable {
@@ -265,6 +291,7 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         static let promptOverrides = "vibegit.agent.promptOverrides"
         static let utilityModel = "vibegit.agent.utilityModel"
         static let utilityEffort = "vibegit.agent.utilityEffort"
+        static let taskConfigs = "vibegit.agent.taskConfigs"
     }
 
     public var preset: AgentPreset
@@ -273,8 +300,25 @@ public struct AgentConfig: Equatable, Codable, Sendable {
     public var language: CommitMessageLanguage
     public var useConventionalCommits: Bool
     public var promptOverrides: [AgentTaskKind: String]
-    public var utilityModel: String
-    public var utilityEffort: AgentThinkingEffort
+    public var taskConfigs: [AgentTaskKind: AgentTaskModelConfig]
+
+    public var utilityModel: String {
+        get { taskConfig(for: .commitMessage).model }
+        set {
+            var cfg = taskConfig(for: .commitMessage)
+            cfg.model = newValue
+            taskConfigs[.commitMessage] = cfg
+        }
+    }
+
+    public var utilityEffort: AgentThinkingEffort {
+        get { taskConfig(for: .commitMessage).effort }
+        set {
+            var cfg = taskConfig(for: .commitMessage)
+            cfg.effort = newValue
+            taskConfigs[.commitMessage] = cfg
+        }
+    }
 
     public init(
         preset: AgentPreset = .none,
@@ -284,7 +328,8 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         useConventionalCommits: Bool = true,
         promptOverrides: [AgentTaskKind: String] = [:],
         utilityModel: String = "",
-        utilityEffort: AgentThinkingEffort = .low
+        utilityEffort: AgentThinkingEffort = .low,
+        taskConfigs: [AgentTaskKind: AgentTaskModelConfig]? = nil
     ) {
         self.preset = preset
         self.customHeadlessCommand = customHeadlessCommand
@@ -292,13 +337,44 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         self.language = language
         self.useConventionalCommits = useConventionalCommits
         self.promptOverrides = promptOverrides
-        self.utilityModel = utilityModel
-        self.utilityEffort = utilityEffort
+
+        if let taskConfigs {
+            var merged: [AgentTaskKind: AgentTaskModelConfig] = [:]
+            for kind in AgentTaskKind.allCases {
+                merged[kind] = taskConfigs[kind] ?? AgentTaskModelConfig(
+                    model: "",
+                    effort: kind.defaultEffortForTask
+                )
+            }
+            self.taskConfigs = merged
+        } else {
+            self.taskConfigs = [
+                .commitMessage: AgentTaskModelConfig(model: utilityModel, effort: utilityEffort),
+                .conflictResolution: AgentTaskModelConfig(model: utilityModel, effort: AgentTaskKind.conflictResolution.defaultEffortForTask),
+                .errorAnalysis: AgentTaskModelConfig(model: utilityModel, effort: AgentTaskKind.errorAnalysis.defaultEffortForTask)
+            ]
+        }
+    }
+
+    public func taskConfig(for kind: AgentTaskKind) -> AgentTaskModelConfig {
+        taskConfigs[kind] ?? AgentTaskModelConfig(model: "", effort: kind.defaultEffortForTask)
+    }
+
+    public mutating func setTaskConfig(_ config: AgentTaskModelConfig, for kind: AgentTaskKind) {
+        taskConfigs[kind] = config
+    }
+
+    public func effectiveModel(for kind: AgentTaskKind) -> String {
+        let trimmed = taskConfig(for: kind).model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? preset.defaultUtilityModel : trimmed
+    }
+
+    public func effectiveEffort(for kind: AgentTaskKind) -> AgentThinkingEffort {
+        taskConfig(for: kind).effort
     }
 
     public var effectiveUtilityModel: String {
-        let trimmed = utilityModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? preset.defaultUtilityModel : trimmed
+        effectiveModel(for: .commitMessage)
     }
 
     public var isHeadlessConfigured: Bool {
@@ -377,6 +453,18 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         let utilityEffort = defaults.string(forKey: Keys.utilityEffort)
             .flatMap(AgentThinkingEffort.init(rawValue:)) ?? .low
 
+        var decodedTaskConfigs: [AgentTaskKind: AgentTaskModelConfig]? = nil
+        if let data = defaults.data(forKey: Keys.taskConfigs),
+           let rawMap = try? JSONDecoder().decode([String: AgentTaskModelConfig].self, from: data) {
+            var map: [AgentTaskKind: AgentTaskModelConfig] = [:]
+            for (rawKey, value) in rawMap {
+                if let kind = AgentTaskKind(rawValue: rawKey) {
+                    map[kind] = value
+                }
+            }
+            decodedTaskConfigs = map
+        }
+
         return AgentConfig(
             preset: preset,
             customHeadlessCommand: customHeadless,
@@ -385,7 +473,8 @@ public struct AgentConfig: Equatable, Codable, Sendable {
             useConventionalCommits: useConventionalCommits,
             promptOverrides: promptOverrides,
             utilityModel: utilityModel,
-            utilityEffort: utilityEffort
+            utilityEffort: utilityEffort,
+            taskConfigs: decodedTaskConfigs
         )
     }
 
@@ -397,6 +486,16 @@ public struct AgentConfig: Equatable, Codable, Sendable {
         defaults.set(useConventionalCommits, forKey: Keys.useConventionalCommits)
         defaults.set(utilityModel, forKey: Keys.utilityModel)
         defaults.set(utilityEffort.rawValue, forKey: Keys.utilityEffort)
+
+        var encodedTaskConfigs: [String: AgentTaskModelConfig] = [:]
+        for kind in AgentTaskKind.allCases {
+            encodedTaskConfigs[kind.rawValue] = taskConfig(for: kind)
+        }
+        if let data = try? JSONEncoder().encode(encodedTaskConfigs) {
+            defaults.set(data, forKey: Keys.taskConfigs)
+        } else {
+            defaults.removeObject(forKey: Keys.taskConfigs)
+        }
 
         var encodedOverrides: [String: String] = [:]
         for (kind, value) in promptOverrides {

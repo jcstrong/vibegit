@@ -503,6 +503,87 @@ struct VibeGitTests {
         #expect(amendCtx.diffText.contains("+let v = 1"))
     }
 
+    @Test("GitRunner.commitDiffContext omits low-value diffs while keeping summary stats and compacts headers")
+    func gitRunnerCommitDiffContextSlimming() async throws {
+        #expect(GitRunner.isLowValueForCommitMessage("package-lock.json"))
+        #expect(GitRunner.isLowValueForCommitMessage("Package.resolved"))
+        #expect(GitRunner.isLowValueForCommitMessage("Sources/App.css"))
+        #expect(GitRunner.isLowValueForCommitMessage("Tests/VibeGitTests/FooTests.swift"))
+        #expect(GitRunner.isLowValueForCommitMessage("web/app.min.js"))
+        #expect(GitRunner.isLowValueForCommitMessage("assets/logo.png"))
+        #expect(!GitRunner.isLowValueForCommitMessage("Sources/VibeGit/State/AppState.swift"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibegit-diffslim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoPath = tempDir.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        try FileManager.default.createDirectory(at: tempDir.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDir.appendingPathComponent("Tests"), withIntermediateDirectories: true)
+
+        let coreURL = tempDir.appendingPathComponent("Sources/Core.swift")
+        let cssURL = tempDir.appendingPathComponent("Sources/style.css")
+        let testURL = tempDir.appendingPathComponent("Tests/CoreTests.swift")
+        let lockURL = tempDir.appendingPathComponent("package-lock.json")
+
+        try "line1\nline2\nline3\nline4\nline5\nfunc run() {}\n".write(to: coreURL, atomically: true, encoding: .utf8)
+        try ".btn { color: red; }\n".write(to: cssURL, atomically: true, encoding: .utf8)
+        try "func testRun() {}\n".write(to: testURL, atomically: true, encoding: .utf8)
+        try "{\"lock\": 1}\n".write(to: lockURL, atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "."], in: repoPath)
+        try runSyncGit(["commit", "-m", "chore: seed"], in: repoPath)
+
+        try "line1\nline2\nline3\nline4\nline5\nfunc run() { print(\"ok\") }\n".write(to: coreURL, atomically: true, encoding: .utf8)
+        try ".btn { color: blue; }\n".write(to: cssURL, atomically: true, encoding: .utf8)
+        try "func testRun() { assert(true) }\n".write(to: testURL, atomically: true, encoding: .utf8)
+        try "{\"lock\": 2}\n".write(to: lockURL, atomically: true, encoding: .utf8)
+
+        let runner = GitRunner()
+        let ctx = try await runner.commitDiffContext(
+            at: repoPath,
+            files: [
+                FileChange(path: "Sources/Core.swift", status: .modified, isChecked: true),
+                FileChange(path: "Sources/style.css", status: .modified, isChecked: true),
+                FileChange(path: "Tests/CoreTests.swift", status: .modified, isChecked: true),
+                FileChange(path: "package-lock.json", status: .modified, isChecked: true)
+            ],
+            amend: false
+        )
+
+        // All files appear in summary with stats; low-value files are marked omitted.
+        #expect(ctx.diffText.contains("Sources/Core.swift (+1/-1)"))
+        #expect(ctx.diffText.contains("Sources/style.css (+1/-1) [diff omitted]"))
+        #expect(ctx.diffText.contains("Tests/CoreTests.swift (+1/-1) [diff omitted]"))
+        #expect(ctx.diffText.contains("package-lock.json (+1/-1) [diff omitted]"))
+
+        // Core diff is compacted and present; low-value diffs are excluded.
+        #expect(ctx.diffText.contains("=== Sources/Core.swift ==="))
+        #expect(!ctx.diffText.contains("diff --git"))
+        #expect(!ctx.diffText.contains("index "))
+        #expect(ctx.diffText.contains("+func run() { print(\"ok\") }"))
+        #expect(!ctx.diffText.contains("color: blue"))
+        #expect(!ctx.diffText.contains("assert(true)"))
+        #expect(!ctx.diffText.contains("\"lock\": 2"))
+
+        // Unified=1 trims distant unchanged lines.
+        #expect(!ctx.diffText.contains("line1"))
+
+        // Hard limit is enforced.
+        let truncated = try await runner.commitDiffContext(
+            at: repoPath,
+            files: [FileChange(path: "Sources/Core.swift", status: .modified, isChecked: true)],
+            amend: false,
+            maxChars: 120
+        )
+        #expect(truncated.diffText.count <= 120)
+        #expect(truncated.diffText.contains("[diff truncated]"))
+    }
+
     @Test("AppState.refreshActiveRepo picks up external edits and preserves unsaved diff edits")
     @MainActor
     func appStateRefreshPicksUpExternalEditsAndPreservesUnsavedEdits() async throws {

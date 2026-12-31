@@ -412,13 +412,15 @@ struct AgentBridge: Sendable {
 
     static func buildHeadlessCommand(
         config: AgentConfig,
+        taskKind: AgentTaskKind = .commitMessage,
         promptFilePath: String? = nil
     ) throws -> (command: String, fallbackName: String, sendViaStdin: Bool) {
         guard config.isHeadlessConfigured else {
             throw AgentBridgeError.notConfigured
         }
 
-        let model = config.effectiveUtilityModel
+        let model = config.effectiveModel(for: taskKind)
+        let configuredEffort = config.effectiveEffort(for: taskKind)
 
         switch config.preset {
         case .none:
@@ -428,7 +430,7 @@ struct AgentBridge: Sendable {
             if !model.isEmpty {
                 parts += ["--model", shellSingleQuoted(model)]
             }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: false) {
                 parts += ["--effort", effort]
             }
             return (parts.joined(separator: " "), "claude", true)
@@ -437,7 +439,7 @@ struct AgentBridge: Sendable {
             if !model.isEmpty {
                 parts += ["--model", shellSingleQuoted(model)]
             }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: true) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: true) {
                 parts += ["--effort", effort]
             }
             parts.append("-p=\"$(cat)\"")
@@ -453,7 +455,7 @@ struct AgentBridge: Sendable {
             if !model.isEmpty {
                 parts += ["-m", shellSingleQuoted(model)]
             }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: false) {
                 parts += ["-c", "model_reasoning_effort=\(effort)"]
             }
             return (parts.joined(separator: " "), "codex", true)
@@ -471,7 +473,7 @@ struct AgentBridge: Sendable {
             if !model.isEmpty {
                 trimmed = trimmed.replacingOccurrences(of: "{model}", with: shellSingleQuoted(model))
             }
-            let effortStr = effortFlagValue(for: config.utilityEffort, allowNone: true) ?? ""
+            let effortStr = effortFlagValue(for: configuredEffort, allowNone: true) ?? ""
             trimmed = trimmed.replacingOccurrences(of: "{effort}", with: effortStr)
             let fallbackName = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
             if trimmed.contains("{prompt_file}"), let promptFilePath {
@@ -485,7 +487,11 @@ struct AgentBridge: Sendable {
         }
     }
 
-    static func buildInteractiveShellCommand(prompt: String, config: AgentConfig) throws -> String {
+    static func buildInteractiveShellCommand(
+        prompt: String,
+        config: AgentConfig,
+        taskKind: AgentTaskKind = .conflictResolution
+    ) throws -> String {
         guard config.isInteractiveConfigured else {
             throw AgentBridgeError.notConfigured
         }
@@ -494,7 +500,8 @@ struct AgentBridge: Sendable {
             .appendingPathComponent("vibegit-agent-prompt-\(UUID().uuidString).txt")
         try prompt.write(to: tempURL, atomically: true, encoding: .utf8)
         let quotedPath = shellSingleQuoted(tempURL.path)
-        let model = config.effectiveUtilityModel
+        let model = config.effectiveModel(for: taskKind)
+        let configuredEffort = config.effectiveEffort(for: taskKind)
 
         switch config.preset {
         case .none:
@@ -503,7 +510,7 @@ struct AgentBridge: Sendable {
         case .claudeCode:
             var parts = ["claude"]
             if !model.isEmpty { parts += ["--model", shellSingleQuoted(model)] }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: false) {
                 parts += ["--effort", effort]
             }
             parts.append("\"$PROMPT\"")
@@ -511,7 +518,7 @@ struct AgentBridge: Sendable {
         case .antigravity:
             var parts = ["agy"]
             if !model.isEmpty { parts += ["--model", shellSingleQuoted(model)] }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: true) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: true) {
                 parts += ["--effort", effort]
             }
             parts += ["-i", "\"$PROMPT\""]
@@ -521,7 +528,7 @@ struct AgentBridge: Sendable {
         case .codex:
             var parts = ["codex"]
             if !model.isEmpty { parts += ["-m", shellSingleQuoted(model)] }
-            if let effort = effortFlagValue(for: config.utilityEffort, allowNone: false) {
+            if let effort = effortFlagValue(for: configuredEffort, allowNone: false) {
                 parts += ["-c", "model_reasoning_effort=\(effort)"]
             }
             parts.append("\"$PROMPT\"")
@@ -540,7 +547,7 @@ struct AgentBridge: Sendable {
             if !model.isEmpty {
                 template = template.replacingOccurrences(of: "{model}", with: shellSingleQuoted(model))
             }
-            let effortStr = effortFlagValue(for: config.utilityEffort, allowNone: true) ?? ""
+            let effortStr = effortFlagValue(for: configuredEffort, allowNone: true) ?? ""
             template = template.replacingOccurrences(of: "{effort}", with: effortStr)
             if template.contains("{prompt_file}") {
                 let substituted = template.replacingOccurrences(of: "{prompt_file}", with: quotedPath)
@@ -558,6 +565,7 @@ struct AgentBridge: Sendable {
         prompt: String,
         workingDirectory: String,
         config: AgentConfig,
+        taskKind: AgentTaskKind = .commitMessage,
         extraEnv: [String: String] = [:],
         timeoutSeconds: TimeInterval = 90
     ) async throws -> String {
@@ -565,6 +573,7 @@ struct AgentBridge: Sendable {
             prompt: prompt,
             workingDirectory: workingDirectory,
             config: config,
+            taskKind: taskKind,
             extraEnv: extraEnv,
             timeoutSeconds: timeoutSeconds
         )
@@ -578,8 +587,10 @@ struct AgentBridge: Sendable {
         prompt: String,
         workingDirectory: String,
         config: AgentConfig,
+        taskKind: AgentTaskKind = .commitMessage,
         extraEnv: [String: String] = [:],
-        timeoutSeconds: TimeInterval = 90
+        timeoutSeconds: TimeInterval = 90,
+        onOutputSnapshot: (@Sendable (String) -> Void)? = nil
     ) async -> AgentCLIExecutionOutcome {
         guard config.isHeadlessConfigured else {
             return AgentCLIExecutionOutcome(command: "", exitCode: nil, stdout: "", stderr: "", error: .notConfigured)
@@ -615,7 +626,7 @@ struct AgentBridge: Sendable {
 
         let built: (command: String, fallbackName: String, sendViaStdin: Bool)
         do {
-            built = try Self.buildHeadlessCommand(config: config, promptFilePath: promptFilePath)
+            built = try Self.buildHeadlessCommand(config: config, taskKind: taskKind, promptFilePath: promptFilePath)
         } catch let error as AgentBridgeError {
             return AgentCLIExecutionOutcome(command: "", exitCode: nil, stdout: "", stderr: "", error: error)
         } catch {
@@ -687,7 +698,26 @@ struct AgentBridge: Sendable {
 
                     group.enter()
                     DispatchQueue.global(qos: .userInitiated).async {
-                        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        if let onOutputSnapshot {
+                            let handle = stdoutPipe.fileHandleForReading
+                            var lastEmitted = ""
+                            while true {
+                                let chunk = handle.availableData
+                                if chunk.isEmpty { break }
+                                outBox.data.append(chunk)
+                                var decoded = String(decoding: outBox.data, as: UTF8.self)
+                                // Drop trailing U+FFFD if a multi-byte UTF-8 character is split across chunks.
+                                while decoded.hasSuffix("\u{FFFD}") {
+                                    decoded.removeLast()
+                                }
+                                if !decoded.isEmpty && decoded != lastEmitted {
+                                    lastEmitted = decoded
+                                    onOutputSnapshot(decoded)
+                                }
+                            }
+                        } else {
+                            outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        }
                         group.leave()
                     }
 

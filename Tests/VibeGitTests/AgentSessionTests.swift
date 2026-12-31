@@ -1472,8 +1472,11 @@ struct AgentSessionTests {
         #expect(AgentPreset.antigravity.headlessPreview == "agy --output-format text --disable-slash-commands -p=\"$(cat)\"")
 
         let agyInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: agyDefault)
-        #expect(agyInteractive.contains("agy --effort low -i \"$PROMPT\""))
+        #expect(agyInteractive.contains("agy --effort medium -i \"$PROMPT\""))
         #expect(!agyInteractive.contains("--model"))
+
+        let agyCommitInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: agyDefault, taskKind: .commitMessage)
+        #expect(agyCommitInteractive.contains("agy --effort low -i \"$PROMPT\""))
 
         #expect(AgentPreset.opencode.defaultUtilityModel == "")
         #expect(AgentPreset.opencode.supportsLiveModelDiscovery == true)
@@ -1490,6 +1493,81 @@ struct AgentSessionTests {
 
         let opencodeInteractive = try AgentBridge.buildInteractiveShellCommand(prompt: "hi", config: opencodeDefault)
         #expect(opencodeInteractive.contains("opencode --prompt \"$PROMPT\""))
+    }
+
+    @Test("AgentConfig persists independent per-task model/effort and commit prompt avoids verbose bullets")
+    func agentConfigPerTaskAndConcisePrompt() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let saved = AgentConfig(
+            preset: .antigravity,
+            taskConfigs: [
+                .commitMessage: AgentTaskModelConfig(model: "fast-model", effort: .low),
+                .conflictResolution: AgentTaskModelConfig(model: "smart-model", effort: .high),
+                .errorAnalysis: AgentTaskModelConfig(model: "mid-model", effort: .medium)
+            ]
+        )
+        saved.save(to: defaults)
+        let loaded = AgentConfig.load(from: defaults)
+
+        #expect(loaded.effectiveModel(for: .commitMessage) == "fast-model")
+        #expect(loaded.effectiveEffort(for: .commitMessage) == .low)
+        #expect(loaded.effectiveModel(for: .conflictResolution) == "smart-model")
+        #expect(loaded.effectiveEffort(for: .conflictResolution) == .high)
+        #expect(loaded.effectiveModel(for: .errorAnalysis) == "mid-model")
+        #expect(loaded.effectiveEffort(for: .errorAnalysis) == .medium)
+
+        let commitCmd = try AgentBridge.buildHeadlessCommand(config: loaded, taskKind: .commitMessage).command
+        #expect(commitCmd.contains("--model 'fast-model'"))
+        #expect(commitCmd.contains("--effort low"))
+
+        let errorCmd = try AgentBridge.buildHeadlessCommand(config: loaded, taskKind: .errorAnalysis).command
+        #expect(errorCmd.contains("--model 'mid-model'"))
+        #expect(errorCmd.contains("--effort medium"))
+
+        let conflictCmd = try AgentBridge.buildInteractiveShellCommand(prompt: "fix", config: loaded, taskKind: .conflictResolution)
+        #expect(conflictCmd.contains("--model 'smart-model'"))
+        #expect(conflictCmd.contains("--effort high"))
+
+        let prompt = AgentTaskKind.commitMessage.defaultPrompt(language: .zh, useConventionalCommits: true)
+        #expect(prompt.contains("single crisp subject line"))
+        #expect(prompt.contains("Do NOT add bullet points"))
+    }
+
+    @Test("AgentBridge.runHeadlessDetailed streams output snapshots incrementally")
+    func agentBridgeStreamsOutputSnapshots() async {
+        final class SnapshotRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var snapshots: [String] = []
+            func append(_ value: String) {
+                lock.lock()
+                snapshots.append(value)
+                lock.unlock()
+            }
+            func all() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return snapshots
+            }
+        }
+
+        let script = "printf 'feat: '; sleep 0.15; printf '流式输出提交信息\\n'"
+        let config = AgentConfig(preset: .custom, customHeadlessCommand: "sh -c \"\(script)\"")
+        let recorder = SnapshotRecorder()
+        let outcome = await AgentBridge().runHeadlessDetailed(
+            prompt: "",
+            workingDirectory: NSTemporaryDirectory(),
+            config: config,
+            onOutputSnapshot: { snapshot in
+                recorder.append(snapshot)
+            }
+        )
+        #expect(outcome.error == nil)
+        let snapshots = recorder.all()
+        #expect(snapshots.count >= 2)
+        #expect(snapshots.first?.contains("feat:") == true)
+        #expect(snapshots.last?.contains("流式输出提交信息") == true)
     }
 
     @Test("AgentBridge parses live model discovery output for agy and opencode")

@@ -4255,13 +4255,13 @@ final class AppState {
         let workDir = repoPath ?? NSHomeDirectory()
         let repoName = activeRepo?.name
         let extraEnv = makeAgentBridgeEnv(for: workDir)
-        let commandPreview = Self.previewHeadlessCommand(for: config)
+        let commandPreview = Self.previewHeadlessCommand(for: config, taskKind: .errorAnalysis)
         let activityID = cliActivityStore.beginActivity(
             kind: .errorAnalysis,
             mode: .headless,
             title: "报错解释 · \(title)",
             agentPreset: config.preset,
-            model: config.effectiveUtilityModel,
+            model: config.effectiveModel(for: .errorAnalysis),
             command: commandPreview,
             workingDirectory: workDir,
             repoName: repoName,
@@ -4327,6 +4327,7 @@ final class AppState {
                 prompt: prompt,
                 workingDirectory: workDir,
                 config: config,
+                taskKind: .errorAnalysis,
                 extraEnv: extraEnv
             )
             if let error = outcome.error {
@@ -4380,7 +4381,8 @@ final class AppState {
         checkedFiles: [FileChange],
         amend: Bool,
         config: AgentConfig,
-        statusText: String
+        statusText: String,
+        streamToCommitBox: Bool = false
     ) async throws -> String {
         isGeneratingCommitMessage = true
         clearError()
@@ -4410,13 +4412,13 @@ final class AppState {
                 amendMessage: context.previousMessage,
                 config: config
             )
-            let commandPreview = Self.previewHeadlessCommand(for: config)
+            let commandPreview = Self.previewHeadlessCommand(for: config, taskKind: .commitMessage)
             let activityID = self?.cliActivityStore.beginActivity(
                 kind: .commitMessage,
                 mode: .headless,
                 title: amend ? "生成提交信息（Amend）" : "生成提交信息",
                 agentPreset: config.preset,
-                model: config.effectiveUtilityModel,
+                model: config.effectiveModel(for: .commitMessage),
                 command: commandPreview,
                 workingDirectory: repoPath,
                 repoName: repoName,
@@ -4487,11 +4489,26 @@ final class AppState {
                 IPCProtocol.envRepoKey: repoPath,
                 IPCProtocol.envRequestIDKey: UUID().uuidString
             ]
+            var streamCallback: (@Sendable (String) -> Void)?
+            if streamToCommitBox {
+                streamCallback = { [weak self] snapshot in
+                    let cleaned = AgentPromptBuilder.sanitizeCommitMessage(snapshot)
+                    guard !cleaned.isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.isGeneratingCommitMessage,
+                              self.activeRepoID == repoID else { return }
+                        self.commitMessage = cleaned
+                    }
+                }
+            }
             let outcome = await bridge.runHeadlessDetailed(
                 prompt: prompt,
                 workingDirectory: repoPath,
                 config: config,
-                extraEnv: extraEnv
+                taskKind: .commitMessage,
+                extraEnv: extraEnv,
+                onOutputSnapshot: streamCallback
             )
             if let error = outcome.error {
                 if let activityID {
@@ -4640,7 +4657,8 @@ final class AppState {
                     checkedFiles: checkedFiles,
                     amend: amend,
                     config: config,
-                    statusText: "正在生成提交信息..."
+                    statusText: "正在生成提交信息...",
+                    streamToCommitBox: true
                 )
                 self.commitMessage = generated
                 self.statusBanner = "已生成提交信息"
@@ -4694,7 +4712,8 @@ final class AppState {
                     checkedFiles: checkedFiles,
                     amend: amend,
                     config: agentConfig,
-                    statusText: "正在生成提交信息并提交..."
+                    statusText: "正在生成提交信息并提交...",
+                    streamToCommitBox: true
                 )
                 let trimmed = generated.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
@@ -6368,8 +6387,13 @@ final class AppState {
             statusBanner = "\(copyFallbackBanner)（可在设置 → Agent 集成中配置）"
             return
         }
+        let taskKind: AgentTaskKind = switch kind {
+        case .commitMessage: .commitMessage
+        case .errorAnalysis, .errorFix, .diagnoseRunFailure: .errorAnalysis
+        case .conflictResolution, .modelDiscovery, .runConfigDiscovery, .freezeTerminal, .interactiveAgent: .conflictResolution
+        }
         do {
-            let cmd = try AgentBridge.buildInteractiveShellCommand(prompt: prompt, config: agentConfig)
+            let cmd = try AgentBridge.buildInteractiveShellCommand(prompt: prompt, config: agentConfig, taskKind: taskKind)
             showTerminalOverlay = true
             terminalManager.launchAgentTab(
                 for: activeTerminalRepoKey,
@@ -6385,7 +6409,7 @@ final class AppState {
                 title: title,
                 summary: "已在终端中启动「\(title)」",
                 agentPreset: agentConfig.preset,
-                model: agentConfig.effectiveUtilityModel,
+                model: agentConfig.effectiveModel(for: taskKind),
                 command: cmd,
                 workingDirectory: repo.path,
                 repoName: repo.name,
@@ -6403,7 +6427,7 @@ final class AppState {
                 title: title,
                 summary: error.localizedDescription,
                 agentPreset: agentConfig.preset,
-                model: agentConfig.effectiveUtilityModel,
+                model: agentConfig.effectiveModel(for: taskKind),
                 command: agentConfig.preset.interactivePreview ?? agentConfig.customInteractiveCommand,
                 workingDirectory: repo.path,
                 repoName: repo.name,
@@ -6416,8 +6440,8 @@ final class AppState {
         }
     }
 
-    private static func previewHeadlessCommand(for config: AgentConfig) -> String {
-        if let built = try? AgentBridge.buildHeadlessCommand(config: config) {
+    private static func previewHeadlessCommand(for config: AgentConfig, taskKind: AgentTaskKind = .commitMessage) -> String {
+        if let built = try? AgentBridge.buildHeadlessCommand(config: config, taskKind: taskKind) {
             return built.command
         }
         return config.preset.headlessPreview ?? config.preset.title

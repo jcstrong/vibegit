@@ -100,6 +100,9 @@ public struct MarkdownRenderDocument: Codable, Sendable, Equatable {
 /// gap metadata blocks (preserving `[id]: url` link reference definitions & standalone comments),
 /// GitHub Alerts, Emoji shortcodes, heading slugs/TOC, and rendered-HTML hashes for Keyed DOM diffing.
 public enum MarkdownRenderService {
+    /// Maximum UTF-8 byte size allowed in rendered Markdown preview before degrading to source mode.
+    public static let previewMaxBytes = 512 * 1024
+
     /// Process-wide one-time registration of cmark-gfm core extensions.
     /// `cmark_gfm_core_extensions_ensure_registered()` uses a non-atomic C static flag internally,
     /// so wrapping it in a Swift `static let` guarantees thread-safe single execution under Swift 6.
@@ -189,7 +192,8 @@ public enum MarkdownRenderService {
                     html: html,
                     isHTMLBlock: cmark_node_get_type(node) == CMARK_NODE_HTML_BLOCK,
                     isFootnoteDef: cmark_node_get_type(node) == CMARK_NODE_FOOTNOTE_DEFINITION,
-                    rawSourceSlice: sliceLines(file.lines, start: startLine, end: endLine)
+                    rawSourceSlice: sliceLines(file.lines, start: startLine, end: endLine),
+                    isReadOnlyHTML: false
                 ))
             }
             current = next
@@ -270,7 +274,7 @@ public enum MarkdownRenderService {
                 htmlHash: htmlHash,
                 html: unit.html,
                 gitChange: gitChange,
-                isReadOnlyHTML: false
+                isReadOnlyHTML: unit.isReadOnlyHTML
             ))
             slotIndex += 1
             cursor = unit.endLine + 1
@@ -322,6 +326,7 @@ public enum MarkdownRenderService {
         let isHTMLBlock: Bool
         let isFootnoteDef: Bool
         let rawSourceSlice: String
+        let isReadOnlyHTML: Bool
     }
 
     private static func renderTopLevelNode(
@@ -523,6 +528,47 @@ public enum MarkdownRenderService {
         "link", "meta", "param", "source", "track", "wbr"
     ]
 
+    private static let unsafeHTMLTags: Set<String> = [
+        "script", "style", "iframe", "object", "embed", "form", "textarea", "select", "button"
+    ]
+
+    static func containsUnsafeRawHTML(_ html: String) -> Bool {
+        let chars = Array(html)
+        let count = chars.count
+        var i = 0
+        while i < count {
+            if chars[i] != "<" {
+                i += 1
+                continue
+            }
+            if i + 3 < count, chars[i + 1] == "!", chars[i + 2] == "-", chars[i + 3] == "-" {
+                i += 4
+                while i + 2 < count {
+                    if chars[i] == "-" && chars[i + 1] == "-" && chars[i + 2] == ">" {
+                        i += 3
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            var j = i + 1
+            if j < count && chars[j] == "/" { j += 1 }
+            let nameStart = j
+            while j < count && (chars[j].isLetter || chars[j].isNumber || chars[j] == "-") {
+                j += 1
+            }
+            if j > nameStart {
+                let tagName = String(chars[nameStart..<j]).lowercased()
+                if unsafeHTMLTags.contains(tagName) {
+                    return true
+                }
+            }
+            i = j
+        }
+        return false
+    }
+
     private static func groupTopLevelUnits(_ units: [RawTopLevelUnit]) -> [RawTopLevelUnit] {
         var result: [RawTopLevelUnit] = []
         var i = 0
@@ -548,24 +594,32 @@ public enum MarkdownRenderService {
                     html: combinedHTML,
                     isHTMLBlock: false,
                     isFootnoteDef: true,
-                    rawSourceSlice: combinedSrc.joined(separator: "\n")
+                    rawSourceSlice: combinedSrc.joined(separator: "\n"),
+                    isReadOnlyHTML: false
                 ))
                 i = j
                 continue
             }
 
             // 2. Balance unclosed top-level HTML containers (e.g., <div align="center"> ... # Title ... </div>)
-            //    with an EOF safety valve: if unclosed tags never balance by EOF, do NOT swallow the document.
+            //    with an EOF safety valve: if unclosed tags never balance by EOF, mark read-only and do NOT swallow the document.
             if unit.isHTMLBlock {
                 var openStack: [String] = []
-                updateHTMLTagStack(&openStack, scanning: unit.rawSourceSlice)
+                let hasStrayClosing = updateHTMLTagStack(&openStack, scanning: unit.rawSourceSlice)
+                let hasUnsafe = containsUnsafeRawHTML(unit.rawSourceSlice)
 
                 if !openStack.isEmpty {
                     var j = i + 1
                     var matchedEnd: Int? = nil
+                    var groupHasMalformedOrUnsafe = hasStrayClosing || hasUnsafe
                     while j < units.count {
                         if units[j].isHTMLBlock {
-                            updateHTMLTagStack(&openStack, scanning: units[j].rawSourceSlice)
+                            if updateHTMLTagStack(&openStack, scanning: units[j].rawSourceSlice) {
+                                groupHasMalformedOrUnsafe = true
+                            }
+                            if containsUnsafeRawHTML(units[j].rawSourceSlice) {
+                                groupHasMalformedOrUnsafe = true
+                            }
                         }
                         if openStack.isEmpty {
                             matchedEnd = j
@@ -585,11 +639,39 @@ public enum MarkdownRenderService {
                             html: combinedHTML,
                             isHTMLBlock: true,
                             isFootnoteDef: false,
-                            rawSourceSlice: combinedSrc
+                            rawSourceSlice: combinedSrc,
+                            isReadOnlyHTML: groupHasMalformedOrUnsafe
                         ))
                         i = endIdx + 1
                         continue
+                    } else {
+                        // EOF safety valve triggered: unclosed HTML block cannot be edited safely in-place.
+                        result.append(RawTopLevelUnit(
+                            startLine: unit.startLine,
+                            endLine: unit.endLine,
+                            kind: unit.kind,
+                            html: unit.html,
+                            isHTMLBlock: true,
+                            isFootnoteDef: false,
+                            rawSourceSlice: unit.rawSourceSlice,
+                            isReadOnlyHTML: true
+                        ))
+                        i += 1
+                        continue
                     }
+                } else if hasStrayClosing || hasUnsafe {
+                    result.append(RawTopLevelUnit(
+                        startLine: unit.startLine,
+                        endLine: unit.endLine,
+                        kind: unit.kind,
+                        html: unit.html,
+                        isHTMLBlock: true,
+                        isFootnoteDef: false,
+                        rawSourceSlice: unit.rawSourceSlice,
+                        isReadOnlyHTML: true
+                    ))
+                    i += 1
+                    continue
                 }
             }
 
@@ -602,10 +684,13 @@ public enum MarkdownRenderService {
 
     /// Lightweight HTML container tag stack tracker.
     /// Ignores HTML comments (`<!-- ... -->`), DOCTYPE/processing instructions, void elements, and self-closing tags.
-    static func updateHTMLTagStack(_ stack: inout [String], scanning html: String) {
+    /// Returns `true` if a stray/mismatched closing tag was encountered.
+    @discardableResult
+    static func updateHTMLTagStack(_ stack: inout [String], scanning html: String) -> Bool {
         let chars = Array(html)
         let count = chars.count
         var i = 0
+        var hasStrayClosing = false
 
         while i < count {
             if chars[i] != "<" {
@@ -685,12 +770,18 @@ public enum MarkdownRenderService {
 
             if isClosing {
                 if let matchIdx = stack.lastIndex(of: tagName) {
+                    if matchIdx != stack.count - 1 {
+                        hasStrayClosing = true
+                    }
                     stack.removeSubrange(matchIdx..<stack.count)
+                } else {
+                    hasStrayClosing = true
                 }
             } else {
                 stack.append(tagName)
             }
         }
+        return hasStrayClosing
     }
 
     // MARK: - Helpers (Metadata Gap Blocks, Slugs, Hashes)

@@ -225,6 +225,113 @@ enum DiffParser {
         )
     }
 
+    /// Builds an in-memory side-by-side `DiffSideResult` directly from two normalized texts
+    /// (used for external/Agent disk conflict comparison: disk latest vs local unsaved edits).
+    static func buildInMemorySideBySide(
+        leftContent: String,
+        rightContent: String,
+        fileSizeBytes: Int = 0,
+        workingFaithfulFile: FaithfulTextFile? = nil
+    ) -> DiffSideResult {
+        let unifiedDiff = buildUnifiedDiff(from: leftContent, to: rightContent)
+        return buildSideBySide(
+            leftContent: leftContent,
+            rightContent: rightContent,
+            unifiedDiff: unifiedDiff,
+            isTruncatedPreview: false,
+            fileSizeBytes: fileSizeBytes,
+            detectedEncodingName: nil,
+            workingFaithfulFile: workingFaithfulFile
+        )
+    }
+
+    static func buildUnifiedDiff(from oldText: String, to newText: String, contextLines: Int = 3) -> String {
+        guard oldText != newText else { return "" }
+
+        func splitLines(_ text: String) -> [String] {
+            guard !text.isEmpty else { return [] }
+            var parts = text.components(separatedBy: "\n")
+            if parts.last == "" {
+                parts.removeLast()
+            }
+            return parts
+        }
+
+        let oldLines = splitLines(oldText)
+        let newLines = splitLines(newText)
+        let diff = newLines.difference(from: oldLines)
+
+        var removed = Set<Int>()
+        var inserted = Set<Int>()
+        for change in diff {
+            switch change {
+            case let .remove(offset, _, _): removed.insert(offset)
+            case let .insert(offset, _, _): inserted.insert(offset)
+            }
+        }
+
+        struct RawOp {
+            enum Kind { case context, deleted, added }
+            let kind: Kind
+            let oldIdx: Int?
+            let newIdx: Int?
+            let text: String
+        }
+
+        var ops: [RawOp] = []
+        var o = 0
+        var n = 0
+        while o < oldLines.count || n < newLines.count {
+            while o < oldLines.count && removed.contains(o) {
+                ops.append(RawOp(kind: .deleted, oldIdx: o, newIdx: nil, text: oldLines[o]))
+                o += 1
+            }
+            while n < newLines.count && inserted.contains(n) {
+                ops.append(RawOp(kind: .added, oldIdx: nil, newIdx: n, text: newLines[n]))
+                n += 1
+            }
+            if o < oldLines.count && n < newLines.count {
+                ops.append(RawOp(kind: .context, oldIdx: o, newIdx: n, text: oldLines[o]))
+                o += 1
+                n += 1
+            }
+        }
+
+        let changeIndices = ops.indices.filter { ops[$0].kind != .context }
+        guard !changeIndices.isEmpty else { return "" }
+
+        var ranges: [(start: Int, end: Int)] = []
+        for idx in changeIndices {
+            let s = max(0, idx - contextLines)
+            let e = min(ops.count - 1, idx + contextLines)
+            if let last = ranges.last, s <= last.end + 1 {
+                ranges[ranges.count - 1].end = max(last.end, e)
+            } else {
+                ranges.append((s, e))
+            }
+        }
+
+        var out: [String] = []
+        for range in ranges {
+            let slice = ops[range.start...range.end]
+            let oldCount = slice.filter { $0.kind != .added }.count
+            let newCount = slice.filter { $0.kind != .deleted }.count
+            let firstOld = slice.compactMap(\.oldIdx).first
+            let firstNew = slice.compactMap(\.newIdx).first
+            let oldStart = oldCount == 0 ? 0 : ((firstOld ?? 0) + 1)
+            let newStart = newCount == 0 ? 0 : ((firstNew ?? 0) + 1)
+            out.append("@@ -\(oldStart),\(oldCount) +\(newStart),\(newCount) @@")
+            for op in slice {
+                switch op.kind {
+                case .context: out.append(" \(op.text)")
+                case .deleted: out.append("-\(op.text)")
+                case .added: out.append("+\(op.text)")
+                }
+            }
+        }
+        return out.joined(separator: "\n") + "\n"
+    }
+
     // MARK: - Hunk Scroll Anchor Mapping
 
     /// Builds monotonically non-decreasing (leftLine, rightLine) anchors from hunks.

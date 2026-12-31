@@ -298,22 +298,34 @@ struct DiffWorkspaceView: View {
                             Divider()
                         }
 
-                        if !isShowingRenderedMarkdown && appState.externalDiskConflictPath == target.filePath {
+                        if appState.externalDiskConflictPath == target.filePath || appState.isViewingExternalConflictDiff {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
-                                Text("外部进程修改了此文件，与本地未保存修改重叠。")
+                                Text("外部进程修改了 \(target.filePath)，请选择如何处理本地修改。")
                                     .font(.caption)
                                     .foregroundStyle(.primary)
+                                    .lineLimit(1)
                                 Spacer()
-                                Button("保留本地并保存") {
-                                    Task { await appState.saveEditedRightContent(forceOverwrite: true) }
-                                }
-                                .controlSize(.small)
-                                Button("重新加载磁盘") {
+                                Button("重新加载") {
                                     Task { await appState.reloadCurrentFileFromDisk() }
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                if appState.isViewingExternalConflictDiff {
+                                    Button("退出对比") {
+                                        appState.exitExternalConflictSideBySide()
+                                    }
+                                    .controlSize(.small)
+                                } else {
+                                    Button("双排对比") {
+                                        Task { await appState.openExternalConflictSideBySide() }
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Button("保留本地") {
+                                    appState.keepLocalChangesForExternalConflict()
+                                }
                                 .controlSize(.small)
                             }
                             .padding(.horizontal, 10)
@@ -323,7 +335,32 @@ struct DiffWorkspaceView: View {
                         }
 
                         ZStack(alignment: .topTrailing) {
-                            if isShowingRenderedMarkdown {
+                            if let conflictResult = appState.externalConflictDiffResult {
+                                SideBySideDiffView(
+                                    diffResult: conflictResult,
+                                    filePath: target.filePath,
+                                    isEditable: target.isEditable,
+                                    displayMode: .sideBySide,
+                                    fontSize: appState.editorFontSize,
+                                    clearToken: appState.diffClearToken,
+                                    rightContentOverride: appState.editedRightContent,
+                                    leftHeaderOverride: "磁盘最新 (外部修改)",
+                                    rightHeaderOverride: "本地未保存版本",
+                                    scrollTarget: scrollTarget,
+                                    findHighlights: appState.inFileFindState.highlightPayload(),
+                                    onCaretChanged: { offset in
+                                        appState.inFileFindState.lastEditorCaretOffset = offset
+                                    },
+                                    onRightEditorBlur: nil,
+                                    onRevertHunk: nil
+                                ) { updatedText in
+                                    appState.updateEditedRightContent(updatedText)
+                                    if appState.inFileFindState.isPresented {
+                                        appState.refreshInFileFind(preserveCurrentLocation: true, scrollToActive: false)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if isShowingRenderedMarkdown {
                                 MarkdownWorkspacePaneView(
                                     filePath: target.filePath,
                                     isEditable: target.isEditable
@@ -436,6 +473,7 @@ struct DiffWorkspaceView: View {
             scrollToken += 1
             scrollTarget = SideBySideDiffScrollTarget(
                 line: appState.lineJumpLine,
+                endLine: appState.lineJumpEndLine,
                 column: appState.lineJumpColumn,
                 matchLength: appState.lineJumpLength,
                 token: scrollToken

@@ -18,11 +18,6 @@ struct MarkdownWorkspacePaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if appState.externalDiskConflictPath == filePath {
-                externalConflictBanner
-                Divider()
-            }
-
             MarkdownWebViewContainer(
                 host: appState.markdownWebHost,
                 allowRemoteImages: appState.markdownAllowRemoteImages,
@@ -94,36 +89,6 @@ struct MarkdownWorkspacePaneView: View {
         }
     }
 
-    private var externalConflictBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text("外部进程修改了 \(filePath)，与你本地未保存的编辑存在重叠。")
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            Spacer()
-            if appState.isActiveDiffContext {
-                Button("查看对比") {
-                    appState.setUserDiffDisplayMode(.sideBySide)
-                }
-                .controlSize(.small)
-            }
-            Button("保留本地并保存") {
-                Task { await appState.saveEditedRightContent(forceOverwrite: true) }
-            }
-            .controlSize(.small)
-            Button("重新加载磁盘") {
-                Task { await appState.reloadCurrentFileFromDisk() }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.14))
-    }
-
     private func wireCallbacks() {
         var cbs = MarkdownWebHost.Callbacks()
         cbs.onOpenBlock = { [weak appState] _, startLine, endLine in
@@ -150,16 +115,41 @@ struct MarkdownWorkspacePaneView: View {
         cbs.onOpenRepoLink = { [weak appState] relativePath, anchor in
             appState?.openMarkdownRepoLink(relativePath: relativePath, anchor: anchor)
         }
-        cbs.onRequestSourceModeAtLine = { [weak appState] line in
+        cbs.onRequestSourceModeAtRange = { [weak appState] startLine, endLine, reason in
             guard let appState else { return }
             appState.setUserDiffDisplayMode(.sourceOnly)
-            appState.requestLineJump(line: line)
+            appState.requestLineJump(line: startLine, endLine: endLine)
+            if reason == "malformedHTML" {
+                appState.statusBanner = "该 HTML 块无法安全局部编辑，已跳转源码模式"
+            }
+        }
+        cbs.onDeleteBlocks = { [weak appState] path, startLine, endLine, blockCount in
+            appState?.deleteMarkdownBlocks(filePath: path, startLine: startLine, endLine: endLine, blockCount: blockCount)
+        }
+        cbs.onCopyBlocks = { [weak appState] startLine, endLine, blockCount in
+            appState?.copyMarkdownBlocks(startLine: startLine, endLine: endLine, blockCount: blockCount)
+        }
+        cbs.onReplaceImage = { [weak appState] path, startLine, endLine, rawSrc, occurrenceIndex, blockImageIndex in
+            appState?.handleMarkdownReplaceImage(
+                filePath: path,
+                startLine: startLine,
+                endLine: endLine,
+                rawSrc: rawSrc,
+                occurrenceIndex: occurrenceIndex,
+                blockImageIndex: blockImageIndex
+            )
         }
         cbs.onRequestDocUndo = { [weak appState] in
             appState?.performMarkdownUndo()
         }
         cbs.onRequestDocRedo = { [weak appState] in
             appState?.performMarkdownRedo()
+        }
+        cbs.canDocUndo = { [weak appState] in
+            appState?.markdownSession.canUndo ?? false
+        }
+        cbs.canDocRedo = { [weak appState] in
+            appState?.markdownSession.canRedo ?? false
         }
         cbs.onRequestSave = { [weak appState] in
             Task { await appState?.saveEditedRightContent() }

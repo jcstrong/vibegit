@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import AppKit
+import UniformTypeIdentifiers
 
 enum BottomPanelMode: String, Sendable {
     case gitLog
@@ -320,6 +321,7 @@ final class AppState {
     var hunkJumpOffset: Int = 0
     var lineJumpToken: Int = 0
     var lineJumpLine: Int = 1
+    var lineJumpEndLine: Int? = nil
     var lineJumpColumn: Int? = nil
     var lineJumpLength: Int? = nil
     var diffAutoJumpToken: Int = 0
@@ -407,8 +409,13 @@ final class AppState {
     private var activeSaveTask: Task<(saved: Bool, savedRepoID: String?), Never>? = nil
     private var activeSaveToken: UUID? = nil
     private var foregroundDiffLoadCount: Int = 0
-    /// Non-nil when a CAS save or FSEvents reload detects overlapping external disk edits.
+    /// Non-nil when a CAS save or FSEvents reload detects external disk edits while editing/unsaved.
     var externalDiskConflictPath: String? = nil
+    var externalConflictDiskFileByPath: [String: FaithfulTextFile] = [:]
+    var dismissedConflictDiskSHAByPath: [String: String] = [:]
+    var isViewingExternalConflictDiff: Bool = false
+    var externalConflictDiffResult: DiffSideResult? = nil
+    private var preConflictDisplayMode: DiffDisplayMode? = nil
     private var lastKnownHeadHash: String?
     private var isLoadingSavedRepos: Bool = false
     private var diffLoadTask: Task<Void, Never>?
@@ -775,6 +782,26 @@ final class AppState {
     }
 
     func setUserDiffDisplayMode(_ mode: DiffDisplayMode) {
+        if mode == .rendered,
+           let target = diffTarget,
+           let result = diffResult,
+           shouldDegradeMarkdownToSource(filePath: target.filePath, fileSizeBytes: result.fileSizeBytes) {
+            statusBanner = "文档超过 512 KB，已自动切换至源码模式"
+            if diffDisplayMode != .sourceOnly {
+                diffDisplayMode = .sourceOnly
+                if let activeID = activeWorkspaceTabID,
+                   let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                    workspaceTabs[idx].displayMode = .sourceOnly
+                }
+            }
+            evaluateMarkdownWebHostIdleState()
+            return
+        }
+        if isViewingExternalConflictDiff && mode != .sideBySide {
+            isViewingExternalConflictDiff = false
+            externalConflictDiffResult = nil
+            preConflictDisplayMode = nil
+        }
         if diffTarget != nil && !availableDiffDisplayModes.contains(mode) {
             return
         }
@@ -790,6 +817,10 @@ final class AppState {
             workspaceTabs[idx].displayMode = mode
         }
         evaluateMarkdownWebHostIdleState()
+    }
+
+    func shouldDegradeMarkdownToSource(filePath: String, fileSizeBytes: Int) -> Bool {
+        isMarkdownFile(filePath) && fileSizeBytes > MarkdownRenderService.previewMaxBytes
     }
 
     func triggerHunkJump(offset: Int) {
@@ -1398,8 +1429,9 @@ final class AppState {
         }
     }
 
-    func requestLineJump(line: Int, column: Int? = nil, matchLength: Int? = nil) {
+    func requestLineJump(line: Int, endLine: Int? = nil, column: Int? = nil, matchLength: Int? = nil) {
         lineJumpLine = max(1, line)
+        lineJumpEndLine = endLine.map { max(lineJumpLine, $0) }
         lineJumpColumn = column
         lineJumpLength = matchLength
         lineJumpToken += 1
@@ -1497,6 +1529,9 @@ final class AppState {
         case .focusCommit, .toggleAmend:
             return activeRepo?.isGitRepo == true
         case .commit:
+            if diffDisplayMode == .rendered && markdownWebHost.isEditingTextBlock {
+                return false
+            }
             return canCommit
         case .commitAndPush:
             return canCommit && !isRemoteOperating
@@ -2901,6 +2936,11 @@ final class AppState {
         lastKnownHeadHash = nil
         lastSelfWriteHashByPath.removeAll()
         externalDiskConflictPath = nil
+        externalConflictDiskFileByPath.removeAll()
+        dismissedConflictDiskSHAByPath.removeAll()
+        isViewingExternalConflictDiff = false
+        externalConflictDiffResult = nil
+        preConflictDisplayMode = nil
         markdownHeadings = []
         pendingMarkdownAnchorID = nil
         pendingMarkdownExternalChangedBlockIDs = nil
@@ -4934,6 +4974,11 @@ final class AppState {
     }
 
     private func applyActiveTabState(_ tab: WorkspaceTab, activateFileView: Bool = true) {
+        if activeWorkspaceTabID != tab.id {
+            isViewingExternalConflictDiff = false
+            externalConflictDiffResult = nil
+            preConflictDisplayMode = nil
+        }
         activeWorkspaceTabID = tab.id
         diffTarget = tab.target
         diffDisplayMode = tab.displayMode
@@ -4960,6 +5005,7 @@ final class AppState {
            case let .workingFile(outgoingFile) = workspaceTabs[outgoingIdx].target,
            isMarkdownFile(outgoingFile.path),
            externalDiskConflictPath != outgoingFile.path,
+           dismissedConflictDiskSHAByPath[outgoingFile.path] == nil,
            hasUnsavedDiffEdits {
             if diffDisplayMode == .rendered {
                 markdownWebHost.commitActiveBlockIfEditing()
@@ -5029,7 +5075,8 @@ final class AppState {
         if tab.hasUnsavedEdits {
             if case let .workingFile(file) = tab.target,
                isMarkdownFile(file.path),
-               externalDiskConflictPath != file.path {
+               externalDiskConflictPath != file.path,
+               dismissedConflictDiskSHAByPath[file.path] == nil {
                 let shouldFlushActive = (activeWorkspaceTabID == id && diffDisplayMode == .rendered)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -5068,6 +5115,9 @@ final class AppState {
                 diffResult = nil
                 editedRightContent = ""
                 hasUnsavedDiffEdits = false
+                isViewingExternalConflictDiff = false
+                externalConflictDiffResult = nil
+                preConflictDisplayMode = nil
                 diffClearToken += 1
             } else {
                 let nextIdx = min(idx, workspaceTabs.count - 1)
@@ -5095,6 +5145,9 @@ final class AppState {
                 diffResult = nil
                 editedRightContent = ""
                 hasUnsavedDiffEdits = false
+                isViewingExternalConflictDiff = false
+                externalConflictDiffResult = nil
+                preConflictDisplayMode = nil
                 diffClearToken += 1
             } else {
                 let nextIdx = min(idx, workspaceTabs.count - 1)
@@ -5356,7 +5409,12 @@ final class AppState {
                         return
                     }
                 }
-                let finalMode = initialMode
+                var finalMode = initialMode
+                var degradedForSize = false
+                if finalMode == .rendered && self.shouldDegradeMarkdownToSource(filePath: file.path, fileSizeBytes: parsed.fileSizeBytes) {
+                    finalMode = .sourceOnly
+                    degradedForSize = true
+                }
                 if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
                     self.workspaceTabs[idx].diffResult = parsed
                     self.workspaceTabs[idx].editedRightContent = parsed.rightContent
@@ -5368,6 +5426,9 @@ final class AppState {
                     self.editedRightContent = parsed.rightContent
                     self.hasUnsavedDiffEdits = false
                     self.diffDisplayMode = finalMode
+                    if degradedForSize {
+                        self.statusBanner = "文档超过 512 KB，已自动切换至源码模式"
+                    }
                     if autoScrollToDiff && !isUnversioned && finalMode != .sourceOnly && finalMode != .rendered,
                        let location = parsed.firstDiffLocation {
                         self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
@@ -5494,8 +5555,13 @@ final class AppState {
                 )
                 guard !Task.isCancelled, self.activeRepoID == repoID else { return }
                 var finalMode = initialMode
+                var degradedForSize = false
                 if finalMode == .sideBySide && self.isSingleSideOnly(result: parsed) {
                     finalMode = .unified
+                }
+                if finalMode == .rendered && self.shouldDegradeMarkdownToSource(filePath: file.path, fileSizeBytes: parsed.fileSizeBytes) {
+                    finalMode = .sourceOnly
+                    degradedForSize = true
                 }
                 if let idx = self.workspaceTabs.firstIndex(where: { $0.id == tabID }) {
                     self.workspaceTabs[idx].diffResult = parsed
@@ -5508,6 +5574,9 @@ final class AppState {
                     self.editedRightContent = parsed.rightContent
                     self.hasUnsavedDiffEdits = false
                     self.diffDisplayMode = finalMode
+                    if degradedForSize {
+                        self.statusBanner = "文档超过 512 KB，已自动切换至源码模式"
+                    }
                     if autoScrollToDiff && finalMode != .sourceOnly && finalMode != .rendered,
                        let location = parsed.firstDiffLocation {
                         self.requestDiffAutoJump(leftLine: location.leftLine, rightLine: location.rightLine)
@@ -5554,6 +5623,9 @@ final class AppState {
 
     @discardableResult
     func saveEditedRightContent(forceOverwrite: Bool = false, tabID: UUID? = nil) async -> Bool {
+        if (tabID == nil || tabID == activeWorkspaceTabID) && diffDisplayMode == .rendered {
+            await flushActiveMarkdownBlockIntoState()
+        }
         var lastWaitedResult: Bool?
         while let existing = activeSaveTask {
             lastWaitedResult = await existing.value.saved
@@ -5633,9 +5705,16 @@ final class AppState {
                 payloadData = utf8
             }
 
-            let expectedSHA: String? = (!forceOverwrite && result.workingFaithfulFile?.diskSHA256.isEmpty == false)
-                ? result.workingFaithfulFile?.diskSHA256
-                : nil
+            let expectedSHA: String?
+            if forceOverwrite {
+                expectedSHA = nil
+            } else if let dismissedSHA = dismissedConflictDiskSHAByPath[file.path], !dismissedSHA.isEmpty {
+                expectedSHA = dismissedSHA
+            } else if let baseSHA = result.workingFaithfulFile?.diskSHA256, !baseSHA.isEmpty {
+                expectedSHA = baseSHA
+            } else {
+                expectedSHA = nil
+            }
 
             let writtenHash = try await gitRunner(for: repo).writeWorkingFileData(
                 in: repo.path,
@@ -5644,8 +5723,22 @@ final class AppState {
                 expectedSHA256: expectedSHA
             )
             lastSelfWriteHashByPath[file.path] = writtenHash
+            dismissedConflictDiskSHAByPath.removeValue(forKey: file.path)
+            externalConflictDiskFileByPath.removeValue(forKey: file.path)
             if externalDiskConflictPath == file.path {
                 externalDiskConflictPath = nil
+            }
+            if isViewingExternalConflictDiff && diffTarget?.filePath == file.path {
+                isViewingExternalConflictDiff = false
+                externalConflictDiffResult = nil
+                if let prevMode = preConflictDisplayMode {
+                    diffDisplayMode = prevMode
+                    if let activeID = activeWorkspaceTabID,
+                       let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                        workspaceTabs[idx].displayMode = prevMode
+                    }
+                }
+                preConflictDisplayMode = nil
             }
 
             let currentlyActive = (targetTabID == nil || targetTabID == activeWorkspaceTabID)
@@ -5699,8 +5792,13 @@ final class AppState {
             return (true, repo.id)
         } catch let writeError as FaithfulWriteError {
             if case .diskConflict = writeError {
+                dismissedConflictDiskSHAByPath.removeValue(forKey: file.path)
+                if let latestData = try? await gitRunner(for: repo).readWorkingFileRawData(in: repo.path, relativePath: file.path),
+                   let latestFaithful = FaithfulTextFile.parseUTF8(data: latestData) {
+                    externalConflictDiskFileByPath[file.path] = latestFaithful
+                }
                 externalDiskConflictPath = file.path
-                statusBanner = "保存已暂停：\(file.path) 在磁盘上已被外部进程修改，请选择保留本地或重新加载"
+                statusBanner = "保存已暂停：\(file.path) 在磁盘上已被外部进程修改，请选择重新加载、双排对比或保留本地"
                 return (false, nil)
             }
             reportError(writeError, title: "保存文件失败")
@@ -5770,12 +5868,15 @@ final class AppState {
 
             let isActive = (workspaceTabs[tabIdx].id == activeWorkspaceTabID)
             let tabHasUnsaved = isActive ? hasUnsavedDiffEdits : workspaceTabs[tabIdx].hasUnsavedEdits
+            let isActivelyEditingThisFile = isActive && diffDisplayMode == .rendered && markdownWebHost.isEditingTextBlock
 
-            if !tabHasUnsaved {
+            if !tabHasUnsaved && !isActivelyEditingThisFile {
                 let updatedResult = currentResult.updatingWorkingFile(diskFaithful)
                 workspaceTabs[tabIdx].diffResult = updatedResult
                 workspaceTabs[tabIdx].editedRightContent = updatedResult.rightContent
                 workspaceTabs[tabIdx].hasUnsavedEdits = false
+                externalConflictDiskFileByPath.removeValue(forKey: relPath)
+                dismissedConflictDiskSHAByPath.removeValue(forKey: relPath)
                 if isActive {
                     diffResult = updatedResult
                     editedRightContent = updatedResult.rightContent
@@ -5786,26 +5887,20 @@ final class AppState {
                     markdownDocumentSyncToken += 1
                 }
             } else {
-                // Attempt clean non-overlapping line-range rebase against previous disk base.
-                let localText = isActive ? editedRightContent : workspaceTabs[tabIdx].editedRightContent
-                if let baseFaithful = currentResult.workingFaithfulFile,
-                   let rebased = Self.tryNonOverlappingRebase(
-                       base: baseFaithful,
-                       localNormalizedText: localText,
-                       theirs: diskFaithful
-                   ) {
-                    let updatedResult = currentResult.updatingWorkingFile(diskFaithful)
-                    workspaceTabs[tabIdx].diffResult = updatedResult
-                    workspaceTabs[tabIdx].editedRightContent = rebased.normalizedText
-                    workspaceTabs[tabIdx].hasUnsavedEdits = (rebased.normalizedText != diskFaithful.normalizedText)
-                    if isActive {
-                        diffResult = updatedResult
-                        editedRightContent = rebased.normalizedText
-                        hasUnsavedDiffEdits = workspaceTabs[tabIdx].hasUnsavedEdits
-                        markdownDocumentSyncToken += 1
-                    }
-                } else if isActive {
+                // Never overwrite or silently rebase while user has unsaved edits or an active <textarea>.
+                // Surface a non-blocking conflict banner with Reload / Side-by-Side Compare / Keep Local.
+                externalConflictDiskFileByPath[relPath] = diskFaithful
+                if dismissedConflictDiskSHAByPath[relPath] != diskFaithful.diskSHA256 && isActive {
                     externalDiskConflictPath = relPath
+                }
+                if isViewingExternalConflictDiff && isActive {
+                    let localText = editedRightContent
+                    externalConflictDiffResult = DiffParser.buildInMemorySideBySide(
+                        leftContent: diskFaithful.normalizedText,
+                        rightContent: localText,
+                        fileSizeBytes: max(diskFaithful.serialize().count, localText.utf8.count),
+                        workingFaithfulFile: diskFaithful
+                    )
                 }
             }
         }
@@ -5831,7 +5926,8 @@ final class AppState {
               result.guardReason == nil,
               !result.isTruncatedPreview,
               !result.isNonUTF8,
-              externalDiskConflictPath != file.path else {
+              externalDiskConflictPath != file.path,
+              dismissedConflictDiskSHAByPath[file.path] == nil else {
             return
         }
         Task { @MainActor [weak self] in
@@ -5871,7 +5967,8 @@ final class AppState {
               result.guardReason == nil,
               !result.isTruncatedPreview,
               !result.isNonUTF8,
-              externalDiskConflictPath != file.path else {
+              externalDiskConflictPath != file.path,
+              dismissedConflictDiskSHAByPath[file.path] == nil else {
             return
         }
         _ = await saveEditedRightContent()
@@ -5892,7 +5989,7 @@ final class AppState {
         startLine: Int,
         endLine: Int,
         newText: String,
-        autoSave: Bool = true
+        autoSave: Bool = false
     ) {
         guard filePath.isEmpty || diffTarget?.filePath == filePath else { return }
         let (updatedFaithful, doc) = markdownSession.commitBlockPatch(
@@ -5905,6 +6002,96 @@ final class AppState {
         markdownDocumentSyncToken += 1
         if autoSave {
             autoSaveMarkdownOnBlurIfNeeded(expectedFilePath: filePath)
+        }
+    }
+
+    func deleteMarkdownBlocks(filePath: String = "", startLine: Int, endLine: Int, blockCount: Int) {
+        guard filePath.isEmpty || diffTarget?.filePath == filePath else { return }
+        let (updatedFaithful, doc) = markdownSession.deleteBlocks(startLine: startLine, endLine: endLine)
+        markdownHeadings = doc.headings
+        updateEditedRightContent(updatedFaithful.normalizedText)
+        markdownDocumentSyncToken += 1
+        statusBanner = "已删除 \(max(1, blockCount)) 个段落 · ⌘Z 可撤销"
+    }
+
+    func copyMarkdownBlocks(startLine: Int, endLine: Int, blockCount: Int) {
+        let raw = markdownSession.rawBlockPayload(startLine: startLine, endLine: endLine).rawText
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(raw, forType: .string)
+        statusBanner = "已复制 \(max(1, blockCount)) 个段落源码"
+    }
+
+    func handleMarkdownReplaceImage(
+        filePath: String,
+        startLine: Int,
+        endLine: Int,
+        rawSrc: String,
+        occurrenceIndex: Int,
+        blockImageIndex: Int
+    ) {
+        guard filePath.isEmpty || diffTarget?.filePath == filePath,
+              let repo = activeRepo,
+              let target = diffTarget else {
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "选择替换图片"
+        panel.prompt = "替换"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [
+            .png, .jpeg, .gif, .webP, .svg, .bmp, .heic, .tiff
+        ]
+        if let avifType = UTType(filenameExtension: "avif") {
+            panel.allowedContentTypes.append(avifType)
+        }
+        if !repo.isRemote {
+            let mdDir = (target.filePath as NSString).deletingLastPathComponent
+            let initialDir = mdDir.isEmpty || mdDir == "."
+                ? URL(fileURLWithPath: repo.path)
+                : URL(fileURLWithPath: repo.path).appendingPathComponent(mdDir)
+            if FileManager.default.fileExists(atPath: initialDir.path) {
+                panel.directoryURL = initialDir
+            }
+        }
+
+        guard panel.runModal() == .OK, let pickedURL = panel.url else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let (markdownLinkPath, repoAssetPath) = try await MarkdownDocumentSession.resolveReplacementImageLink(
+                    pickedFileURL: pickedURL,
+                    repo: repo,
+                    markdownRelativePath: target.filePath,
+                    gitRunner: self.gitRunner(for: repo)
+                )
+                guard let (updatedFaithful, doc) = self.markdownSession.replaceImage(
+                    startLine: startLine,
+                    endLine: endLine,
+                    oldRawSrc: rawSrc,
+                    occurrenceIndex: occurrenceIndex,
+                    blockImageIndex: blockImageIndex,
+                    newLinkPath: markdownLinkPath
+                ) else {
+                    self.setUserDiffDisplayMode(.sourceOnly)
+                    self.requestLineJump(line: startLine, endLine: endLine)
+                    self.statusBanner = "未能自动定位图片语法，已跳转源码区间供手动修改"
+                    return
+                }
+                self.markdownHeadings = doc.headings
+                self.updateEditedRightContent(updatedFaithful.normalizedText)
+                self.markdownDocumentSyncToken += 1
+                self.markdownWebHost.refreshRepoImages(matching: [repoAssetPath])
+                self.statusBanner = "已替换图片 · ⌘Z 可撤销"
+            } catch {
+                self.reportError(error, title: "替换图片失败")
+            }
         }
     }
 
@@ -5974,9 +6161,65 @@ final class AppState {
         }
     }
 
+    func openExternalConflictSideBySide() async {
+        guard case let .workingFile(file) = diffTarget,
+              let repo = activeRepo else { return }
+        if diffDisplayMode == .rendered {
+            await flushActiveMarkdownBlockIntoState()
+        }
+        if externalConflictDiskFileByPath[file.path] == nil {
+            if let data = try? await gitRunner(for: repo).readWorkingFileRawData(in: repo.path, relativePath: file.path),
+               let parsed = FaithfulTextFile.parseUTF8(data: data) {
+                externalConflictDiskFileByPath[file.path] = parsed
+            }
+        }
+        guard let diskFaithful = externalConflictDiskFileByPath[file.path] else { return }
+        if !isViewingExternalConflictDiff {
+            preConflictDisplayMode = diffDisplayMode
+        }
+        externalConflictDiffResult = DiffParser.buildInMemorySideBySide(
+            leftContent: diskFaithful.normalizedText,
+            rightContent: editedRightContent,
+            fileSizeBytes: max(diskFaithful.serialize().count, editedRightContent.utf8.count),
+            workingFaithfulFile: diskFaithful
+        )
+        isViewingExternalConflictDiff = true
+        diffDisplayMode = .sideBySide
+    }
+
+    func exitExternalConflictSideBySide() {
+        guard isViewingExternalConflictDiff else { return }
+        isViewingExternalConflictDiff = false
+        externalConflictDiffResult = nil
+        if let prev = preConflictDisplayMode {
+            diffDisplayMode = prev
+            if let activeID = activeWorkspaceTabID,
+               let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
+                workspaceTabs[idx].displayMode = prev
+            }
+        }
+        preConflictDisplayMode = nil
+    }
+
+    func keepLocalChangesForExternalConflict() {
+        guard let path = diffTarget?.filePath else { return }
+        if let diskSHA = externalConflictDiskFileByPath[path]?.diskSHA256, !diskSHA.isEmpty {
+            dismissedConflictDiskSHAByPath[path] = diskSHA
+        }
+        externalDiskConflictPath = nil
+        exitExternalConflictSideBySide()
+        statusBanner = "已保留本地版本，按 ⌘S 保存时将覆盖磁盘"
+    }
+
     func reloadCurrentFileFromDisk() async {
         guard case let .workingFile(file) = diffTarget else { return }
+        let targetMode = preConflictDisplayMode ?? diffDisplayMode
         externalDiskConflictPath = nil
+        externalConflictDiskFileByPath.removeValue(forKey: file.path)
+        dismissedConflictDiskSHAByPath.removeValue(forKey: file.path)
+        isViewingExternalConflictDiff = false
+        externalConflictDiffResult = nil
+        preConflictDisplayMode = nil
         hasUnsavedDiffEdits = false
         if let activeID = activeWorkspaceTabID,
            let idx = workspaceTabs.firstIndex(where: { $0.id == activeID }) {
@@ -5984,7 +6227,7 @@ final class AppState {
         }
         await openWorkingDiff(
             for: file,
-            preferredMode: diffDisplayMode,
+            preferredMode: targetMode,
             openAsSourceTab: activeWorkspaceTab?.kind == .sourceFile,
             autoScrollToDiff: false
         )
@@ -6002,91 +6245,6 @@ final class AppState {
         } else {
             markdownWebHost.scheduleIdleTeardown()
         }
-    }
-
-    /// Merges non-overlapping line edits from `base -> theirs` with `base -> local`.
-    /// Returns `nil` if any edited line ranges touch or overlap (requiring user conflict resolution).
-    nonisolated static func tryNonOverlappingRebase(
-        base: FaithfulTextFile,
-        localNormalizedText: String,
-        theirs: FaithfulTextFile
-    ) -> FaithfulTextFile? {
-        let baseLines = base.lines.map(\.text)
-        let localFile = base.applyingNormalizedText(localNormalizedText)
-        let localLines = localFile.lines.map(\.text)
-        let theirLines = theirs.lines.map(\.text)
-
-        let localHunks = computeLineEditHunks(from: baseLines, to: localLines)
-        let theirHunks = computeLineEditHunks(from: baseLines, to: theirLines)
-
-        if localHunks.isEmpty { return theirs }
-        if theirHunks.isEmpty { return localFile }
-
-        for lh in localHunks {
-            for th in theirHunks {
-                if lh.overlapsOrTouches(th) {
-                    return nil
-                }
-            }
-        }
-
-        // Apply all non-overlapping hunks in reverse base-index order onto `baseLines`.
-        let mergedHunks = (localHunks + theirHunks).sorted { $0.baseStart > $1.baseStart }
-        var merged = baseLines
-        for hunk in mergedHunks {
-            merged.replaceSubrange(hunk.baseStart..<hunk.baseEnd, with: hunk.replacement)
-        }
-        let trailingLF = (theirs.lines.last?.eol != TextEOL.none)
-        let joined = merged.joined(separator: "\n") + (trailingLF && !merged.isEmpty ? "\n" : "")
-        return theirs.applyingNormalizedText(joined)
-    }
-
-    private struct LineEditHunk {
-        let baseStart: Int
-        let baseEnd: Int
-        let replacement: [String]
-
-        func overlapsOrTouches(_ other: LineEditHunk) -> Bool {
-            // Pure insertions at the exact same position conflict; otherwise check range overlap.
-            if baseStart == baseEnd && other.baseStart == other.baseEnd {
-                return baseStart == other.baseStart
-            }
-            return baseStart < other.baseEnd && other.baseStart < baseEnd
-        }
-    }
-
-    private nonisolated static func computeLineEditHunks(from base: [String], to target: [String]) -> [LineEditHunk] {
-        let diff = target.difference(from: base)
-        var removed = Set<Int>()
-        var inserted = Set<Int>()
-        for change in diff {
-            switch change {
-            case let .remove(offset, _, _): removed.insert(offset)
-            case let .insert(offset, _, _): inserted.insert(offset)
-            }
-        }
-
-        var hunks: [LineEditHunk] = []
-        var bIdx = 0
-        var tIdx = 0
-        while bIdx < base.count || tIdx < target.count {
-            let bStart = bIdx
-            while bIdx < base.count && removed.contains(bIdx) { bIdx += 1 }
-            let tStart = tIdx
-            while tIdx < target.count && inserted.contains(tIdx) { tIdx += 1 }
-            if bIdx > bStart || tIdx > tStart {
-                hunks.append(LineEditHunk(
-                    baseStart: bStart,
-                    baseEnd: bIdx,
-                    replacement: Array(target[tStart..<tIdx])
-                ))
-            }
-            if bIdx < base.count && tIdx < target.count {
-                bIdx += 1
-                tIdx += 1
-            }
-        }
-        return hunks
     }
 
     // MARK: - Local Agent CLI Interactive Actions

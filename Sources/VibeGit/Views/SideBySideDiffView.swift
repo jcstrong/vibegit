@@ -3,6 +3,7 @@ import AppKit
 
 struct SideBySideDiffScrollTarget: Equatable {
     let line: Int
+    var endLine: Int? = nil
     var leftLine: Int? = nil
     var column: Int? = nil
     var matchLength: Int? = nil
@@ -68,6 +69,8 @@ struct SideBySideDiffView: NSViewRepresentable {
     let fontSize: CGFloat
     let clearToken: Int
     var rightContentOverride: String? = nil
+    var leftHeaderOverride: String? = nil
+    var rightHeaderOverride: String? = nil
     var scrollTarget: SideBySideDiffScrollTarget?
     var findHighlights: InFileFindHighlightPayload = InFileFindHighlightPayload()
     var onCaretChanged: ((Int) -> Void)? = nil
@@ -97,14 +100,14 @@ struct SideBySideDiffView: NSViewRepresentable {
         let initialIsDark = XcodeTheme.isDarkAppearance(container.effectiveAppearance)
 
         let leftPane = makePane(
-            title: "旧版本 (只读)",
+            title: leftHeaderOverride ?? "旧版本 (只读)",
             editable: false,
             showsCurrentLine: false,
             isDark: initialIsDark,
             delegate: nil
         )
         let rightPane = makePane(
-            title: effectiveEditable ? "工作区版本" : "提交版本",
+            title: rightHeaderOverride ?? (effectiveEditable ? "工作区版本" : "提交版本"),
             editable: effectiveEditable,
             showsCurrentLine: true,
             isDark: initialIsDark,
@@ -139,6 +142,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         coordinator.leftContainer = leftPane.container
         coordinator.rightContainer = rightPane.container
         coordinator.unifiedContainer = unifiedPane.container
+        coordinator.leftHeaderLabel = leftPane.headerLabel
         coordinator.rightHeaderLabel = rightPane.headerLabel
         coordinator.rightEditableBadge = rightPane.editableBadge
         coordinator.leftScroll = leftPane.scrollView
@@ -177,6 +181,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             coordinator.lastScrollToken = target.token
             coordinator.scrollBothPanes(
                 toLine: target.line,
+                endLine: target.endLine,
                 leftLine: target.leftLine,
                 column: target.column,
                 matchLength: target.matchLength
@@ -185,6 +190,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                 guard let coordinator, coordinator.lastScrollToken == target.token else { return }
                 coordinator.scrollBothPanes(
                     toLine: target.line,
+                    endLine: target.endLine,
                     leftLine: target.leftLine,
                     column: target.column,
                     matchLength: target.matchLength
@@ -210,7 +216,9 @@ struct SideBySideDiffView: NSViewRepresentable {
             isEditable: effectiveEditable,
             isTruncated: diffResult.isTruncatedPreview,
             nonUTF8Encoding: diffResult.detectedEncodingName,
-            displayMode: displayMode
+            displayMode: displayMode,
+            leftHeaderOverride: leftHeaderOverride,
+            rightHeaderOverride: rightHeaderOverride
         )
 
         let modeChanged = coordinator.lastDisplayMode != displayMode
@@ -253,6 +261,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             coordinator.lastScrollToken = target.token
             coordinator.scrollBothPanes(
                 toLine: target.line,
+                endLine: target.endLine,
                 leftLine: target.leftLine,
                 column: target.column,
                 matchLength: target.matchLength
@@ -262,6 +271,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                     guard let coordinator, coordinator.lastScrollToken == target.token else { return }
                     coordinator.scrollBothPanes(
                         toLine: target.line,
+                        endLine: target.endLine,
                         leftLine: target.leftLine,
                         column: target.column,
                         matchLength: target.matchLength
@@ -739,6 +749,7 @@ struct SideBySideDiffView: NSViewRepresentable {
         fileprivate weak var leftContainer: EditablePaneContainerView?
         fileprivate weak var rightContainer: EditablePaneContainerView?
         fileprivate weak var unifiedContainer: EditablePaneContainerView?
+        weak var leftHeaderLabel: NSTextField?
         weak var rightHeaderLabel: NSTextField?
         weak var rightEditableBadge: NSTextField?
 
@@ -998,8 +1009,11 @@ struct SideBySideDiffView: NSViewRepresentable {
             isEditable: Bool,
             isTruncated: Bool,
             nonUTF8Encoding: String?,
-            displayMode: DiffDisplayMode
+            displayMode: DiffDisplayMode,
+            leftHeaderOverride: String? = nil,
+            rightHeaderOverride: String? = nil
         ) {
+            leftHeaderLabel?.stringValue = leftHeaderOverride ?? "旧版本 (只读)"
             if isTruncated {
                 rightHeaderLabel?.stringValue = "截断预览 (前 200KB)"
                 rightEditableBadge?.stringValue = "只读"
@@ -1011,21 +1025,25 @@ struct SideBySideDiffView: NSViewRepresentable {
                 rightEditableBadge?.textColor = .systemOrange
                 rightContainer?.setEditableAccent(false)
             } else if isEditable {
-                switch displayMode {
-                case .sideBySide:
-                    rightHeaderLabel?.stringValue = "工作区版本"
-                case .unified:
-                    rightHeaderLabel?.stringValue = "单栏 Diff"
-                case .rendered:
-                    rightHeaderLabel?.stringValue = "Markdown 预览"
-                case .sourceOnly:
-                    rightHeaderLabel?.stringValue = "源码编辑"
+                if let rightHeaderOverride {
+                    rightHeaderLabel?.stringValue = rightHeaderOverride
+                } else {
+                    switch displayMode {
+                    case .sideBySide:
+                        rightHeaderLabel?.stringValue = "工作区版本"
+                    case .unified:
+                        rightHeaderLabel?.stringValue = "单栏 Diff"
+                    case .rendered:
+                        rightHeaderLabel?.stringValue = "Markdown 预览"
+                    case .sourceOnly:
+                        rightHeaderLabel?.stringValue = "源码编辑"
+                    }
                 }
                 rightEditableBadge?.stringValue = "● 可直接编辑"
                 rightEditableBadge?.textColor = .systemGreen
                 rightContainer?.setEditableAccent(true)
             } else {
-                rightHeaderLabel?.stringValue = "提交版本"
+                rightHeaderLabel?.stringValue = rightHeaderOverride ?? "提交版本"
                 rightEditableBadge?.stringValue = "只读"
                 rightEditableBadge?.textColor = .tertiaryLabelColor
                 rightContainer?.setEditableAccent(false)
@@ -1389,6 +1407,7 @@ struct SideBySideDiffView: NSViewRepresentable {
 
         func scrollBothPanes(
             toLine line: Int,
+            endLine: Int? = nil,
             leftLine: Int? = nil,
             column: Int? = nil,
             matchLength: Int? = nil
@@ -1402,6 +1421,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                         in: leftScroll,
                         lineIndex: leftLineIndex,
                         toLine: targetLeftLine,
+                        endLine: nil,
                         column: nil,
                         matchLength: nil
                     )
@@ -1412,6 +1432,7 @@ struct SideBySideDiffView: NSViewRepresentable {
                         in: rightScroll,
                         lineIndex: rightLineIndex,
                         toLine: targetRightLine,
+                        endLine: endLine,
                         column: column,
                         matchLength: matchLength
                     )
@@ -1539,6 +1560,7 @@ struct SideBySideDiffView: NSViewRepresentable {
             in scrollView: NSScrollView?,
             lineIndex: LineIndex,
             toLine targetLine: Int,
+            endLine: Int?,
             column: Int?,
             matchLength: Int?
         ) {
@@ -1579,7 +1601,28 @@ struct SideBySideDiffView: NSViewRepresentable {
                 textView.scrollRangeToVisible(lineRange)
             }
 
-            if let column, let matchLength, matchLength > 0 {
+            if let endLine, endLine >= targetLine {
+                let clampedEndLine = min(max(targetLine, endLine), lineIndex.lineCount)
+                let endLineOffset = min(lineIndex.utf16Offset(forLine: clampedEndLine), max(0, nsString.length - 1))
+                let endLineRange = nsString.lineRange(for: NSRange(location: endLineOffset, length: 0))
+                let startLoc = min(lineRange.location, nsString.length)
+                let rawEnd = min(NSMaxRange(endLineRange), nsString.length)
+                // Trim trailing newline so selection highlights cleanly across the targeted lines
+                var effectiveEnd = rawEnd
+                if effectiveEnd > startLoc && nsString.character(at: effectiveEnd - 1) == 0x0A {
+                    effectiveEnd -= 1
+                }
+                if effectiveEnd > startLoc && nsString.character(at: effectiveEnd - 1) == 0x0D {
+                    effectiveEnd -= 1
+                }
+                let selRange = NSRange(location: startLoc, length: max(0, effectiveEnd - startLoc))
+                textView.window?.makeFirstResponder(textView)
+                textView.setSelectedRange(selRange)
+                textView.scrollRangeToVisible(selRange)
+                if selRange.length > 0 {
+                    textView.showFindIndicator(for: selRange)
+                }
+            } else if let column, let matchLength, matchLength > 0 {
                 let start = min(lineRange.location + max(0, column), nsString.length)
                 let len = min(matchLength, max(0, nsString.length - start))
                 let matchRange = NSRange(location: start, length: len)

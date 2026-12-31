@@ -153,6 +153,30 @@ struct FaithfulTextFileTests {
         #expect(stAfterA.st_nlink == 2)
         #expect(try Data(contentsOf: hardB) == Data("updated\n".utf8))
     }
+
+    @Test("deletingBlockRange swallows one adjacent blank separator line and preserves BOM/EOLs")
+    func deletingBlockRangeSwallowsSingleSeparatorBlankLine() {
+        // Middle block surrounded by blank lines -> swallows trailing blank line (no double blank line)
+        let midRaw = Data([0xEF, 0xBB, 0xBF]) + Data("# Title\r\n\r\nMiddle block.\r\n\r\nFooter.\r\n".utf8)
+        let midFile = FaithfulTextFile.parseUTF8(data: midRaw)!
+        let afterMidDelete = midFile.deletingBlockRange(startLine: 3, endLine: 3)
+        #expect(afterMidDelete.hasUTF8BOM == true)
+        #expect(afterMidDelete.serialize() == Data([0xEF, 0xBB, 0xBF]) + Data("# Title\r\n\r\nFooter.\r\n".utf8))
+
+        // First block -> swallows trailing blank line
+        let afterFirstDelete = midFile.deletingBlockRange(startLine: 1, endLine: 1)
+        #expect(afterFirstDelete.serialize() == Data([0xEF, 0xBB, 0xBF]) + Data("Middle block.\r\n\r\nFooter.\r\n".utf8))
+
+        // Last block -> swallows preceding blank line
+        let afterLastDelete = midFile.deletingBlockRange(startLine: 5, endLine: 5)
+        #expect(afterLastDelete.serialize() == Data([0xEF, 0xBB, 0xBF]) + Data("# Title\r\n\r\nMiddle block.\r\n".utf8))
+
+        // Multi-block range deletion preserving untouched CRLF/LF lines
+        let multiRaw = Data("A\n\nB\r\n\r\nC\r\n\r\nD\n".utf8)
+        let multiFile = FaithfulTextFile.parseUTF8(data: multiRaw)!
+        let afterMultiDelete = multiFile.deletingBlockRange(startLine: 3, endLine: 5)
+        #expect(afterMultiDelete.serialize() == Data("A\n\nD\n".utf8))
+    }
 }
 
 private struct SplitMix64 {

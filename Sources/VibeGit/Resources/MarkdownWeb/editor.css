@@ -410,3 +410,84 @@ mark.vg-find-hit.vg-find-active {
   background-color: var(--vg-find-active-bg);
   color: var(--vg-find-active-fg);
 }
+
+/* Read-only malformed/unsafe HTML block indicator */
+.vg-block.vg-readonly-html.vg-editable:hover {
+  outline: 1px dashed var(--vg-border);
+  outline-offset: -1px;
+}
+
+/* Preview-mode floating selection action toolbar */
+.vg-selection-toolbar {
+  position: fixed;
+  z-index: 900;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--vg-border);
+  background-color: var(--vg-editor-bg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16), 0 1px 4px rgba(0, 0, 0, 0.08);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vg-selection-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vg-fg);
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.vg-selection-btn:hover {
+  background-color: var(--vg-surface);
+  color: var(--vg-accent);
+}
+
+.vg-selection-btn.vg-btn-delete:hover {
+  background-color: rgba(207, 34, 46, 0.12);
+  color: var(--vg-git-deleted);
+}
+
+/* Image right-click context menu */
+.vg-image-context-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 132px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--vg-border);
+  background-color: var(--vg-editor-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vg-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vg-fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vg-context-menu-item:hover {
+  background-color: var(--vg-accent);
+  color: #ffffff;
+}

@@ -123,6 +123,26 @@ final class MarkdownDocumentSession {
         return (faithfulFile, renderedDocument)
     }
 
+    /// Deletes one or more rendered blocks (`startLine...endLine`, 1-based inclusive), swallowing one
+    /// adjacent separator blank line and pushing the prior snapshot onto the document undo stack.
+    func deleteBlocks(
+        startLine: Int,
+        endLine: Int
+    ) -> (faithful: FaithfulTextFile, document: MarkdownRenderDocument) {
+        let deleted = faithfulFile.deletingBlockRange(startLine: startLine, endLine: endLine)
+        if deleted.normalizedText != faithfulFile.normalizedText {
+            pushUndo(faithfulFile)
+            faithfulFile = deleted
+            version += 1
+            renderedDocument = MarkdownRenderService.render(
+                file: faithfulFile,
+                version: version,
+                gitChangedLines: gitChangedLines
+            )
+        }
+        return (faithfulFile, renderedDocument)
+    }
+
     /// Computes preview normalized text for an in-progress draft without mutating undo history.
     func previewNormalizedText(
         startLine: Int,
@@ -235,6 +255,275 @@ final class MarkdownDocumentSession {
             data: imageData
         )
         return markdownLinkPath
+    }
+
+    /// Resolves a user-picked replacement image file into a Markdown link path.
+    /// - Local files inside the active repo (outside `.git/`) return a POSIX relative path without copying.
+    /// - Files outside the repo (or SSH-remote repos) are copied into `<mdDir>/assets/`.
+    static func resolveReplacementImageLink(
+        pickedFileURL: URL,
+        repo: RepoItem,
+        markdownRelativePath: String,
+        gitRunner: GitRunner
+    ) async throws -> (markdownLinkPath: String, repoAssetPath: String) {
+        let mdDirRaw = (markdownRelativePath as NSString).deletingLastPathComponent
+        let mdDir = (mdDirRaw == ".") ? "" : mdDirRaw
+
+        if !repo.isRemote {
+            let repoRoot = URL(fileURLWithPath: repo.path).resolvingSymlinksInPath().standardizedFileURL
+            let resolvedPicked = pickedFileURL.resolvingSymlinksInPath().standardizedFileURL
+            let rootPrefix = repoRoot.path.hasSuffix("/") ? repoRoot.path : (repoRoot.path + "/")
+            if resolvedPicked.path.hasPrefix(rootPrefix) {
+                let relFromRepo = String(resolvedPicked.path.dropFirst(rootPrefix.count))
+                let segments = relFromRepo.split(separator: "/").map(String.init)
+                if !segments.contains(".git") && !relFromRepo.isEmpty {
+                    let mdDirParts = mdDir.isEmpty ? [] : mdDir.split(separator: "/").map(String.init)
+                    let relativeLink = computeRelativePOSIXPath(fromDirParts: mdDirParts, toFileParts: segments)
+                    return (relativeLink, relFromRepo)
+                }
+            }
+        }
+
+        // External file or SSH repo: copy into assets/ next to the Markdown file.
+        let imageData = try Data(contentsOf: pickedFileURL)
+        guard !imageData.isEmpty else {
+            throw GitError.invalidInput("所选图片文件为空")
+        }
+        let rawExt = pickedFileURL.pathExtension.lowercased()
+        let allowedExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "tif", "tiff", "avif", "ico"]
+        let ext = allowedExts.contains(rawExt) ? rawExt : "png"
+        let baseRaw = pickedFileURL.deletingPathExtension().lastPathComponent
+        let sanitizedBase = baseRaw
+            .replacingOccurrences(of: #"[^\w\-.一-龥]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-."))
+        let stem = sanitizedBase.isEmpty ? "img" : String(sanitizedBase.prefix(40))
+        let shortID = String(UUID().uuidString.prefix(4)).lowercased()
+        let fileName = "\(stem)-\(shortID).\(ext)"
+
+        let assetRelPath = mdDir.isEmpty ? "assets/\(fileName)" : "\(mdDir)/assets/\(fileName)"
+        let markdownLinkPath = "assets/\(fileName)"
+
+        if !repo.isRemote {
+            let fullDir = URL(fileURLWithPath: repo.path)
+                .appendingPathComponent((assetRelPath as NSString).deletingLastPathComponent)
+            try FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true)
+        } else if let host = repo.sshHost {
+            let remoteDir = repo.location.appendingRelativePath((assetRelPath as NSString).deletingLastPathComponent)
+            let mkdirCmd = "mkdir -p \(SSHTransport.shellEscape(remoteDir))"
+            _ = try await SSHTransport().runRemoteShell(host: host, command: mkdirCmd)
+        }
+
+        _ = try await gitRunner.writeWorkingFileData(
+            in: repo.path,
+            relativePath: assetRelPath,
+            data: imageData
+        )
+        return (markdownLinkPath, assetRelPath)
+    }
+
+    /// Replaces the URL of an image reference inside a Markdown block (inline `![alt](url)`,
+    /// angle-bracket `![alt](<url>)`, or HTML `<img src="url">`).
+    /// Prefers exact match on `oldRawSrc` at `occurrenceIndex`, falling back to `blockImageIndex`.
+    static func replacingImageURL(
+        in blockText: String,
+        oldRawSrc: String,
+        occurrenceIndex: Int,
+        blockImageIndex: Int,
+        newLinkPath: String
+    ) -> String? {
+        struct ImageTarget {
+            let urlRange: Range<String.Index>
+            let rawURL: String
+            let isMarkdown: Bool
+            let isAngleBracketed: Bool
+        }
+
+        let patterns: [(regex: NSRegularExpression, isMarkdown: Bool)] = {
+            var list: [(NSRegularExpression, Bool)] = []
+            // Inline Markdown image: ![alt](<url> optional-title) or ![alt](url optional-title)
+            if let md = try? NSRegularExpression(
+                pattern: #"!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s\)\n]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"#
+            ) {
+                list.append((md, true))
+            }
+            // HTML <img ... src="..." / src='...' / src=unquoted>
+            if let html = try? NSRegularExpression(
+                pattern: #"<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#,
+                options: [.caseInsensitive]
+            ) {
+                list.append((html, false))
+            }
+            return list
+        }()
+
+        var targets: [ImageTarget] = []
+        let fullRange = NSRange(blockText.startIndex..<blockText.endIndex, in: blockText)
+        for (regex, isMarkdown) in patterns {
+            for match in regex.matches(in: blockText, range: fullRange) {
+                if isMarkdown {
+                    let angleGroup = match.range(at: 1)
+                    let plainGroup = match.range(at: 2)
+                    if angleGroup.location != NSNotFound, let r = Range(angleGroup, in: blockText) {
+                        targets.append(ImageTarget(
+                            urlRange: r,
+                            rawURL: String(blockText[r]),
+                            isMarkdown: true,
+                            isAngleBracketed: true
+                        ))
+                    } else if plainGroup.location != NSNotFound, let r = Range(plainGroup, in: blockText) {
+                        targets.append(ImageTarget(
+                            urlRange: r,
+                            rawURL: String(blockText[r]),
+                            isMarkdown: true,
+                            isAngleBracketed: false
+                        ))
+                    }
+                } else {
+                    for g in 1...3 {
+                        let ns = match.range(at: g)
+                        if ns.location != NSNotFound, let r = Range(ns, in: blockText) {
+                            targets.append(ImageTarget(
+                                urlRange: r,
+                                rawURL: String(blockText[r]),
+                                isMarkdown: false,
+                                isAngleBracketed: false
+                            ))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        targets.sort { $0.urlRange.lowerBound < $1.urlRange.lowerBound }
+        guard !targets.isEmpty else { return nil }
+
+        let chosen: ImageTarget?
+        if !oldRawSrc.isEmpty {
+            let matching = targets.filter { $0.rawURL == oldRawSrc }
+            if occurrenceIndex >= 0 && occurrenceIndex < matching.count {
+                chosen = matching[occurrenceIndex]
+            } else if let first = matching.first {
+                chosen = first
+            } else if blockImageIndex >= 0 && blockImageIndex < targets.count {
+                chosen = targets[blockImageIndex]
+            } else {
+                chosen = nil
+            }
+        } else if blockImageIndex >= 0 && blockImageIndex < targets.count {
+            chosen = targets[blockImageIndex]
+        } else {
+            chosen = nil
+        }
+
+        guard let target = chosen else { return nil }
+        let formattedReplacement: String
+        if target.isMarkdown && !target.isAngleBracketed && (newLinkPath.contains(" ") || newLinkPath.contains("(") || newLinkPath.contains(")")) {
+            formattedReplacement = "<\(newLinkPath)>"
+        } else {
+            formattedReplacement = newLinkPath
+        }
+
+        var updated = blockText
+        updated.replaceSubrange(target.urlRange, with: formattedReplacement)
+        return updated
+    }
+
+    /// Replaces an image URL inside a block, or falls back to updating the matching reference-link
+    /// definition line `[ref]: oldRawSrc` elsewhere in the document.
+    func replaceImage(
+        startLine: Int,
+        endLine: Int,
+        oldRawSrc: String,
+        occurrenceIndex: Int,
+        blockImageIndex: Int,
+        newLinkPath: String
+    ) -> (faithful: FaithfulTextFile, document: MarkdownRenderDocument)? {
+        let payload = rawBlockPayload(startLine: startLine, endLine: endLine)
+        if let updatedBlock = Self.replacingImageURL(
+            in: payload.rawText,
+            oldRawSrc: oldRawSrc,
+            occurrenceIndex: occurrenceIndex,
+            blockImageIndex: blockImageIndex,
+            newLinkPath: newLinkPath
+        ) {
+            return commitBlockPatch(startLine: startLine, endLine: endLine, newText: updatedBlock)
+        }
+
+        // Fallback: check reference-style image definition `[label]: oldRawSrc`
+        guard !oldRawSrc.isEmpty,
+              let refRegex = try? NSRegularExpression(
+                  pattern: #"^[ \t]*\[[^\]]+\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))"#
+              ) else {
+            return nil
+        }
+
+        // If the block explicitly uses `![alt][ref]`, prefer that label first.
+        var preferredLabels = Set<String>()
+        if let useRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\[([^\]]*)\]"#) {
+            let nsRange = NSRange(payload.rawText.startIndex..<payload.rawText.endIndex, in: payload.rawText)
+            for match in useRegex.matches(in: payload.rawText, range: nsRange) {
+                if let labelRange = Range(match.range(at: 2), in: payload.rawText) {
+                    let lbl = String(payload.rawText[labelRange]).trimmingCharacters(in: .whitespaces).lowercased()
+                    if !lbl.isEmpty {
+                        preferredLabels.insert(lbl)
+                    } else if let altRange = Range(match.range(at: 1), in: payload.rawText) {
+                        preferredLabels.insert(String(payload.rawText[altRange]).trimmingCharacters(in: .whitespaces).lowercased())
+                    }
+                }
+            }
+        }
+
+        func patchRefLine(at idx: Int) -> (FaithfulTextFile, MarkdownRenderDocument)? {
+            let lineText = faithfulFile.lines[idx].text
+            let nsRange = NSRange(lineText.startIndex..<lineText.endIndex, in: lineText)
+            guard let match = refRegex.firstMatch(in: lineText, range: nsRange) else { return nil }
+            let angleNS = match.range(at: 1)
+            let plainNS = match.range(at: 2)
+            let urlRange: Range<String.Index>
+            let urlStr: String
+            let isAngle: Bool
+            if angleNS.location != NSNotFound, let r = Range(angleNS, in: lineText) {
+                urlRange = r
+                urlStr = String(lineText[r])
+                isAngle = true
+            } else if plainNS.location != NSNotFound, let r = Range(plainNS, in: lineText) {
+                urlRange = r
+                urlStr = String(lineText[r])
+                isAngle = false
+            } else {
+                return nil
+            }
+            guard urlStr == oldRawSrc else { return nil }
+            if !preferredLabels.isEmpty,
+               let openIdx = lineText.firstIndex(of: "["),
+               let closeIdx = lineText[lineText.index(after: openIdx)...].firstIndex(of: "]") {
+                let defLabel = String(lineText[lineText.index(after: openIdx)..<closeIdx]).trimmingCharacters(in: .whitespaces).lowercased()
+                guard preferredLabels.contains(defLabel) else { return nil }
+            }
+            var updatedLine = lineText
+            let replacement = (!isAngle && newLinkPath.contains(" ")) ? "<\(newLinkPath)>" : newLinkPath
+            updatedLine.replaceSubrange(urlRange, with: replacement)
+            return commitBlockPatch(startLine: idx + 1, endLine: idx + 1, newText: updatedLine)
+        }
+
+        for idx in faithfulFile.lines.indices {
+            if let result = patchRefLine(at: idx) {
+                return result
+            }
+        }
+        return nil
+    }
+
+    private static func computeRelativePOSIXPath(fromDirParts: [String], toFileParts: [String]) -> String {
+        var common = 0
+        while common < fromDirParts.count && common < toFileParts.count - 1 && fromDirParts[common] == toFileParts[common] {
+            common += 1
+        }
+        let upCount = max(0, fromDirParts.count - common)
+        let prefix = Array(repeating: "..", count: upCount)
+        let tail = Array(toFileParts[common...])
+        return (prefix + tail).joined(separator: "/")
     }
 
     // MARK: - Helpers

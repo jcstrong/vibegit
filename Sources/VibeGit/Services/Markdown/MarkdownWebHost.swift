@@ -28,9 +28,14 @@ final class MarkdownWebHost: NSObject {
         var onToggleTask: ((_ line: Int) -> Void)?
         var onOpenExternalLink: ((_ url: URL) -> Void)?
         var onOpenRepoLink: ((_ relativePath: String, _ anchor: String?) -> Void)?
-        var onRequestSourceModeAtLine: ((_ line: Int) -> Void)?
+        var onRequestSourceModeAtRange: ((_ startLine: Int, _ endLine: Int?, _ reason: String?) -> Void)?
+        var onDeleteBlocks: ((_ filePath: String, _ startLine: Int, _ endLine: Int, _ blockCount: Int) -> Void)?
+        var onCopyBlocks: ((_ startLine: Int, _ endLine: Int, _ blockCount: Int) -> Void)?
+        var onReplaceImage: ((_ filePath: String, _ startLine: Int, _ endLine: Int, _ rawSrc: String, _ occurrenceIndex: Int, _ blockImageIndex: Int) -> Void)?
         var onRequestDocUndo: (() -> Void)?
         var onRequestDocRedo: (() -> Void)?
+        var canDocUndo: (() -> Bool)?
+        var canDocRedo: (() -> Bool)?
         var onRequestSave: (() -> Void)?
         var onRequestFind: (() -> Void)?
         var onPasteImage: ((_ requestID: String, _ base64: String, _ mimeType: String) -> Void)?
@@ -40,6 +45,8 @@ final class MarkdownWebHost: NSObject {
     var callbacks = Callbacks()
 
     private(set) var webView: WKWebView?
+    private(set) var isEditingTextBlock: Bool = false
+    private var lastAppliedFilePath: String = ""
     private var appSchemeHandler: MarkdownAppSchemeHandler?
     private var repoSchemeHandler: MarkdownRepoSchemeHandler?
     private var activeRepoToken: String?
@@ -57,6 +64,93 @@ final class MarkdownWebHost: NSObject {
         init(owner: MarkdownWebHost) { self.owner = owner }
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             owner?.handleScriptMessage(message)
+        }
+    }
+
+    /// Lightweight `WKWebView` subclass that cleanly routes `⌘⏎`, `⌘S`, `⌘Z`, and `⌘⇧Z`
+    /// between browser-native `<textarea>` editing and VibeGit's Swift-side preview undo/save actions.
+    private final class MarkdownEditingWebView: WKWebView {
+        var isEditingTextBlock: () -> Bool = { false }
+        var canPreviewUndo: () -> Bool = { false }
+        var canPreviewRedo: () -> Bool = { false }
+        var onCommitActiveBlockShortcut: () -> Void = {}
+        var onPreviewUndo: () -> Void = {}
+        var onPreviewRedo: () -> Void = {}
+        var onRequestSave: () -> Void = {}
+
+        private var ownsFirstResponder: Bool {
+            guard let responder = window?.firstResponder else { return false }
+            if responder === self { return true }
+            if let view = responder as? NSView {
+                return view.isDescendant(of: self)
+            }
+            return false
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard ownsFirstResponder else {
+                return super.performKeyEquivalent(with: event)
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = event.charactersIgnoringModifiers?.lowercased()
+
+            // Cmd+Enter: commit active block instead of triggering global Git Commit menu item
+            if (event.keyCode == 36 || event.keyCode == 76) && flags == [.command] {
+                if isEditingTextBlock() {
+                    onCommitActiveBlockShortcut()
+                    return true
+                }
+            }
+
+            // Cmd+S: route through AppState save so active block draft is flushed first
+            if chars == "s" && flags == [.command] {
+                onRequestSave()
+                return true
+            }
+
+            // Cmd+Z / Cmd+Shift+Z: browser native inside <textarea>, Swift snapshot stack in preview
+            if chars == "z" && flags == [.command] {
+                if !isEditingTextBlock() {
+                    onPreviewUndo()
+                    return true
+                }
+                return super.performKeyEquivalent(with: event)
+            }
+            if chars == "z" && flags == [.command, .shift] {
+                if !isEditingTextBlock() {
+                    onPreviewRedo()
+                    return true
+                }
+                return super.performKeyEquivalent(with: event)
+            }
+
+            return super.performKeyEquivalent(with: event)
+        }
+
+        @objc func undo(_ sender: Any?) {
+            if isEditingTextBlock() {
+                evaluateJavaScript("document.execCommand('undo');", completionHandler: nil)
+                return
+            }
+            onPreviewUndo()
+        }
+
+        @objc func redo(_ sender: Any?) {
+            if isEditingTextBlock() {
+                evaluateJavaScript("document.execCommand('redo');", completionHandler: nil)
+                return
+            }
+            onPreviewRedo()
+        }
+
+        override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(undo(_:)) {
+                return isEditingTextBlock() ? true : canPreviewUndo()
+            }
+            if item.action == #selector(redo(_:)) {
+                return isEditingTextBlock() ? true : canPreviewRedo()
+            }
+            return super.validateUserInterfaceItem(item)
         }
     }
 
@@ -82,7 +176,28 @@ final class MarkdownWebHost: NSObject {
         let proxy = WeakMessageHandler(owner: self)
         config.userContentController.add(proxy, name: Self.messageChannelName)
 
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = MarkdownEditingWebView(frame: .zero, configuration: config)
+        wv.isEditingTextBlock = { [weak self] in
+            self?.isEditingTextBlock ?? false
+        }
+        wv.canPreviewUndo = { [weak self] in
+            self?.callbacks.canDocUndo?() ?? false
+        }
+        wv.canPreviewRedo = { [weak self] in
+            self?.callbacks.canDocRedo?() ?? false
+        }
+        wv.onCommitActiveBlockShortcut = { [weak self] in
+            self?.commitActiveBlockIfEditing()
+        }
+        wv.onPreviewUndo = { [weak self] in
+            self?.callbacks.onRequestDocUndo?()
+        }
+        wv.onPreviewRedo = { [weak self] in
+            self?.callbacks.onRequestDocRedo?()
+        }
+        wv.onRequestSave = { [weak self] in
+            self?.callbacks.onRequestSave?()
+        }
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
@@ -128,6 +243,10 @@ final class MarkdownWebHost: NSObject {
         changedBlockIDs: [String] = []
     ) {
         self.allowRemoteImages = allowRemoteImages
+        if lastAppliedFilePath != markdownRelativePath {
+            isEditingTextBlock = false
+            lastAppliedFilePath = markdownRelativePath
+        }
         let dir = (markdownRelativePath as NSString).deletingLastPathComponent
         self.currentMarkdownDir = (dir == ".") ? "" : dir
         let token = bindRepository(repo)
@@ -247,8 +366,9 @@ final class MarkdownWebHost: NSObject {
     func flushActiveBlockEditIfEditing() async -> FlushedBlockEdit? {
         guard isPageReady, let wv = webView else { return nil }
         let js = "(() => { if (!window.vgFlushActiveBlock) return null; const res = window.vgFlushActiveBlock(); return res ? JSON.stringify(res) : null; })()"
-        guard let result = try? await wv.evaluateJavaScript(js),
-              let json = result as? String,
+        let result = try? await wv.evaluateJavaScript(js)
+        isEditingTextBlock = false
+        guard let json = result as? String,
               let data = json.data(using: .utf8) else {
             return nil
         }
@@ -277,6 +397,8 @@ final class MarkdownWebHost: NSObject {
         activeRepoToken = nil
         activeRepoID = nil
         isPageReady = false
+        isEditingTextBlock = false
+        lastAppliedFilePath = ""
         pendingDocumentJSON = nil
         if let wv = webView {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageChannelName)
@@ -344,12 +466,15 @@ final class MarkdownWebHost: NSObject {
             let filePath = (body["filePath"] as? String) ?? ""
             callbacks.onDraftChanged?(filePath, startLine, endLine, text)
 
+        case "editingStateChanged":
+            isEditingTextBlock = (body["isEditing"] as? Bool) ?? false
+
         case "commitBlock":
             guard let startLine = body["startLine"] as? Int,
                   let endLine = body["endLine"] as? Int,
                   let text = body["text"] as? String else { return }
             let filePath = (body["filePath"] as? String) ?? ""
-            let autoSave = (body["autoSave"] as? Bool) ?? true
+            let autoSave = (body["autoSave"] as? Bool) ?? false
             callbacks.onCommitBlock?(filePath, startLine, endLine, text, autoSave)
 
         case "editorBlurred":
@@ -376,8 +501,32 @@ final class MarkdownWebHost: NSObject {
             }
 
         case "requestSourceMode":
-            let line = (body["line"] as? Int) ?? 1
-            callbacks.onRequestSourceModeAtLine?(line)
+            let startLine = (body["startLine"] as? Int) ?? (body["line"] as? Int) ?? 1
+            let endLine = body["endLine"] as? Int
+            let reason = body["reason"] as? String
+            callbacks.onRequestSourceModeAtRange?(startLine, endLine, reason)
+
+        case "deleteBlocks":
+            guard let startLine = body["startLine"] as? Int,
+                  let endLine = body["endLine"] as? Int else { return }
+            let filePath = (body["filePath"] as? String) ?? ""
+            let blockCount = max(1, (body["blockCount"] as? Int) ?? 1)
+            callbacks.onDeleteBlocks?(filePath, startLine, endLine, blockCount)
+
+        case "copyBlocks":
+            guard let startLine = body["startLine"] as? Int,
+                  let endLine = body["endLine"] as? Int else { return }
+            let blockCount = max(1, (body["blockCount"] as? Int) ?? 1)
+            callbacks.onCopyBlocks?(startLine, endLine, blockCount)
+
+        case "replaceImage":
+            guard let startLine = body["startLine"] as? Int,
+                  let endLine = body["endLine"] as? Int else { return }
+            let filePath = (body["filePath"] as? String) ?? ""
+            let rawSrc = (body["rawSrc"] as? String) ?? ""
+            let occurrenceIndex = max(0, (body["occurrenceIndex"] as? Int) ?? 0)
+            let blockImageIndex = max(0, (body["blockImageIndex"] as? Int) ?? 0)
+            callbacks.onReplaceImage?(filePath, startLine, endLine, rawSrc, occurrenceIndex, blockImageIndex)
 
         case "requestDocUndo":
             callbacks.onRequestDocUndo?()
@@ -438,6 +587,7 @@ extension MarkdownWebHost: WKNavigationDelegate, WKUIDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // Recover seamlessly from WebContent crash using Swift's authoritative snapshot.
         isPageReady = false
+        isEditingTextBlock = false
         pendingDocumentJSON = lastDocumentJSON
         if let entryURL = URL(string: "\(MarkdownAppSchemeHandler.scheme)://markdown/index.html") {
             webView.load(URLRequest(url: entryURL))

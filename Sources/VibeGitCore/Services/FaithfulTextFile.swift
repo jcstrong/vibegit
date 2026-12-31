@@ -243,6 +243,36 @@ public struct FaithfulTextFile: Sendable, Equatable {
         return copy
     }
 
+    /// Deletes a 1-based inclusive line range (`startLine...endLine`) representing one or more Markdown blocks,
+    /// swallowing at most one adjacent separator blank line so deletion never leaves double blank lines
+    /// or stray leading/trailing empty lines. Unrelated lines preserve their exact original EOLs.
+    public func deletingBlockRange(startLine: Int, endLine: Int) -> FaithfulTextFile {
+        guard !lines.isEmpty else { return self }
+        let s = max(1, min(startLine, lines.count))
+        let e = max(s, min(endLine, lines.count))
+
+        func isBlankLine(_ oneBasedLine: Int) -> Bool {
+            lines[oneBasedLine - 1].text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+
+        var effectiveStart = s
+        var effectiveEnd = e
+
+        if s > 1 && e < lines.count && isBlankLine(s - 1) && isBlankLine(e + 1) {
+            effectiveEnd = e + 1
+        } else if s == 1 && e < lines.count && isBlankLine(e + 1) {
+            effectiveEnd = e + 1
+        } else if e == lines.count && s > 1 && isBlankLine(s - 1) {
+            effectiveStart = s - 1
+        }
+
+        return applyingBlockPatch(
+            startLine: effectiveStart,
+            endLine: effectiveEnd,
+            newLines: []
+        )
+    }
+
     /// Reconciles an arbitrary edited LF-normalized full document text back onto this file's
     /// original line-ending structure using line-level Myers diff (`CollectionDifference`).
     /// Used by both Markdown full-mode transitions and existing `NSTextView` source/diff saves.

@@ -193,34 +193,157 @@ struct MarkdownRenderBlockTests {
         #expect(MarkdownResourceLocator.loadAppAsset(named: "../Info.plist") == nil)
     }
 
-    @Test("Non-overlapping external AI Agent edits rebase cleanly while overlapping edits signal conflict")
-    func nonOverlappingRebaseAndConflictDetection() {
-        let baseData = Data("# Title\r\n\r\nIntro paragraph.\r\n\r\n## Section 2\r\n\r\nFooter text.\r\n".utf8)
-        let base = FaithfulTextFile.parseUTF8(data: baseData)!
+    @Test("Marks malformed, stray-closing, and unsafe raw HTML blocks as isReadOnlyHTML while keeping balanced containers editable")
+    func marksReadOnlyHTMLBlocksAccurately() {
+        let md = """
+        <div align="center">
 
-        // User edits Intro (line 3); AI Agent concurrently edits Footer (line 7) -> MUST merge cleanly!
-        let localEdited = base.applyingBlockPatch(startLine: 3, endLine: 3, newLines: ["Intro edited by human."]).normalizedText
-        let agentEdited = base.applyingBlockPatch(startLine: 7, endLine: 7, newLines: ["Footer updated by AI Agent."])
+        # Balanced Title
 
-        let rebased = AppState.tryNonOverlappingRebase(
-            base: base,
-            localNormalizedText: localEdited,
-            theirs: agentEdited
+        </div>
+
+        <details>
+        <summary>More</summary>
+
+        Inside details.
+
+        </details>
+
+        <div class="unclosed-broken">
+
+        Paragraph after unclosed div.
+
+        </div>
+
+        </div>
+
+        <script>alert(1)</script>
+        """
+        let file = FaithfulTextFile.parseUTF8(data: Data(md.utf8))!
+        let doc = MarkdownRenderService.render(file: file)
+
+        // Balanced <div align="center">...</div> stays editable
+        #expect(doc.blocks[0].kind == .htmlGroup)
+        #expect(doc.blocks[0].isReadOnlyHTML == false)
+
+        // Balanced <details>...</details> stays editable
+        let detailsBlock = doc.blocks.first { $0.html.contains("<details>") }
+        #expect(detailsBlock?.isReadOnlyHTML == false)
+
+        // Stray closing </div> and <script> are flagged read-only HTML for graceful source degradation
+        let strayClosing = doc.blocks.filter { $0.isReadOnlyHTML && $0.html.contains("</div>") }
+        #expect(!strayClosing.isEmpty)
+        let scriptBlock = doc.blocks.first { $0.html.contains("<script>") }
+        #expect(scriptBlock?.isReadOnlyHTML == true)
+
+        // Pure unclosed container hitting EOF safety valve is flagged read-only
+        let unclosedOnly = """
+        <section class="broken">
+
+        Still visible paragraph.
+        """
+        let unclosedDoc = MarkdownRenderService.render(file: FaithfulTextFile.parseUTF8(data: Data(unclosedOnly.utf8))!)
+        #expect(unclosedDoc.blocks.first?.isReadOnlyHTML == true)
+        #expect(unclosedDoc.blocks.last?.kind == .paragraph)
+        #expect(unclosedDoc.blocks.last?.isReadOnlyHTML == false)
+    }
+
+    @Test("MarkdownDocumentSession deletes multiple blocks with undo/redo round-trip")
+    @MainActor
+    func documentSessionDeleteBlocksAndUndoRedo() {
+        let md = "# H1\n\nPara 1\n\nPara 2\n\nFooter\n"
+        let base = FaithfulTextFile.parseUTF8(data: Data(md.utf8))!
+        let session = MarkdownDocumentSession()
+        let (doc, _) = session.synchronize(
+            relativePath: "README.md",
+            normalizedText: base.normalizedText,
+            baseFaithfulFile: base,
+            gitChangedLines: [:],
+            resetHistory: true
         )
-        #expect(rebased != nil)
-        #expect(rebased?.lines[2].text == "Intro edited by human.")
-        #expect(rebased?.lines[6].text == "Footer updated by AI Agent.")
-        #expect(rebased?.lines[2].eol == .crlf)
-        #expect(rebased?.lines[6].eol == .crlf)
 
-        // Both human and AI edit line 3 -> MUST return nil to trigger conflict banner!
-        let agentConflict = base.applyingBlockPatch(startLine: 3, endLine: 3, newLines: ["Intro rewritten by AI."])
-        let conflictResult = AppState.tryNonOverlappingRebase(
-            base: base,
-            localNormalizedText: localEdited,
-            theirs: agentConflict
+        #expect(doc.blocks.count == 4)
+        let (afterDel, delDoc) = session.deleteBlocks(startLine: doc.blocks[1].startLine, endLine: doc.blocks[2].endLine)
+        #expect(afterDel.normalizedText == "# H1\n\nFooter\n")
+        #expect(delDoc.blocks.count == 2)
+        #expect(session.canUndo == true)
+
+        let undone = session.undo()
+        #expect(undone?.faithful.normalizedText == md)
+        #expect(undone?.document.blocks.count == 4)
+
+        let redone = session.redo()
+        #expect(redone?.faithful.normalizedText == "# H1\n\nFooter\n")
+    }
+
+    @Test("replacingImageURL updates inline, titled, angle-bracket, HTML img, and duplicate occurrence images accurately")
+    @MainActor
+    func replacingImageURLHandlesAllForms() {
+        // Inline + title
+        let inline = #"![Logo](assets/old.png "Brand")"#
+        #expect(MarkdownDocumentSession.replacingImageURL(
+            in: inline,
+            oldRawSrc: "assets/old.png",
+            occurrenceIndex: 0,
+            blockImageIndex: 0,
+            newLinkPath: "assets/new.webp"
+        ) == #"![Logo](assets/new.webp "Brand")"#)
+
+        // New path with spaces wraps in angle brackets for Markdown inline syntax
+        #expect(MarkdownDocumentSession.replacingImageURL(
+            in: "![Pic](old.png)",
+            oldRawSrc: "old.png",
+            occurrenceIndex: 0,
+            blockImageIndex: 0,
+            newLinkPath: "images/my pic.png"
+        ) == "![Pic](<images/my pic.png>)")
+
+        // Angle-bracket source
+        #expect(MarkdownDocumentSession.replacingImageURL(
+            in: "![Pic](<old pic.png>)",
+            oldRawSrc: "old pic.png",
+            occurrenceIndex: 0,
+            blockImageIndex: 0,
+            newLinkPath: "new.png"
+        ) == "![Pic](<new.png>)")
+
+        // HTML <img>
+        let html = #"<p><img src="a/old.jpg" width="200" alt="demo"></p>"#
+        #expect(MarkdownDocumentSession.replacingImageURL(
+            in: html,
+            oldRawSrc: "a/old.jpg",
+            occurrenceIndex: 0,
+            blockImageIndex: 0,
+            newLinkPath: "a/new.png"
+        ) == #"<p><img src="a/new.png" width="200" alt="demo"></p>"#)
+
+        // Duplicate identical images in same block -> replace ONLY second occurrence (index 1)
+        let dup = "![First](same.png) and ![Second](same.png)"
+        #expect(MarkdownDocumentSession.replacingImageURL(
+            in: dup,
+            oldRawSrc: "same.png",
+            occurrenceIndex: 1,
+            blockImageIndex: 1,
+            newLinkPath: "second.png"
+        ) == "![First](same.png) and ![Second](second.png)")
+    }
+
+    @Test("DiffParser.buildInMemorySideBySide builds accurate disk-vs-local conflict diff hunks and highlights")
+    func buildInMemorySideBySideConflictDiff() {
+        let disk = "# Title\n\nAgent edited line.\n\nFooter.\n"
+        let local = "# Title\n\nHuman edited line.\n\nFooter.\n"
+        let result = DiffParser.buildInMemorySideBySide(
+            leftContent: disk,
+            rightContent: local,
+            fileSizeBytes: local.utf8.count,
+            workingFaithfulFile: FaithfulTextFile.parseUTF8(data: Data(disk.utf8))
         )
-        #expect(conflictResult == nil)
+
+        #expect(result.leftContent == disk)
+        #expect(result.rightContent == local)
+        #expect(result.hunks.count == 1)
+        #expect(result.leftHighlights[3] == .modified)
+        #expect(result.rightHighlights[3] == .modified)
     }
 
     @Test("MarkdownDocumentSession commits block edits, detects Makefile/Go tab indentation, and supports undo/redo")
@@ -454,7 +577,7 @@ struct MarkdownRenderBlockTests {
         try await Task.sleep(for: .milliseconds(120))
         #expect(commits.isEmpty)
 
-        // 2. Open block 0, modify text, blur -> MUST emit commitBlock with autoSave == true
+        // 2. Open block 0, modify text, blur -> MUST emit commitBlock with autoSave == false (memory-only unified save policy)
         _ = try await webView.evaluateJavaScript("document.querySelectorAll('.vg-block .vg-edit-trigger')[0].click(); true;")
         let ta2Deadline = Date().addingTimeInterval(3.0)
         var ta2Ready = false
@@ -479,6 +602,6 @@ struct MarkdownRenderBlockTests {
         while Date() < commitDeadline && commits.isEmpty {
             try await Task.sleep(for: .milliseconds(30))
         }
-        #expect(commits == [CommitRecord(filePath: "README.md", startLine: 1, endLine: 1, text: "# Title Modified", autoSave: true)])
+        #expect(commits == [CommitRecord(filePath: "README.md", startLine: 1, endLine: 1, text: "# Title Modified", autoSave: false)])
     }
 }

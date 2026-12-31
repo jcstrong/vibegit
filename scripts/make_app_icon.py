@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 VibeGit 的 macOS 应用图标：Packaging/AppIcon.icns（及 1024px 母版 AppIcon.png）。
+"""生成 GitWish 的 macOS 应用图标：Packaging/AppIcon.icns（及 1024px 母版 AppIcon.png）。
 
 图标图形完全由本文件定义，想调整配色或比例时改完重新运行即可：
 

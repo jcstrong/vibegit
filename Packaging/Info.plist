@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<!-- 模板文件：由 scripts/build-app.sh 替换 __占位符__ 后写入 VibeGit.app/Contents/Info.plist。
+<!-- 模板文件：由 scripts/build-app.sh 替换 __占位符__ 后写入 GitWish.app/Contents/Info.plist。
      LSMinimumSystemVersion 从 Package.swift 的 platforms 自动读取；修改 Bundle ID 请设置环境变量 BUNDLE_ID。 -->
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -24,6 +24,21 @@
 	<string>__BUILD_VERSION__</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>__BUNDLE_IDENTIFIER__</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>gitwish</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Wishworks. All rights reserved.</string>
 	<!-- 系统提供的菜单项（撤销/拷贝/退出等）按此列表本地化；应用自身的界面文案为中文 -->
 	<key>CFBundleLocalizations</key>
 	<array>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>VibeGit — UI 重构效果图 (VS Code 左侧集中式布局)</title>
+<title>GitWish — UI 重构效果图 (VS Code 左侧集中式布局)</title>
 <style>
   :root {
     --sidebar-width: 320px;
@@ -1235,7 +1235,7 @@
     <!-- 切换仓库 & Worktrees -->
     <button class="tb-btn" id="btnRepoSwitcher" title="切换仓库 & Worktrees (⌘O)">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2l1.3 1.5H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5Z" stroke="var(--accent)" stroke-width="1.3"/></svg>
-      <strong id="activeRepoName">vibegit</strong>
+      <strong id="activeRepoName">gitwish</strong>
       <span class="dirty-pill" id="activeRepoDirty">4</span>
       <svg width="10" height="10" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
     </button>
@@ -1392,7 +1392,7 @@
           <div class="panel-header">
             <span class="panel-title">文件浏览器</span>
             <div class="panel-spacer"></div>
-            <span style="font-size:10.5px; color:var(--text-secondary);">vibegit</span>
+            <span style="font-size:10.5px; color:var(--text-secondary);">gitwish</span>
           </div>
           <div class="sidebar-scroll" id="projectFileTree"></div>
         </div>
@@ -1477,7 +1477,7 @@
       <!-- Top: Diff & Source Editor Workspace -->
       <section class="diff-workspace">
         <div class="diff-toolbar">
-          <span class="diff-filepath" id="diffFilePath">Sources/VibeGit/Views/MainView.swift</span>
+          <span class="diff-filepath" id="diffFilePath">Sources/GitWish/Views/MainView.swift</span>
           <span class="lang-badge" id="diffLangBadge">Swift</span>
           <span class="diff-stat-add" id="diffStatAdd">+18</span>
           <span class="diff-stat-del" id="diffStatDel">-12</span>
@@ -1571,7 +1571,7 @@
 <div class="modal-backdrop" id="settingsModal">
   <div class="modal-card">
     <div style="display:flex; align-items:center; justify-content:space-between;">
-      <strong style="font-size:13.5px;">VibeGit 设置</strong>
+      <strong style="font-size:13.5px;">GitWish 设置</strong>
       <button class="mini-btn" onclick="toggleSettings(false)">✕</button>
     </div>
     <div style="font-size:12px; color:var(--text-secondary); line-height:1.6;">
@@ -1589,8 +1589,8 @@
 <script>
   // --- Mock Data ---
   const repos = [
-    { name: "vibegit", branch: "main", dirty: 4, worktree: false, path: "/Volumes/MacMini512GSSD/CODE/vibegit" },
-    { name: "vibegit (wt-ui)", branch: "feat/vscode-sidebar", dirty: 2, worktree: true, path: "/Volumes/MacMini512GSSD/CODE/vibegit-wt-ui" },
+    { name: "gitwish", branch: "main", dirty: 4, worktree: false, path: "/Volumes/MacMini512GSSD/CODE/gitwish" },
+    { name: "gitwish (wt-ui)", branch: "feat/vscode-sidebar", dirty: 2, worktree: true, path: "/Volumes/MacMini512GSSD/CODE/gitwish-wt-ui" },
     { name: "swift-term-fork", branch: "fix/scroll-perf", dirty: 0, worktree: false, path: "/Volumes/MacMini512GSSD/CODE/swift-term-fork" }
   ];
 
@@ -1602,10 +1602,10 @@
   ];
 
   let workingFiles = [
-    { path: "Sources/VibeGit/Views/MainView.swift", status: "M", checked: true, added: 18, deleted: 12 },
-    { path: "Sources/VibeGit/Views/ActivityBarView.swift", status: "A", checked: true, added: 94, deleted: 0 },
-    { path: "Sources/VibeGit/Views/TopBarView.swift", status: "M", checked: true, added: 24, deleted: 31 },
-    { path: "Sources/VibeGit/Views/LogPanelView.swift", status: "M", checked: false, added: 11, deleted: 9 }
+    { path: "Sources/GitWish/Views/MainView.swift", status: "M", checked: true, added: 18, deleted: 12 },
+    { path: "Sources/GitWish/Views/ActivityBarView.swift", status: "A", checked: true, added: 94, deleted: 0 },
+    { path: "Sources/GitWish/Views/TopBarView.swift", status: "M", checked: true, added: 24, deleted: 31 },
+    { path: "Sources/GitWish/Views/LogPanelView.swift", status: "M", checked: false, added: 11, deleted: 9 }
   ];
 
   const commits = [
@@ -1615,14 +1615,14 @@
       subject: "refactor(ui): unify bottom band alignment for log and detail panes",
       body: "Ensure b1 (commit list) and b2+b3 (changed files & commit detail) share the exact same bottom row height variable so the horizontal split stays flush across the window.",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-24 21:42",
       unpushed: true,
       refs: ["HEAD -> main"],
       files: [
-        { path: "Sources/VibeGit/Views/MainView.swift", status: "M", added: 28, deleted: 14 },
-        { path: "Sources/VibeGit/Views/LogPanelView.swift", status: "M", added: 16, deleted: 8 },
-        { path: "Sources/VibeGit/State/AppState.swift", status: "M", added: 9, deleted: 2 }
+        { path: "Sources/GitWish/Views/MainView.swift", status: "M", added: 28, deleted: 14 },
+        { path: "Sources/GitWish/Views/LogPanelView.swift", status: "M", added: 16, deleted: 8 },
+        { path: "Sources/GitWish/State/AppState.swift", status: "M", added: 9, deleted: 2 }
       ]
     },
     {
@@ -1631,13 +1631,13 @@
       subject: "feat(titlebar): merge repo switcher & worktrees into traffic lights row",
       body: "Move repository/worktree picker, branch selector, and Fetch/Pull/Push into the unified macOS titlebar.",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-24 20:15",
       unpushed: true,
       refs: [],
       files: [
-        { path: "Sources/VibeGit/Views/TopBarView.swift", status: "M", added: 42, deleted: 19 },
-        { path: "Sources/VibeGit/VibeGitApp.swift", status: "M", added: 6, deleted: 1 }
+        { path: "Sources/GitWish/Views/TopBarView.swift", status: "M", added: 42, deleted: 19 },
+        { path: "Sources/GitWish/GitWishApp.swift", status: "M", added: 6, deleted: 1 }
       ]
     },
     {
@@ -1646,13 +1646,13 @@
       subject: "feat(sidebar): add VS Code-style left activity bar icons",
       body: "Consolidate Git, Files, Terminal, Run, AI, and Settings icons on the far-left activity rail.",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-24 18:03",
       unpushed: false,
       refs: ["origin/main"],
       files: [
-        { path: "Sources/VibeGit/Views/ActivityBarView.swift", status: "A", added: 112, deleted: 0 },
-        { path: "Sources/VibeGit/Views/MainView.swift", status: "M", added: 15, deleted: 24 }
+        { path: "Sources/GitWish/Views/ActivityBarView.swift", status: "A", added: 112, deleted: 0 },
+        { path: "Sources/GitWish/Views/MainView.swift", status: "M", added: 15, deleted: 24 }
       ]
     },
     {
@@ -1661,13 +1661,13 @@
       subject: "perf(diff): optimize XcodeTheme syntax token caching for large Swift files",
       body: "Avoid re-allocating NSAttributedString styles on scroll.",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-24 15:40",
       unpushed: false,
       refs: [],
       files: [
-        { path: "Sources/VibeGit/Theme/XcodeTheme.swift", status: "M", added: 22, deleted: 11 },
-        { path: "Sources/VibeGit/Services/SyntaxHighlighter.swift", status: "M", added: 19, deleted: 7 }
+        { path: "Sources/GitWish/Theme/XcodeTheme.swift", status: "M", added: 22, deleted: 11 },
+        { path: "Sources/GitWish/Services/SyntaxHighlighter.swift", status: "M", added: 19, deleted: 7 }
       ]
     },
     {
@@ -1676,12 +1676,12 @@
       subject: "fix(terminal): preserve active repo PTY session across sidebar switches",
       body: "",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-23 22:18",
       unpushed: false,
       refs: [],
       files: [
-        { path: "Sources/VibeGit/Services/TerminalSessionManager.swift", status: "M", added: 14, deleted: 5 }
+        { path: "Sources/GitWish/Services/TerminalSessionManager.swift", status: "M", added: 14, deleted: 5 }
       ]
     },
     {
@@ -1690,12 +1690,12 @@
       subject: "feat(ai): support single-click commit message generation from checked files",
       body: "",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-23 19:05",
       unpushed: false,
       refs: [],
       files: [
-        { path: "Sources/VibeGit/Services/CommitMessageGenerator.swift", status: "M", added: 31, deleted: 6 }
+        { path: "Sources/GitWish/Services/CommitMessageGenerator.swift", status: "M", added: 31, deleted: 6 }
       ]
     },
     {
@@ -1704,12 +1704,12 @@
       subject: "chore(tests): add DiffParser hunk revert unit tests",
       body: "",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-23 14:22",
       unpushed: false,
       refs: [],
       files: [
-        { path: "Tests/VibeGitTests/VibeGitTests.swift", status: "M", added: 48, deleted: 0 }
+        { path: "Tests/GitWishTests/GitWishTests.swift", status: "M", added: 48, deleted: 0 }
       ]
     },
     {
@@ -1718,7 +1718,7 @@
       subject: "docs: update PROJECT.md with Phase 2 roadmap",
       body: "",
       author: "Jun",
-      email: "jun@vibegit.dev",
+      email: "jun@wishworks.dev",
       date: "2026-12-22 17:50",
       unpushed: false,
       refs: [],
@@ -1731,32 +1731,32 @@
   const projectFiles = [
     { name: "PROJECT.md", path: "PROJECT.md", type: "file" },
     { name: "Package.swift", path: "Package.swift", type: "file" },
-    { name: "Sources/VibeGit/VibeGitApp.swift", path: "Sources/VibeGit/VibeGitApp.swift", type: "file" },
-    { name: "Sources/VibeGit/State/AppState.swift", path: "Sources/VibeGit/State/AppState.swift", type: "file" },
-    { name: "Sources/VibeGit/Theme/XcodeTheme.swift", path: "Sources/VibeGit/Theme/XcodeTheme.swift", type: "file" },
-    { name: "Sources/VibeGit/Views/MainView.swift", path: "Sources/VibeGit/Views/MainView.swift", type: "file" },
-    { name: "Sources/VibeGit/Views/TopBarView.swift", path: "Sources/VibeGit/Views/TopBarView.swift", type: "file" },
-    { name: "Sources/VibeGit/Views/ActivityBarView.swift", path: "Sources/VibeGit/Views/ActivityBarView.swift", type: "file" },
-    { name: "Sources/VibeGit/Views/LogPanelView.swift", path: "Sources/VibeGit/Views/LogPanelView.swift", type: "file" },
-    { name: "Sources/VibeGit/Views/CommitPanelView.swift", path: "Sources/VibeGit/Views/CommitPanelView.swift", type: "file" }
+    { name: "Sources/GitWish/GitWishApp.swift", path: "Sources/GitWish/GitWishApp.swift", type: "file" },
+    { name: "Sources/GitWish/State/AppState.swift", path: "Sources/GitWish/State/AppState.swift", type: "file" },
+    { name: "Sources/GitWish/Theme/XcodeTheme.swift", path: "Sources/GitWish/Theme/XcodeTheme.swift", type: "file" },
+    { name: "Sources/GitWish/Views/MainView.swift", path: "Sources/GitWish/Views/MainView.swift", type: "file" },
+    { name: "Sources/GitWish/Views/TopBarView.swift", path: "Sources/GitWish/Views/TopBarView.swift", type: "file" },
+    { name: "Sources/GitWish/Views/ActivityBarView.swift", path: "Sources/GitWish/Views/ActivityBarView.swift", type: "file" },
+    { name: "Sources/GitWish/Views/LogPanelView.swift", path: "Sources/GitWish/Views/LogPanelView.swift", type: "file" },
+    { name: "Sources/GitWish/Views/CommitPanelView.swift", path: "Sources/GitWish/Views/CommitPanelView.swift", type: "file" }
   ];
 
   const runConfigs = [
-    { id: "run-app", name: "swift run VibeGit", cmd: "swift run VibeGit", status: "idle" },
+    { id: "run-app", name: "swift run GitWish", cmd: "swift run GitWish", status: "idle" },
     { id: "build-app", name: "swift build", cmd: "swift build --configuration debug", status: "idle" },
     { id: "test-app", name: "swift test", cmd: "swift test --parallel", status: "idle" }
   ];
 
   let terminalTabs = [
-    { id: "t1", title: "zsh — vibegit", output: [
-      "<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>git status -sb</span>",
+    { id: "t1", title: "zsh — gitwish", output: [
+      "<span class='term-prompt'>jun@MacMini gitwish %</span> <span class='term-cmd'>git status -sb</span>",
       "<span class='term-out'>## main...origin/main [ahead 2, behind 1]</span>",
-      "<span class='term-out'> M Sources/VibeGit/Views/MainView.swift</span>",
-      "<span class='term-out'>?? Sources/VibeGit/Views/ActivityBarView.swift</span>",
-      "<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>"
+      "<span class='term-out'> M Sources/GitWish/Views/MainView.swift</span>",
+      "<span class='term-out'>?? Sources/GitWish/Views/ActivityBarView.swift</span>",
+      "<span class='term-prompt'>jun@MacMini gitwish %</span> <span class='term-cmd'>_</span>"
     ]},
-    { id: "t2", title: "swift run VibeGit", output: [
-      "<span class='term-prompt'>[Run]</span> <span class='term-cmd'>swift run VibeGit</span>",
+    { id: "t2", title: "swift run GitWish", output: [
+      "<span class='term-prompt'>[Run]</span> <span class='term-cmd'>swift run GitWish</span>",
       "<span class='term-out'>Building for debugging...</span>",
       "<span class='term-out'>Build complete! (1.42s) — phys_footprint: 68.4 MB</span>"
     ]}
@@ -1935,7 +1935,7 @@
 
     if (state.fileViewMode === "tree") {
       container.innerHTML = `
-        <div class="file-folder">▾ Sources/VibeGit/Views</div>
+        <div class="file-folder">▾ Sources/GitWish/Views</div>
         ${workingFiles.map((f, i) => {
           const base = f.path.split("/").pop();
           const sel = state.diffTargetPath === f.path ? "selected" : "";
@@ -2259,7 +2259,7 @@
     terminalTabs.push({
       id,
       title: `zsh (${terminalTabs.length + 1})`,
-      output: [`<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>`]
+      output: [`<span class='term-prompt'>jun@MacMini gitwish %</span> <span class='term-cmd'>_</span>`]
     });
     state.activeTerminalId = id;
     renderTerminal();
@@ -2309,8 +2309,8 @@
     const id = "rt" + runTerminalSeq;
     const tabTitle = title || `运行终端 #${runTerminalSeq}`;
     const lines = outputLines || [
-      `<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-out'>已就绪 — 点击左侧运行配置或直接执行命令</span>`,
-      `<span class='term-prompt'>jun@MacMini vibegit %</span> <span class='term-cmd'>_</span>`
+      `<span class='term-prompt'>jun@MacMini gitwish %</span> <span class='term-out'>已就绪 — 点击左侧运行配置或直接执行命令</span>`,
+      `<span class='term-prompt'>jun@MacMini gitwish %</span> <span class='term-cmd'>_</span>`
     ];
     runTerminalTabs.push({ id, title: tabTitle, configId, output: lines });
     state.activeRunTerminalId = id;

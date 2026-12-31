@@ -1,4 +1,11 @@
+# GitWish
 
+- **品牌**：Wishworks
+- **官网**：https://wishworks.dev/gitwish
+- **Bundle ID**：`dev.wishworks.gitwish`
+- **CLI 命令**：`gitwish`（SwiftPM product：`gitwish-cli`，打包后位于 `GitWish.app/Contents/Helpers/gitwish`）
+- **URL Scheme**：`gitwish://`
+- **Dodo Payments Product ID（占位）**：`pdt_gitwish_placeholder`
 
 ---
 

@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "VibeGit",
+    name: "GitWish",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "VibeGit", targets: ["VibeGit"]),
-        .executable(name: "vibegit-cli", targets: ["VibeGitCLI"]),
-        .library(name: "VibeGitCore", targets: ["VibeGitCore"])
+        .executable(name: "GitWish", targets: ["GitWish"]),
+        .executable(name: "gitwish-cli", targets: ["GitWishCLI"]),
+        .library(name: "GitWishCore", targets: ["GitWishCore"])
     ],
     dependencies: [
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.99.6"),
@@ -17,35 +17,35 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "VibeGitCore",
+            name: "GitWishCore",
             dependencies: [
                 .product(name: "cmark-gfm", package: "swift-cmark"),
                 .product(name: "cmark-gfm-extensions", package: "swift-cmark")
             ],
-            path: "Sources/VibeGitCore"
+            path: "Sources/GitWishCore"
         ),
         .executableTarget(
-            name: "VibeGit",
+            name: "GitWish",
             dependencies: [
-                "VibeGitCore",
+                "GitWishCore",
                 .product(name: "SwiftTerm", package: "SwiftTerm")
             ],
-            path: "Sources/VibeGit",
+            path: "Sources/GitWish",
             resources: [
                 .copy("Resources/MarkdownWeb")
             ]
         ),
         .executableTarget(
-            name: "VibeGitCLI",
+            name: "GitWishCLI",
             dependencies: [
-                "VibeGitCore"
+                "GitWishCore"
             ],
-            path: "Sources/VibeGitCLI"
+            path: "Sources/GitWishCLI"
         ),
         .testTarget(
-            name: "VibeGitTests",
-            dependencies: ["VibeGit", "VibeGitCore"],
-            path: "Tests/VibeGitTests",
+            name: "GitWishTests",
+            dependencies: ["GitWish", "GitWishCore"],
+            path: "Tests/GitWishTests",
             resources: [
                 .copy("Fixtures")
             ]

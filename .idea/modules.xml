@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/vibegit.iml" filepath="$PROJECT_DIR$/.idea/vibegit.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/gitwish.iml" filepath="$PROJECT_DIR$/.idea/gitwish.iml" />
     </modules>
   </component>
 </project>

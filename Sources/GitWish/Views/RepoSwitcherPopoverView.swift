@@ -45,6 +45,10 @@ struct RepoSwitcherPopoverView: View {
                 Text("切换仓库 & Worktrees")
                     .font(XcodeTheme.panelHeader)
                 Spacer()
+                if appState.isRefreshingWorktrees {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Text("\(appState.repos.count) 个仓库")
                     .font(XcodeTheme.monoBadge)
                     .foregroundStyle(.secondary)
@@ -227,6 +231,12 @@ struct RepoSwitcherPopoverView: View {
             DispatchQueue.main.async {
                 isSearchFocused = true
             }
+        }
+        .task {
+            await appState.refreshWorktreesForAllRepos()
+        }
+        .onChange(of: appState.repos.count) { _, _ in
+            clampHighlight()
         }
         .onChange(of: searchText) { _, _ in
             highlightedIndex = 0

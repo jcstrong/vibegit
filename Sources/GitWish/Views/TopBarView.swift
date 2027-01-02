@@ -690,8 +690,9 @@ private struct BranchPopoverView: View {
     @ViewBuilder
     private func branchRow(_ branch: BranchInfo) -> some View {
         let isHovered = (hoveredBranchID == branch.id)
+        let isOtherWorktree = (branch.worktreePath != nil)
 
-        Button {
+        let rowButton = Button {
             guard !branch.isCurrent else {
                 isPresented = false
                 return
@@ -702,9 +703,9 @@ private struct BranchPopoverView: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: branch.isCurrent ? "checkmark.circle.fill" : (branch.isRemote ? "cloud" : "arrow.triangle.branch"))
+                Image(systemName: branch.isCurrent ? "checkmark.circle.fill" : (isOtherWorktree ? "arrow.branch" : (branch.isRemote ? "cloud" : "arrow.triangle.branch")))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(branch.isCurrent ? XcodeTheme.brandAccent : Color.secondary)
+                    .foregroundStyle(branch.isCurrent ? XcodeTheme.brandAccent : (isOtherWorktree ? Color.orange : Color.secondary))
                     .frame(width: 14)
 
                 Text(branch.name)
@@ -714,6 +715,16 @@ private struct BranchPopoverView: View {
                     .truncationMode(.middle)
 
                 Spacer()
+
+                if isOtherWorktree {
+                    Text("worktree")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.14))
+                        .clipShape(Capsule())
+                }
 
                 if let upstream = branch.upstream {
                     Text(upstream)
@@ -745,6 +756,12 @@ private struct BranchPopoverView: View {
             } else if hoveredBranchID == branch.id {
                 hoveredBranchID = nil
             }
+        }
+
+        if let wtPath = branch.worktreePath {
+            rowButton.help("已在 Worktree 中检出：\(wtPath)\n点击直接切换到该 Worktree")
+        } else {
+            rowButton
         }
     }
 

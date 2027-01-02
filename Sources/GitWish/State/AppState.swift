@@ -226,6 +226,7 @@ final class AppState {
     // Branches & Remotes
     var branches: [BranchInfo] = []
     var isBranchLoading: Bool = false
+    var isRefreshingWorktrees: Bool = false
     var isRemoteOperating: Bool = false
 
     // Commit form
@@ -3169,8 +3170,8 @@ final class AppState {
             if let idx = repos.firstIndex(where: { $0.id == repoID }) {
                 repos[idx].branch = branch
                 repos[idx].dirtyCount = freshChanges.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
-                repos[idx].worktrees = worktrees
                 repos[idx].aheadBehind = ab
+                syncWorktrees(worktrees, forRepoID: repoID)
             }
 
             scheduleBackgroundSessionScanIfNeeded()
@@ -3337,6 +3338,28 @@ final class AppState {
         guard let repo = activeRepo, repo.isGitRepo else { return }
         isBranchLoading = true
         clearError()
+        defer { isBranchLoading = false }
+
+        // If the branch is already checked out in another worktree, switch directly to that worktree
+        let targetWorktree: (path: String, branchName: String)? = {
+            if let wtPath = branch.worktreePath {
+                return (wtPath, branch.name)
+            }
+            if branch.isRemote {
+                let parts = branch.name.split(separator: "/", maxSplits: 1)
+                let localName = parts.count == 2 ? String(parts[1]) : branch.name
+                if let wtPath = branches.first(where: { !$0.isRemote && $0.name == localName })?.worktreePath {
+                    return (wtPath, localName)
+                }
+            }
+            return nil
+        }()
+
+        if let target = targetWorktree {
+            await switchToWorktree(at: target.path, branchName: target.branchName, from: repo)
+            return
+        }
+
         do {
             try await gitRunner(for: repo).switchBranch(at: repo.path, branch: branch)
             statusBanner = "已切换到分支 \(branch.name)"
@@ -3346,7 +3369,181 @@ final class AppState {
         } catch {
             reportError(error, title: "切换分支失败")
         }
-        isBranchLoading = false
+    }
+
+    private func normalizedLocalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func syncWorktrees(_ worktrees: [WorktreeInfo], forRepoID repoID: String) {
+        guard !worktrees.isEmpty,
+              let idx = repos.firstIndex(where: { $0.id == repoID }),
+              repos[idx].isGitRepo else {
+            return
+        }
+        repos[idx].worktrees = worktrees
+
+        let parent: RepoItem
+        if !repos[idx].isWorktree {
+            parent = repos[idx]
+        } else if let parentID = repos[idx].parentRepoPath,
+                  let found = repos.first(where: { $0.id == parentID }) {
+            parent = found
+        } else {
+            return
+        }
+
+        let parentKey = parent.isRemote ? parent.id : normalizedLocalPath(parent.path)
+        var liveKeys: Set<String> = []
+
+        for wt in worktrees {
+            let wtKey: String
+            let wtLocation: RepoLocation
+
+            if parent.isRemote {
+                guard let host = parent.sshHost else { continue }
+                wtLocation = .ssh(host: host, remotePath: wt.path)
+                wtKey = wtLocation.storageID
+            } else {
+                guard FileManager.default.fileExists(atPath: wt.path) else { continue }
+                let standardizedPath = URL(fileURLWithPath: wt.path).standardizedFileURL.path
+                wtLocation = .local(path: standardizedPath)
+                wtKey = normalizedLocalPath(wt.path)
+            }
+
+            liveKeys.insert(wtKey)
+            if wtKey == parentKey { continue }
+
+            let existingIdx: Int?
+            if parent.isRemote {
+                existingIdx = repos.firstIndex(where: { $0.id == wtKey })
+            } else {
+                existingIdx = repos.firstIndex(where: { !$0.isRemote && normalizedLocalPath($0.path) == wtKey })
+            }
+
+            if let existingIdx {
+                repos[existingIdx].branch = wt.branch
+            } else {
+                let item = RepoItem(
+                    name: "\(parent.name) [\(wt.branch)]",
+                    path: wtLocation.path,
+                    location: wtLocation,
+                    branch: wt.branch,
+                    dirtyCount: 0,
+                    worktrees: [],
+                    isWorktree: true,
+                    parentRepoPath: parent.id,
+                    isGitRepo: true,
+                    workspaceRootPath: parent.workspaceRootPath
+                )
+                repos.append(item)
+            }
+        }
+
+        repos.removeAll { item in
+            guard item.isWorktree, item.parentRepoPath == parent.id, item.id != activeRepoID else {
+                return false
+            }
+            let itemKey = item.isRemote ? item.id : normalizedLocalPath(item.path)
+            return !liveKeys.contains(itemKey)
+        }
+    }
+
+    func refreshWorktreesForAllRepos() async {
+        guard !isRefreshingWorktrees else { return }
+        isRefreshingWorktrees = true
+        defer { isRefreshingWorktrees = false }
+
+        let targets = repos
+            .filter { !$0.isWorktree && $0.isGitRepo }
+            .map { (id: $0.id, path: $0.path, runner: gitRunner(for: $0)) }
+
+        guard !targets.isEmpty else { return }
+
+        await withTaskGroup(of: (String, [WorktreeInfo]).self) { group in
+            for target in targets {
+                group.addTask {
+                    let list = await target.runner.listWorktrees(at: target.path)
+                    return (target.id, list)
+                }
+            }
+            for await (repoID, worktrees) in group {
+                guard !Task.isCancelled else { break }
+                syncWorktrees(worktrees, forRepoID: repoID)
+            }
+        }
+    }
+
+    private func switchToWorktree(at worktreePath: String, branchName: String, from repo: RepoItem) async {
+        let resolvedParent: (id: String?, namePrefix: String?, workspaceRoot: String?) = {
+            if let parentID = repo.parentRepoPath, let parent = repos.first(where: { $0.id == parentID }) {
+                return (parentID, parent.name, parent.workspaceRootPath)
+            } else if !repo.isWorktree {
+                return (repo.id, repo.name, repo.workspaceRootPath)
+            } else {
+                return (nil, nil, repo.workspaceRootPath)
+            }
+        }()
+
+        if repo.isRemote {
+            guard let host = repo.sshHost else {
+                reportError(GitError.invalidInput("SSH 配置缺失，无法切换到远程 Worktree：\(worktreePath)"), title: "切换 Worktree 失败")
+                return
+            }
+            let targetLocation = RepoLocation.ssh(host: host, remotePath: worktreePath)
+            if let existing = repos.first(where: { $0.id == targetLocation.storageID }) {
+                await selectRepo(id: existing.id)
+            } else {
+                let itemName = "\(resolvedParent.namePrefix ?? targetLocation.lastPathComponent) [\(branchName)]"
+                let newItem = RepoItem(
+                    name: itemName,
+                    path: worktreePath,
+                    location: targetLocation,
+                    branch: branchName,
+                    dirtyCount: 0,
+                    worktrees: [],
+                    isWorktree: true,
+                    parentRepoPath: resolvedParent.id,
+                    isGitRepo: true,
+                    workspaceRootPath: resolvedParent.workspaceRoot
+                )
+                repos.append(newItem)
+                await selectRepo(id: newItem.id)
+            }
+        } else {
+            guard FileManager.default.fileExists(atPath: worktreePath) else {
+                reportError(
+                    GitError.invalidInput("Worktree 目录不存在：\(worktreePath)，可尝试运行 git worktree prune 清理失效记录。"),
+                    title: "切换 Worktree 失败"
+                )
+                return
+            }
+
+            let targetNormalized = normalizedLocalPath(worktreePath)
+            if let existing = repos.first(where: { !$0.isRemote && normalizedLocalPath($0.path) == targetNormalized }) {
+                await selectRepo(id: existing.id)
+            } else {
+                let standardizedPath = URL(fileURLWithPath: worktreePath).standardizedFileURL.path
+                let fallbackPrefix = URL(fileURLWithPath: standardizedPath).lastPathComponent
+                let itemName = "\(resolvedParent.namePrefix ?? fallbackPrefix) [\(branchName)]"
+                let newItem = RepoItem(
+                    name: itemName,
+                    path: standardizedPath,
+                    branch: branchName,
+                    dirtyCount: 0,
+                    worktrees: [],
+                    isWorktree: true,
+                    parentRepoPath: resolvedParent.id,
+                    isGitRepo: true,
+                    workspaceRootPath: resolvedParent.workspaceRoot
+                )
+                repos.append(newItem)
+                await selectRepo(id: newItem.id)
+            }
+        }
+
+        statusBanner = "已切换到 Worktree：\(branchName)"
+        await loadBranches()
     }
 
     func createBranch(name: String, startPoint: String? = nil) async -> Bool {

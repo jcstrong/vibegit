@@ -388,6 +388,203 @@ struct GitWishTests {
         }
     }
 
+    @Test("GitRunner.listBranches populates worktreePath only for branches checked out in other worktrees")
+    func listBranchesPopulatesWorktreePath() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitWishWorktreeBranches-\(UUID().uuidString)")
+        let repoURL = tempRoot.appendingPathComponent("main-repo")
+        let worktreeURL = tempRoot.appendingPathComponent("wt-feature")
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPath = repoURL.path
+        let wtPath = worktreeURL.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+
+        try "init\n".write(to: repoURL.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        try runSyncGit(["branch", "feature/plain"], in: repoPath)
+        try runSyncGit(["worktree", "add", "-b", "feature/wt", wtPath], in: repoPath)
+
+        let runner = GitRunner()
+        let initialBranch = await runner.currentBranch(at: repoPath)
+        let branches = await runner.listBranches(at: repoPath)
+
+        let currentInfo = try #require(branches.first(where: { $0.name == initialBranch }))
+        #expect(currentInfo.isCurrent)
+        #expect(currentInfo.worktreePath == nil)
+
+        let plainInfo = try #require(branches.first(where: { $0.name == "feature/plain" }))
+        #expect(!plainInfo.isCurrent)
+        #expect(plainInfo.worktreePath == nil)
+
+        let wtInfo = try #require(branches.first(where: { $0.name == "feature/wt" }))
+        #expect(!wtInfo.isCurrent)
+        let reportedWTPath = try #require(wtInfo.worktreePath)
+        let resolvedReported = URL(fileURLWithPath: reportedWTPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedExpected = URL(fileURLWithPath: wtPath).resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(resolvedReported == resolvedExpected)
+    }
+
+    @Test("AppState.switchBranch switches directly to the linked worktree when branch is already checked out")
+    @MainActor
+    func switchBranchNavigatesToLinkedWorktree() async throws {
+        let savedKey = "gitwish.savedRepoPaths"
+        let workspaceMapKey = "gitwish.savedRepoWorkspaceRoots"
+        let drawerKey = "gitwish.showAIDrawer"
+        let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousWorkspaceMap = UserDefaults.standard.dictionary(forKey: workspaceMapKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
+        UserDefaults.standard.removeObject(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: workspaceMapKey)
+        defer {
+            if let previousSaved {
+                UserDefaults.standard.set(previousSaved, forKey: savedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousWorkspaceMap {
+                UserDefaults.standard.set(previousWorkspaceMap, forKey: workspaceMapKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: workspaceMapKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitWishSwitchWorktree-\(UUID().uuidString)")
+        let repoURL = tempRoot.appendingPathComponent("main-repo")
+        let wtExistingURL = tempRoot.appendingPathComponent("wt-existing")
+        let wtUnregisteredURL = tempRoot.appendingPathComponent("wt-unregistered")
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPath = repoURL.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+        try "init\n".write(to: repoURL.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+        try runSyncGit(["worktree", "add", "-b", "feature/existing", wtExistingURL.path], in: repoPath)
+
+        let state = AppState()
+        _ = await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false)
+        await state.loadBranches()
+
+        // Case 1: Worktree is already registered in state.repos
+        let existingBranch = try #require(state.branches.first(where: { $0.name == "feature/existing" }))
+        #expect(existingBranch.worktreePath != nil)
+        await state.switchBranch(existingBranch)
+
+        #expect(state.errorMessage == nil)
+        #expect(state.statusBanner == "已切换到 Worktree：feature/existing")
+        let activeAfterExisting = try #require(state.activeRepo)
+        let resolvedActive1 = URL(fileURLWithPath: activeAfterExisting.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedWT1 = URL(fileURLWithPath: wtExistingURL.path).resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(resolvedActive1 == resolvedWT1)
+        #expect(state.isBranchLoading == false)
+
+        // Case 2: Worktree was created externally and is not yet in state.repos
+        try runSyncGit(["worktree", "add", "-b", "feature/unregistered", wtUnregisteredURL.path], in: repoPath)
+        await state.loadBranches()
+        let unregisteredBranch = try #require(state.branches.first(where: { $0.name == "feature/unregistered" }))
+        #expect(unregisteredBranch.worktreePath != nil)
+        await state.switchBranch(unregisteredBranch)
+
+        #expect(state.errorMessage == nil)
+        #expect(state.statusBanner == "已切换到 Worktree：feature/unregistered")
+        let activeAfterUnreg = try #require(state.activeRepo)
+        let resolvedActive2 = URL(fileURLWithPath: activeAfterUnreg.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedWT2 = URL(fileURLWithPath: wtUnregisteredURL.path).resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(resolvedActive2 == resolvedWT2)
+        #expect(state.isBranchLoading == false)
+    }
+
+    @Test("AppState.refreshWorktreesForAllRepos syncs newly added and removed worktrees")
+    @MainActor
+    func refreshWorktreesSyncsAddedAndRemovedWorktrees() async throws {
+        let savedKey = "gitwish.savedRepoPaths"
+        let workspaceMapKey = "gitwish.savedRepoWorkspaceRoots"
+        let drawerKey = "gitwish.showAIDrawer"
+        let previousSaved = UserDefaults.standard.stringArray(forKey: savedKey)
+        let previousWorkspaceMap = UserDefaults.standard.dictionary(forKey: workspaceMapKey)
+        let previousDrawer = UserDefaults.standard.object(forKey: drawerKey)
+        UserDefaults.standard.removeObject(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: workspaceMapKey)
+        defer {
+            if let previousSaved {
+                UserDefaults.standard.set(previousSaved, forKey: savedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedKey)
+            }
+            if let previousWorkspaceMap {
+                UserDefaults.standard.set(previousWorkspaceMap, forKey: workspaceMapKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: workspaceMapKey)
+            }
+            if let previousDrawer {
+                UserDefaults.standard.set(previousDrawer, forKey: drawerKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: drawerKey)
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GitWishRefreshWorktrees-\(UUID().uuidString)")
+        let repoURL = tempRoot.appendingPathComponent("main-repo")
+        let wt1URL = tempRoot.appendingPathComponent("wt-one")
+        let wt2URL = tempRoot.appendingPathComponent("wt-two")
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPath = repoURL.path
+        try runSyncGit(["init"], in: repoPath)
+        try runSyncGit(["config", "user.name", "Test User"], in: repoPath)
+        try runSyncGit(["config", "user.email", "test@example.com"], in: repoPath)
+        try "init\n".write(to: repoURL.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try runSyncGit(["add", "a.txt"], in: repoPath)
+        try runSyncGit(["commit", "-m", "init"], in: repoPath)
+
+        let state = AppState()
+        let mainRepoID = try #require(await state.addRepo(at: repoPath, selectAfterAdd: true, persist: false))
+        #expect(state.repos.filter { $0.isWorktree && $0.parentRepoPath == mainRepoID }.isEmpty)
+
+        // Externally add two new worktrees
+        try runSyncGit(["worktree", "add", "-b", "feature/one", wt1URL.path], in: repoPath)
+        try runSyncGit(["worktree", "add", "-b", "feature/two", wt2URL.path], in: repoPath)
+
+        await state.refreshWorktreesForAllRepos()
+
+        let resolvedWT1 = URL(fileURLWithPath: wt1URL.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedWT2 = URL(fileURLWithPath: wt2URL.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let syncedAfterAdd = state.repos.filter { $0.isWorktree && $0.parentRepoPath == mainRepoID }
+        #expect(syncedAfterAdd.count == 2)
+        let syncedPathsAfterAdd = Set(syncedAfterAdd.map {
+            URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().standardizedFileURL.path
+        })
+        #expect(syncedPathsAfterAdd == Set([resolvedWT1, resolvedWT2]))
+
+        // Externally remove one worktree
+        try runSyncGit(["worktree", "remove", "--force", wt1URL.path], in: repoPath)
+
+        await state.refreshWorktreesForAllRepos()
+
+        let syncedAfterRemove = state.repos.filter { $0.isWorktree && $0.parentRepoPath == mainRepoID }
+        #expect(syncedAfterRemove.count == 1)
+        let remainingPath = URL(fileURLWithPath: syncedAfterRemove[0].path).resolvingSymlinksInPath().standardizedFileURL.path
+        #expect(remainingPath == resolvedWT2)
+        #expect(state.isRefreshingWorktrees == false)
+    }
+
     @Test("AppState batch-imports multiple folders and parent directories containing child repos")
     @MainActor
     func appStateBatchImportMultipleFolders() async throws {

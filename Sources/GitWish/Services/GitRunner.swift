@@ -613,7 +613,7 @@ struct GitRunner: Sendable {
             arguments: [
                 "for-each-ref",
                 "--sort=-committerdate",
-                "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)",
+                "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)\t%(worktreepath)",
                 "refs/heads",
                 "refs/remotes"
             ]
@@ -630,15 +630,18 @@ struct GitRunner: Sendable {
             let fullRef = fields[1]
             let shortName = fields[2]
             let upstream = fields[3].isEmpty ? nil : fields[3]
+            let rawWorktreePath = fields.count >= 5 ? fields[4] : ""
 
             // Skip symbolic HEAD refs like origin/HEAD
             if fullRef.hasSuffix("/HEAD") { continue }
             let isRemote = fullRef.hasPrefix("refs/remotes/")
+            let worktreePath = (!isCurrent && !isRemote && !rawWorktreePath.isEmpty) ? rawWorktreePath : nil
             branches.append(BranchInfo(
                 name: shortName,
                 isCurrent: isCurrent,
                 isRemote: isRemote,
-                upstream: upstream
+                upstream: upstream,
+                worktreePath: worktreePath
             ))
         }
         return branches

@@ -26,10 +26,25 @@ public struct RunConfigurationStore: Sendable {
             .appendingPathComponent(projectConfigFileName)
     }
 
+    public static func sharedProjectConfigURL(
+        for repoPath: String,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let identity = GitProjectIdentity.resolveLocal(repoPath: repoPath, fileManager: fileManager)
+        if let primary = identity.primaryWorktreePath {
+            return projectConfigURL(for: primary)
+        }
+        return projectConfigURL(for: identity.worktreePath)
+    }
+
     public static func localOverrideURL(for repoPath: String) -> URL {
         URL(fileURLWithPath: repoPath, isDirectory: true)
             .appendingPathComponent(projectDirectoryName, isDirectory: true)
             .appendingPathComponent(localOverrideFileName)
+    }
+
+    public static func isRemoteRepoKey(_ key: String) -> Bool {
+        key.hasPrefix("ssh://")
     }
 
     // MARK: - AppSupport Store (Selected ID, Remote Repos, Legacy Fallback)
@@ -54,73 +69,174 @@ public struct RunConfigurationStore: Sendable {
     }
 
     /// Loads merged project configurations when `.gitwish/run-configs.json` (or `.local.json`) exists;
-    /// otherwise falls back to the AppSupport store. Never creates `.gitwish/`.
-    public func state(for repoPath: String) -> RepoRunConfigurationState? {
-        let appSupportState = loadAll()[repoPath]
-        if let projectConfigs = loadProjectConfigurations(for: repoPath) {
+    /// otherwise falls back to the AppSupport store keyed by `projectKey`. Never creates `.gitwish/`.
+    public func state(for repoPath: String, projectKey: String? = nil) -> RepoRunConfigurationState? {
+        let isRemote = Self.isRemoteRepoKey(repoPath)
+        let worktreeKey = isRemote ? repoPath : GitProjectIdentity.resolveLocal(repoPath: repoPath).worktreePath
+        let resolvedProjectKey = projectKey ?? GitProjectIdentity.projectKey(forRepoID: repoPath, isRemote: isRemote)
+
+        let all = loadAll()
+        let wtEntry = all[worktreeKey] ?? all[repoPath]
+        let projEntry = all[resolvedProjectKey]
+        let selectedID = wtEntry?.selectedConfigurationID ?? projEntry?.selectedConfigurationID
+
+        if !isRemote {
+            let sharedConfigs = loadSharedProjectConfigurations(for: repoPath)
+            let localDoc = loadLocalOverrideDocument(for: repoPath)
+
+            if sharedConfigs != nil || localDoc != nil {
+                let base: [RunConfiguration]
+                if let sharedConfigs {
+                    base = sharedConfigs
+                } else if let appSupportConfigs = (projEntry ?? wtEntry)?.configurations, !appSupportConfigs.isEmpty {
+                    base = appSupportConfigs
+                } else {
+                    base = []
+                }
+                let merged = localDoc.map { Self.mergeLocalOverrides($0, into: base) } ?? base
+                return RepoRunConfigurationState(
+                    configurations: merged,
+                    selectedConfigurationID: selectedID
+                )
+            }
+        }
+
+        if let baseEntry = projEntry ?? wtEntry {
             return RepoRunConfigurationState(
-                configurations: projectConfigs,
-                selectedConfigurationID: appSupportState?.selectedConfigurationID
+                configurations: baseEntry.configurations,
+                selectedConfigurationID: selectedID
             )
         }
-        return appSupportState
+        return nil
     }
 
-    public func saveState(_ state: RepoRunConfigurationState, for repoPath: String) {
+    public func saveState(_ state: RepoRunConfigurationState, for repoPath: String, projectKey: String? = nil) {
+        let isRemote = Self.isRemoteRepoKey(repoPath)
+        let worktreeKey = isRemote ? repoPath : GitProjectIdentity.resolveLocal(repoPath: repoPath).worktreePath
+        let resolvedProjectKey = projectKey ?? GitProjectIdentity.projectKey(forRepoID: repoPath, isRemote: isRemote)
+
         var all = loadAll()
-        all[repoPath] = state
+        if resolvedProjectKey == worktreeKey {
+            if repoPath != worktreeKey {
+                all.removeValue(forKey: repoPath)
+            }
+            all[worktreeKey] = state
+        } else {
+            let existingProjSelected = all[resolvedProjectKey]?.selectedConfigurationID
+            all[resolvedProjectKey] = RepoRunConfigurationState(
+                configurations: state.configurations,
+                selectedConfigurationID: existingProjSelected ?? state.selectedConfigurationID
+            )
+            if repoPath != worktreeKey {
+                all.removeValue(forKey: repoPath)
+            }
+            all[worktreeKey] = RepoRunConfigurationState(
+                configurations: [],
+                selectedConfigurationID: state.selectedConfigurationID
+            )
+        }
         saveAll(all)
     }
 
     /// Persists only the selected configuration ID in AppSupport without touching `.gitwish/`.
     public func saveSelectedConfigurationID(_ id: UUID?, for repoPath: String) {
+        let isRemote = Self.isRemoteRepoKey(repoPath)
+        let worktreeKey = isRemote ? repoPath : GitProjectIdentity.resolveLocal(repoPath: repoPath).worktreePath
         var all = loadAll()
-        var entry = all[repoPath] ?? RepoRunConfigurationState()
+        var entry = all[worktreeKey] ?? all[repoPath] ?? RepoRunConfigurationState()
+        if repoPath != worktreeKey {
+            all.removeValue(forKey: repoPath)
+        }
         entry.selectedConfigurationID = id
-        all[repoPath] = entry
+        all[worktreeKey] = entry
         saveAll(all)
     }
 
     public func removeState(for repoPath: String) {
+        let isRemote = Self.isRemoteRepoKey(repoPath)
+        let worktreeKey = isRemote ? repoPath : GitProjectIdentity.resolveLocal(repoPath: repoPath).worktreePath
         var all = loadAll()
-        guard all.removeValue(forKey: repoPath) != nil else { return }
+        let removedNormalized = all.removeValue(forKey: worktreeKey) != nil
+        let removedRaw = repoPath != worktreeKey && all.removeValue(forKey: repoPath) != nil
+        guard removedNormalized || removedRaw else { return }
         saveAll(all)
     }
 
     // MARK: - Project-Level `.gitwish/run-configs.json` & `.local.json`
 
     public func hasProjectConfigFile(for repoPath: String) -> Bool {
+        guard !Self.isRemoteRepoKey(repoPath) else { return false }
         let fm = FileManager.default
-        return fm.fileExists(atPath: Self.projectConfigURL(for: repoPath).path)
+        return fm.fileExists(atPath: Self.sharedProjectConfigURL(for: repoPath, fileManager: fm).path)
+            || fm.fileExists(atPath: Self.projectConfigURL(for: repoPath).path)
             || fm.fileExists(atPath: Self.localOverrideURL(for: repoPath).path)
     }
 
-    /// Reads and merges `.gitwish/run-configs.json` with optional `.gitwish/run-configs.local.json`.
+    /// Loads only the shared base configurations (never merged with `.local.json`).
+    /// Prefers `<primaryWorktree>/.gitwish/run-configs.json`, falling back to `<repoPath>/.gitwish/run-configs.json`.
+    /// Never creates directories or files.
+    public func loadSharedProjectConfigurations(for repoPath: String) -> [RunConfiguration]? {
+        guard !Self.isRemoteRepoKey(repoPath) else { return nil }
+        let fm = FileManager.default
+        let sharedURL = Self.sharedProjectConfigURL(for: repoPath, fileManager: fm)
+        if fm.fileExists(atPath: sharedURL.path) {
+            return Self.decodeConfigurations(from: sharedURL) ?? []
+        }
+
+        let worktreeURL = Self.projectConfigURL(for: repoPath)
+        if worktreeURL.standardizedFileURL.path != sharedURL.standardizedFileURL.path,
+           fm.fileExists(atPath: worktreeURL.path) {
+            return Self.decodeConfigurations(from: worktreeURL) ?? []
+        }
+
+        return nil
+    }
+
+    public func loadLocalOverrideDocument(for repoPath: String) -> RunLocalOverrideDocument? {
+        guard !Self.isRemoteRepoKey(repoPath) else { return nil }
+        let localURL = Self.localOverrideURL(for: repoPath)
+        guard FileManager.default.fileExists(atPath: localURL.path),
+              let localData = try? Data(contentsOf: localURL),
+              !localData.isEmpty,
+              let localDoc = try? JSONDecoder().decode(RunLocalOverrideDocument.self, from: localData) else {
+            return nil
+        }
+        return localDoc
+    }
+
+    public func removeLocalOverrideDocument(for repoPath: String) {
+        guard !Self.isRemoteRepoKey(repoPath) else { return }
+        let localURL = Self.localOverrideURL(for: repoPath)
+        guard FileManager.default.fileExists(atPath: localURL.path) else { return }
+        try? FileManager.default.removeItem(at: localURL)
+    }
+
+    /// Reads and merges shared `.gitwish/run-configs.json` with optional worktree `.gitwish/run-configs.local.json`.
     /// Returns `nil` when neither project file exists. Never creates directories or files.
     public func loadProjectConfigurations(for repoPath: String) -> [RunConfiguration]? {
-        let fm = FileManager.default
-        let sharedURL = Self.projectConfigURL(for: repoPath)
-        let localURL = Self.localOverrideURL(for: repoPath)
+        guard !Self.isRemoteRepoKey(repoPath) else { return nil }
+        let shared = loadSharedProjectConfigurations(for: repoPath)
+        let localDoc = loadLocalOverrideDocument(for: repoPath)
+        guard shared != nil || localDoc != nil else { return nil }
 
-        let hasShared = fm.fileExists(atPath: sharedURL.path)
-        let hasLocal = fm.fileExists(atPath: localURL.path)
-        guard hasShared || hasLocal else { return nil }
-
-        var configs: [RunConfiguration] = []
-        if hasShared, let data = try? Data(contentsOf: sharedURL), !data.isEmpty {
-            if let doc = try? JSONDecoder().decode(RunConfigFileDocument.self, from: data) {
-                configs = doc.configurations
-            } else if let array = try? JSONDecoder().decode([RunConfiguration].self, from: data) {
-                configs = array
-            }
+        let base = shared ?? []
+        if let localDoc {
+            return Self.mergeLocalOverrides(localDoc, into: base)
         }
+        return base
+    }
 
-        if hasLocal, let localData = try? Data(contentsOf: localURL), !localData.isEmpty,
-           let localDoc = try? JSONDecoder().decode(RunLocalOverrideDocument.self, from: localData) {
-            configs = Self.mergeLocalOverrides(localDoc, into: configs)
+    private static func decodeConfigurations(from url: URL) -> [RunConfiguration]? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            return nil
         }
-
-        return configs
+        if let doc = try? JSONDecoder().decode(RunConfigFileDocument.self, from: data) {
+            return doc.configurations
+        }
+        if let array = try? JSONDecoder().decode([RunConfiguration].self, from: data) {
+            return array
+        }
+        return nil
     }
 
     public static func mergeLocalOverrides(
@@ -189,10 +305,12 @@ public struct RunConfigurationStore: Sendable {
         return result
     }
 
-    /// Writes shared project configurations to `<repoPath>/.gitwish/run-configs.json`.
+    /// Writes shared project configurations to `<primaryWorktree>/.gitwish/run-configs.json`
+    /// (or `<repoPath>/.gitwish/run-configs.json` for standard/bare repos).
     /// Creates `.gitwish/` strictly on this explicit save call.
     public func saveProjectConfigurations(_ configs: [RunConfiguration], for repoPath: String) {
-        let sharedURL = Self.projectConfigURL(for: repoPath)
+        guard !Self.isRemoteRepoKey(repoPath) else { return }
+        let sharedURL = Self.sharedProjectConfigURL(for: repoPath)
         let dir = sharedURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -206,7 +324,7 @@ public struct RunConfigurationStore: Sendable {
     }
 
     /// Writes machine-local overrides to `<repoPath>/.gitwish/run-configs.local.json`
-    /// and automatically registers it in `<repo>/.git/info/exclude` without touching `.gitignore`.
+    /// and automatically registers it in `<commonGitDir>/info/exclude` without touching `.gitignore`.
     public func saveLocalOverrideDocument(_ doc: RunLocalOverrideDocument, for repoPath: String) {
         let localURL = Self.localOverrideURL(for: repoPath)
         let dir = localURL.deletingLastPathComponent()
@@ -220,14 +338,15 @@ public struct RunConfigurationStore: Sendable {
         ensureExcludedInGitInfo(repoPath: repoPath, entry: Self.localOverrideExcludeEntry)
     }
 
-    /// Ensures `entry` is listed in `<gitDir>/info/exclude` (supports standard `.git` dir and worktree `.git` file).
+    /// Ensures `entry` is listed in `<commonGitDir>/info/exclude`.
+    /// Git only reads `info/exclude` from the common git directory for linked worktrees.
     public func ensureExcludedInGitInfo(repoPath: String, entry: String) {
         let fm = FileManager.default
-        guard let gitDirURL = Self.resolveGitDirectory(for: repoPath, fileManager: fm) else {
+        guard let commonGitDirURL = GitProjectIdentity.resolveLocal(repoPath: repoPath, fileManager: fm).commonGitDirURL else {
             return
         }
 
-        let infoDir = gitDirURL.appendingPathComponent("info", isDirectory: true)
+        let infoDir = commonGitDirURL.appendingPathComponent("info", isDirectory: true)
         let excludeURL = infoDir.appendingPathComponent("exclude")
 
         let existingContent = (try? String(contentsOf: excludeURL, encoding: .utf8)) ?? ""
@@ -244,33 +363,5 @@ public struct RunConfigurationStore: Sendable {
         }
         updated.append("\(entry)\n")
         try? updated.write(to: excludeURL, atomically: true, encoding: .utf8)
-    }
-
-    private static func resolveGitDirectory(for repoPath: String, fileManager: FileManager) -> URL? {
-        let dotGitURL = URL(fileURLWithPath: repoPath, isDirectory: true).appendingPathComponent(".git")
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: dotGitURL.path, isDirectory: &isDir) else {
-            return nil
-        }
-        if isDir.boolValue {
-            return dotGitURL
-        }
-        // Worktree / submodule `.git` file containing `gitdir: <path>`
-        guard let content = try? String(contentsOf: dotGitURL, encoding: .utf8) else {
-            return nil
-        }
-        let firstLine = content
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { $0.hasPrefix("gitdir:") }
-        guard let firstLine else { return nil }
-        let rawPath = String(firstLine.dropFirst("gitdir:".count)).trimmingCharacters(in: .whitespaces)
-        guard !rawPath.isEmpty else { return nil }
-        if rawPath.hasPrefix("/") {
-            return URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
-        }
-        return URL(fileURLWithPath: repoPath, isDirectory: true)
-            .appendingPathComponent(rawPath, isDirectory: true)
-            .standardizedFileURL
     }
 }

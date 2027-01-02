@@ -320,8 +320,8 @@ final class AppCoordinator {
         state.onSharedPreferencesDidChange = { [weak self] source in
             self?.broadcastSharedPreferences(from: source)
         }
-        state.onRunConfigurationsDidChange = { [weak self] source, repoPath in
-            self?.broadcastRunConfigurations(from: source, repoPath: repoPath)
+        state.onRunConfigurationsDidChange = { [weak self] source, projectKey, updatedWorktreeID in
+            self?.broadcastRunConfigurations(from: source, projectKey: projectKey, updatedWorktreeID: updatedWorktreeID)
         }
     }
 
@@ -349,15 +349,20 @@ final class AppCoordinator {
         }
     }
 
-    private func broadcastRunConfigurations(from source: AppState, repoPath: String) {
+    private func broadcastRunConfigurations(
+        from source: AppState,
+        projectKey: String,
+        updatedWorktreeID: String?
+    ) {
         guard !isSyncingSharedState else { return }
         isSyncingSharedState = true
         defer { isSyncingSharedState = false }
 
-        let configs = source.runConfigurationsByRepo[repoPath] ?? []
-        let selectedID = source.selectedRunConfigIDByRepo[repoPath]
         for sibling in windows where sibling.windowID != source.windowID {
-            sibling.syncRunConfigurations(configs: configs, selectedID: selectedID, for: repoPath)
+            sibling.reloadRunConfigurations(
+                forProjectKey: projectKey,
+                updatedWorktreeID: updatedWorktreeID
+            )
         }
     }
 

@@ -13,9 +13,12 @@ final class FileWatcherService {
     }
 
     nonisolated(unsafe) private var stream: FSEventStreamRef?
+    nonisolated(unsafe) private var configStream: FSEventStreamRef?
     private var watchedPath: String?
+    private var watchedConfigDir: String?
     private var resolvedWatchedPath: String?
     nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
+    nonisolated(unsafe) private var configDebounceTask: Task<Void, Never>?
     nonisolated(unsafe) private var remotePollTask: Task<Void, Never>?
     private var pendingGitMetaChange = false
     private var pendingChangedPaths = Set<String>()
@@ -23,22 +26,27 @@ final class FileWatcherService {
     private var onChange: ((ChangeScope) -> Void)?
     private var onPathsChanged: (([String]) -> Void)?
     private var onPathsBatchChanged: (([String], Bool) -> Void)?
+    private var onRunConfigFileChanged: (() -> Void)?
     private let queue = DispatchQueue(label: "dev.wishworks.gitwish.fsevents", qos: .utility)
 
     func watch(
         path: String,
+        extraRunConfigWatchDir: String? = nil,
         onChange: @escaping (ChangeScope) -> Void,
         onPathsChanged: (([String]) -> Void)? = nil,
-        onPathsBatchChanged: (([String], Bool) -> Void)? = nil
+        onPathsBatchChanged: (([String], Bool) -> Void)? = nil,
+        onRunConfigFileChanged: (() -> Void)? = nil
     ) {
-        if watchedPath == path && stream != nil {
+        if watchedPath == path && stream != nil && watchedConfigDir == extraRunConfigWatchDir {
             self.onChange = onChange
             self.onPathsChanged = onPathsChanged
             self.onPathsBatchChanged = onPathsBatchChanged
+            self.onRunConfigFileChanged = onRunConfigFileChanged
             return
         }
         stop()
         self.watchedPath = path
+        self.watchedConfigDir = extraRunConfigWatchDir
         self.resolvedWatchedPath = URL(fileURLWithPath: path)
             .resolvingSymlinksInPath()
             .standardizedFileURL
@@ -46,6 +54,7 @@ final class FileWatcherService {
         self.onChange = onChange
         self.onPathsChanged = onPathsChanged
         self.onPathsBatchChanged = onPathsBatchChanged
+        self.onRunConfigFileChanged = onRunConfigFileChanged
 
         let pathsToWatch = [path] as CFArray
         var context = FSEventStreamContext(
@@ -69,6 +78,7 @@ final class FileWatcherService {
             var relevant = false
             var gitMetaChanged = false
             var didOverflow = false
+            var runConfigChanged = false
             var changedAbsPaths: [String] = []
 
             let overflowMask = FSEventStreamEventFlags(
@@ -102,6 +112,11 @@ final class FileWatcherService {
                 } else if pathStr.hasSuffix("/.git") {
                     continue
                 } else {
+                    if pathStr.hasSuffix("/.gitwish/run-configs.json") ||
+                        pathStr.hasSuffix("/.gitwish/run-configs.local.json") {
+                        runConfigChanged = true
+                        continue
+                    }
                     // Ignore common build artifacts / caches that churn frequently
                     if pathStr.contains("/.build/") ||
                         pathStr.contains("/node_modules/") ||
@@ -118,6 +133,11 @@ final class FileWatcherService {
                 }
             }
 
+            if runConfigChanged {
+                Task { @MainActor [weak watcher] in
+                    watcher?.scheduleRunConfigDebounce()
+                }
+            }
             guard relevant else { return }
             let isMeta = gitMetaChanged
             let overflowed = didOverflow
@@ -146,6 +166,50 @@ final class FileWatcherService {
         FSEventStreamSetDispatchQueue(createdStream, queue)
         FSEventStreamStart(createdStream)
         self.stream = createdStream
+
+        // Optional lightweight watcher for a linked worktree's primary repo `.gitwish/` directory.
+        if let extraDir = extraRunConfigWatchDir,
+           FileManager.default.fileExists(atPath: extraDir) {
+            let configPaths = [extraDir] as CFArray
+            var configContext = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passUnretained(self).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil
+            )
+            let configCallback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, _, _ in
+                guard let info = clientCallBackInfo else { return }
+                let watcher = Unmanaged<FileWatcherService>.fromOpaque(info).takeUnretainedValue()
+                let cfArray = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
+                var matched = false
+                for i in 0..<numEvents {
+                    guard let rawPtr = CFArrayGetValueAtIndex(cfArray, i) else { continue }
+                    let pathStr = Unmanaged<CFString>.fromOpaque(rawPtr).takeUnretainedValue() as String
+                    if pathStr.hasSuffix("/run-configs.json") || pathStr.hasSuffix("/run-configs.local.json") {
+                        matched = true
+                        break
+                    }
+                }
+                guard matched else { return }
+                Task { @MainActor [weak watcher] in
+                    watcher?.scheduleRunConfigDebounce()
+                }
+            }
+            if let createdConfigStream = FSEventStreamCreate(
+                kCFAllocatorDefault,
+                configCallback,
+                &configContext,
+                configPaths,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                0.25,
+                flags
+            ) {
+                FSEventStreamSetDispatchQueue(createdConfigStream, queue)
+                FSEventStreamStart(createdConfigStream)
+                self.configStream = createdConfigStream
+            }
+        }
     }
 
     /// Lightweight foreground-only polling for SSH remote repositories where FSEvents is unavailable.
@@ -178,22 +242,41 @@ final class FileWatcherService {
     func stop() {
         debounceTask?.cancel()
         debounceTask = nil
+        configDebounceTask?.cancel()
+        configDebounceTask = nil
         remotePollTask?.cancel()
         remotePollTask = nil
         pendingGitMetaChange = false
         pendingChangedPaths.removeAll()
         pendingDidOverflowPaths = false
         watchedPath = nil
+        watchedConfigDir = nil
         resolvedWatchedPath = nil
         onChange = nil
         onPathsChanged = nil
         onPathsBatchChanged = nil
+        onRunConfigFileChanged = nil
 
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
             self.stream = nil
+        }
+        if let configStream {
+            FSEventStreamStop(configStream)
+            FSEventStreamInvalidate(configStream)
+            FSEventStreamRelease(configStream)
+            self.configStream = nil
+        }
+    }
+
+    private func scheduleRunConfigDebounce() {
+        configDebounceTask?.cancel()
+        configDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self else { return }
+            self.onRunConfigFileChanged?()
         }
     }
 
@@ -254,11 +337,17 @@ final class FileWatcherService {
 
     deinit {
         debounceTask?.cancel()
+        configDebounceTask?.cancel()
         remotePollTask?.cancel()
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
+        }
+        if let configStream {
+            FSEventStreamStop(configStream)
+            FSEventStreamInvalidate(configStream)
+            FSEventStreamRelease(configStream)
         }
     }
 }

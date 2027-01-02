@@ -107,7 +107,7 @@ final class AppState {
     var onDetachedFileSaved: ((AppState, String) -> Void)?
     var onRepoListDidChange: ((AppState) -> Void)?
     var onSharedPreferencesDidChange: ((AppState) -> Void)?
-    var onRunConfigurationsDidChange: ((AppState, String) -> Void)?
+    var onRunConfigurationsDidChange: ((AppState, String, String?) -> Void)?
 
     private let git = GitRunner()
     private let sshTransport = SSHTransport()
@@ -184,12 +184,36 @@ final class AppState {
     let searchState = WorkspaceSearchState()
     let inFileFindState = InFileFindState()
 
-    // Run Configurations (per repository)
+    private struct RunConfigDiskSignature: Equatable {
+        var sharedExists: Bool
+        var sharedMtime: Date?
+        var sharedSize: Int64
+        var localExists: Bool
+        var localMtime: Date?
+        var localSize: Int64
+
+        static let empty = RunConfigDiskSignature(
+            sharedExists: false,
+            sharedMtime: nil,
+            sharedSize: 0,
+            localExists: false,
+            localMtime: nil,
+            localSize: 0
+        )
+
+        func sharedDiffers(from other: RunConfigDiskSignature) -> Bool {
+            sharedExists != other.sharedExists || sharedMtime != other.sharedMtime || sharedSize != other.sharedSize
+        }
+    }
+
+    // Run Configurations (per repository / worktree, shared layer via projectKey)
     var runConfigurationsByRepo: [String: [RunConfiguration]] = [:]
     var selectedRunConfigIDByRepo: [String: UUID] = [:]
     var showRunConfigEditorSheet: Bool = false
     var pendingTriggeredRunConfig: RunConfiguration? = nil
     private var lastAutoTriggerAtByConfigID: [UUID: Date] = [:]
+    private var projectKeyCacheByRepoID: [String: String] = [:]
+    private var lastLoadedRunConfigSignatureByRepoID: [String: RunConfigDiskSignature] = [:]
 
     var activeTerminalRepoKey: String { activeRepo?.id ?? "__home__" }
     var activeTerminalWorkingDirectory: String { activeRepo?.path ?? NSHomeDirectory() }
@@ -199,12 +223,58 @@ final class AppState {
 
     // Active repo working state (cleared on repo switch to keep memory minimal)
     var workingChanges: [FileChange] = []
-    /// Per-repository GitWish-local paths placed in「不进行版本管理的文件」(never modifies .gitignore / .git/info/exclude).
+    /// Per-project (`projectKey`) GitWish-local paths placed in「不进行版本管理的文件」(never modifies .gitignore / .git/info/exclude).
+    /// Shared across all worktrees of the same Git repository.
     var excludedVersionPathsByRepoID: [String: Set<String>] = [:]
 
+    func projectKey(for repo: RepoItem) -> String {
+        if let cached = projectKeyCacheByRepoID[repo.id] {
+            return cached
+        }
+        let resolved = GitProjectIdentity.projectKey(
+            forRepoID: repo.id,
+            parentRepoPath: repo.parentRepoPath,
+            isRemote: repo.isRemote
+        )
+        projectKeyCacheByRepoID[repo.id] = resolved
+        return resolved
+    }
+
+    func projectKey(forRepoID repoID: String) -> String {
+        if let repo = repos.first(where: { $0.id == repoID }) {
+            return projectKey(for: repo)
+        }
+        if let cached = projectKeyCacheByRepoID[repoID] {
+            return cached
+        }
+        let resolved = GitProjectIdentity.projectKey(
+            forRepoID: repoID,
+            parentRepoPath: nil,
+            isRemote: repoID.hasPrefix("ssh://")
+        )
+        projectKeyCacheByRepoID[repoID] = resolved
+        return resolved
+    }
+
+    func primaryWorktreePath(for repo: RepoItem) -> String? {
+        guard !repo.isRemote, repo.isGitRepo else { return nil }
+        return GitProjectIdentity.resolveLocal(repoPath: repo.path).primaryWorktreePath
+    }
+
+    var isActiveRepoLinkedWorktree: Bool {
+        guard let repo = activeRepo else { return false }
+        if repo.isWorktree { return true }
+        guard !repo.isRemote, repo.isGitRepo else { return false }
+        return GitProjectIdentity.resolveLocal(repoPath: repo.path).isLinkedWorktree
+    }
+
+    func excludedVersionPaths(for repo: RepoItem) -> Set<String> {
+        excludedVersionPathsByRepoID[projectKey(for: repo)] ?? []
+    }
+
     var excludedVersionPaths: Set<String> {
-        guard let activeRepoID else { return [] }
-        return excludedVersionPathsByRepoID[activeRepoID] ?? []
+        guard let repo = activeRepo else { return [] }
+        return excludedVersionPaths(for: repo)
     }
 
     var committableWorkingChanges: [FileChange] {
@@ -472,7 +542,25 @@ final class AppState {
         self.isAgentSessionSidebarCollapsed = repoDefaults.bool(forKey: agentSessionSidebarCollapsedDefaultsKey)
         if let data = repoDefaults.data(forKey: excludedVersionPathsDefaultsKey),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
-            self.excludedVersionPathsByRepoID = decoded.mapValues { Set($0) }
+            var migrated: [String: Set<String>] = [:]
+            var didMigrateKeys = false
+            for (rawKey, paths) in decoded {
+                let pKey = GitProjectIdentity.projectKey(
+                    forRepoID: rawKey,
+                    isRemote: rawKey.hasPrefix("ssh://")
+                )
+                if pKey != rawKey {
+                    didMigrateKeys = true
+                }
+                migrated[pKey, default: []].formUnion(paths)
+            }
+            self.excludedVersionPathsByRepoID = migrated
+            if didMigrateKeys {
+                let encodedDict = migrated.mapValues { $0.sorted() }
+                if let migratedData = try? JSONEncoder().encode(encodedDict) {
+                    repoDefaults.set(migratedData, forKey: excludedVersionPathsDefaultsKey)
+                }
+            }
         }
         let bridge = self.agentBridge
         let socketBox = self.ipcSocketPathBox
@@ -658,6 +746,8 @@ final class AppState {
             commitDraftsByRepoID.removeValue(forKey: removedID)
             runConfigurationsByRepo.removeValue(forKey: removedID)
             selectedRunConfigIDByRepo.removeValue(forKey: removedID)
+            projectKeyCacheByRepoID.removeValue(forKey: removedID)
+            lastLoadedRunConfigSignatureByRepoID.removeValue(forKey: removedID)
         }
 
         repos = merged
@@ -706,7 +796,23 @@ final class AppState {
             terminalManager.updateFontSize(source.editorFontSize)
         }
         if excludedVersionPathsByRepoID != source.excludedVersionPathsByRepoID {
-            excludedVersionPathsByRepoID = source.excludedVersionPathsByRepoID
+            let oldMap = excludedVersionPathsByRepoID
+            let newMap = source.excludedVersionPathsByRepoID
+            excludedVersionPathsByRepoID = newMap
+            if let repo = activeRepo {
+                let pKey = projectKey(for: repo)
+                if oldMap[pKey] != newMap[pKey] {
+                    let excluded = newMap[pKey] ?? []
+                    for idx in workingChanges.indices {
+                        if workingChanges[idx].status == .untracked && excluded.contains(workingChanges[idx].path) {
+                            workingChanges[idx].isChecked = false
+                        }
+                    }
+                    if let repoIdx = repos.firstIndex(where: { $0.id == repo.id }) {
+                        repos[repoIdx].dirtyCount = workingChanges.filter { !isPureUnversioned($0, excluded: excluded) }.count
+                    }
+                }
+            }
         }
     }
 
@@ -1856,9 +1962,56 @@ final class AppState {
         terminalManager.hasRunningRunConfiguration(for: repoID)
     }
 
+    func sharedRunConfigurationsForEditor(for repo: RepoItem) -> [RunConfiguration] {
+        if !repo.isRemote {
+            if let shared = runConfigStore.loadSharedProjectConfigurations(for: repo.path) {
+                return shared
+            }
+            if let saved = runConfigStore.state(for: repo.id, projectKey: projectKey(for: repo)) {
+                return saved.configurations.filter { !$0.isLocalOnly }
+            }
+        }
+        return (runConfigurationsByRepo[repo.id] ?? []).filter { !$0.isLocalOnly }
+    }
+
+    func localRunOverrideDocumentForEditor(for repo: RepoItem) -> RunLocalOverrideDocument {
+        guard !repo.isRemote else { return RunLocalOverrideDocument() }
+        return runConfigStore.loadLocalOverrideDocument(for: repo.path) ?? RunLocalOverrideDocument()
+    }
+
+    private func runConfigDiskSignature(for repoPath: String) -> RunConfigDiskSignature {
+        guard !RunConfigurationStore.isRemoteRepoKey(repoPath) else { return .empty }
+        let fm = FileManager.default
+        let sharedURL = RunConfigurationStore.sharedProjectConfigURL(for: repoPath, fileManager: fm)
+        let localURL = RunConfigurationStore.localOverrideURL(for: repoPath)
+
+        func fileMeta(_ url: URL) -> (exists: Bool, mtime: Date?, size: Int64) {
+            guard fm.fileExists(atPath: url.path) else { return (false, nil, 0) }
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let mtime = attrs?[.modificationDate] as? Date
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            return (true, mtime, size)
+        }
+
+        let shared = fileMeta(sharedURL)
+        let local = fileMeta(localURL)
+        return RunConfigDiskSignature(
+            sharedExists: shared.exists,
+            sharedMtime: shared.mtime,
+            sharedSize: shared.size,
+            localExists: local.exists,
+            localMtime: local.mtime,
+            localSize: local.size
+        )
+    }
+
     func ensureRunConfigurationsLoaded(for repoPath: String) {
-        guard runConfigurationsByRepo[repoPath] == nil else { return }
-        if let saved = runConfigStore.state(for: repoPath) {
+        if runConfigurationsByRepo[repoPath] != nil {
+            reloadRunConfigurationsIfDiskChanged(for: repoPath)
+            return
+        }
+        let pKey = projectKey(forRepoID: repoPath)
+        if let saved = runConfigStore.state(for: repoPath, projectKey: pKey) {
             runConfigurationsByRepo[repoPath] = saved.configurations
             if let selectedID = saved.selectedConfigurationID,
                saved.configurations.contains(where: { $0.id == selectedID }) {
@@ -1866,12 +2019,71 @@ final class AppState {
             } else {
                 selectedRunConfigIDByRepo[repoPath] = saved.configurations.first?.id
             }
+            lastLoadedRunConfigSignatureByRepoID[repoPath] = runConfigDiskSignature(for: repoPath)
             return
         }
 
-        let detected = ProjectCommandDetector.detect(in: repoPath)
+        let detected = RunConfigurationStore.isRemoteRepoKey(repoPath)
+            ? []
+            : ProjectCommandDetector.detect(in: repoPath)
         runConfigurationsByRepo[repoPath] = detected
         selectedRunConfigIDByRepo[repoPath] = detected.first?.id
+        lastLoadedRunConfigSignatureByRepoID[repoPath] = runConfigDiskSignature(for: repoPath)
+    }
+
+    func reloadRunConfigurations(forProjectKey projectKey: String, updatedWorktreeID: String? = nil) {
+        let targetRepoIDs: [String]
+        if let wtID = updatedWorktreeID {
+            if runConfigurationsByRepo[wtID] != nil || activeRepoID == wtID {
+                targetRepoIDs = [wtID]
+            } else {
+                targetRepoIDs = []
+            }
+        } else {
+            var set = Set<String>()
+            for repo in repos where self.projectKey(for: repo) == projectKey {
+                if runConfigurationsByRepo[repo.id] != nil || repo.id == activeRepoID {
+                    set.insert(repo.id)
+                }
+            }
+            for cachedKey in runConfigurationsByRepo.keys where self.projectKey(forRepoID: cachedKey) == projectKey {
+                set.insert(cachedKey)
+            }
+            targetRepoIDs = Array(set)
+        }
+
+        for repoID in targetRepoIDs {
+            guard let saved = runConfigStore.state(for: repoID, projectKey: projectKey) else {
+                lastLoadedRunConfigSignatureByRepoID[repoID] = runConfigDiskSignature(for: repoID)
+                continue
+            }
+            runConfigurationsByRepo[repoID] = saved.configurations
+            if let existingSelected = selectedRunConfigIDByRepo[repoID],
+               saved.configurations.contains(where: { $0.id == existingSelected }) {
+                // Keep this worktree's active selection intact when shared configs update.
+            } else if let savedSelected = saved.selectedConfigurationID,
+                      saved.configurations.contains(where: { $0.id == savedSelected }) {
+                selectedRunConfigIDByRepo[repoID] = savedSelected
+            } else {
+                selectedRunConfigIDByRepo[repoID] = saved.configurations.first?.id
+            }
+            lastLoadedRunConfigSignatureByRepoID[repoID] = runConfigDiskSignature(for: repoID)
+        }
+    }
+
+    func reloadRunConfigurationsIfDiskChanged(for repoID: String, broadcastIfSharedChanged: Bool = false) {
+        guard !RunConfigurationStore.isRemoteRepoKey(repoID) else { return }
+        let currentSig = runConfigDiskSignature(for: repoID)
+        let previousSig = lastLoadedRunConfigSignatureByRepoID[repoID]
+        guard currentSig != previousSig else { return }
+
+        let sharedChanged = previousSig.map { currentSig.sharedDiffers(from: $0) } ?? currentSig.sharedExists
+        let pKey = projectKey(forRepoID: repoID)
+        let updatedWorktreeID: String? = sharedChanged ? nil : repoID
+        reloadRunConfigurations(forProjectKey: pKey, updatedWorktreeID: updatedWorktreeID)
+        if broadcastIfSharedChanged {
+            onRunConfigurationsDidChange?(self, pKey, updatedWorktreeID)
+        }
     }
 
     func selectRunConfiguration(id: UUID) {
@@ -1889,11 +2101,10 @@ final class AppState {
         } else {
             resolvedSelectedID = configs.first?.id
         }
-        runConfigurationsByRepo[repoPath] = configs
-        selectedRunConfigIDByRepo[repoPath] = resolvedSelectedID
+        let pKey = projectKey(forRepoID: repoPath)
 
         var isDir: ObjCBool = false
-        let isLocalDir = !repoPath.hasPrefix("ssh://")
+        let isLocalDir = !RunConfigurationStore.isRemoteRepoKey(repoPath)
             && FileManager.default.fileExists(atPath: repoPath, isDirectory: &isDir)
             && isDir.boolValue
         if isLocalDir {
@@ -1902,10 +2113,59 @@ final class AppState {
         } else {
             runConfigStore.saveState(
                 RepoRunConfigurationState(configurations: configs, selectedConfigurationID: resolvedSelectedID),
-                for: repoPath
+                for: repoPath,
+                projectKey: pKey
             )
         }
-        onRunConfigurationsDidChange?(self, repoPath)
+
+        // Preserve user's explicit selection on the edited repo while siblings keep their own.
+        runConfigurationsByRepo[repoPath] = configs
+        selectedRunConfigIDByRepo[repoPath] = resolvedSelectedID
+        reloadRunConfigurations(forProjectKey: pKey, updatedWorktreeID: nil)
+        onRunConfigurationsDidChange?(self, pKey, nil)
+    }
+
+    func saveRunConfigurationsWithLocalOverrides(
+        sharedConfigs: [RunConfiguration],
+        localOverrideDoc: RunLocalOverrideDocument?,
+        selectedID: UUID?,
+        for repoID: String
+    ) {
+        let pKey = projectKey(forRepoID: repoID)
+        let resolvedSelectedID: UUID?
+        if let selectedID, sharedConfigs.contains(where: { $0.id == selectedID }) {
+            resolvedSelectedID = selectedID
+        } else if let selectedID, localOverrideDoc?.extraConfigurations.contains(where: { $0.id == selectedID }) == true {
+            resolvedSelectedID = selectedID
+        } else {
+            resolvedSelectedID = sharedConfigs.first?.id ?? localOverrideDoc?.extraConfigurations.first?.id
+        }
+
+        var isDir: ObjCBool = false
+        let isLocalDir = !RunConfigurationStore.isRemoteRepoKey(repoID)
+            && FileManager.default.fileExists(atPath: repoID, isDirectory: &isDir)
+            && isDir.boolValue
+        if isLocalDir {
+            runConfigStore.saveProjectConfigurations(sharedConfigs, for: repoID)
+            if let localOverrideDoc,
+               (!localOverrideDoc.overrides.isEmpty || !localOverrideDoc.extraConfigurations.isEmpty) {
+                runConfigStore.saveLocalOverrideDocument(localOverrideDoc, for: repoID)
+            } else {
+                runConfigStore.removeLocalOverrideDocument(for: repoID)
+            }
+            runConfigStore.saveSelectedConfigurationID(resolvedSelectedID, for: repoID)
+        } else {
+            runConfigStore.saveState(
+                RepoRunConfigurationState(configurations: sharedConfigs, selectedConfigurationID: resolvedSelectedID),
+                for: repoID,
+                projectKey: pKey
+            )
+        }
+
+        runConfigurationsByRepo[repoID] = sharedConfigs
+        selectedRunConfigIDByRepo[repoID] = resolvedSelectedID
+        reloadRunConfigurations(forProjectKey: pKey, updatedWorktreeID: nil)
+        onRunConfigurationsDidChange?(self, pKey, nil)
     }
 
     func redetectRunConfigurationsForActiveRepo() {
@@ -2297,12 +2557,18 @@ final class AppState {
     }
 
     private func persistRepoPaths() {
-        let primaryRepos = repos.filter { !$0.isWorktree }
-        let localPrimaryRepos = primaryRepos.filter { !$0.isRemote }
-        let primaryPaths = localPrimaryRepos.map(\.path)
+        let primaryIDs = Set(repos.filter { !$0.isWorktree }.map(\.id))
+        let persistedRepos = repos.filter { repo in
+            if !repo.isWorktree { return true }
+            // Preserve orphan worktrees whose primary repo is not in `repos`.
+            guard let parent = repo.parentRepoPath else { return true }
+            return !primaryIDs.contains(parent)
+        }
+        let localPersistedRepos = persistedRepos.filter { !$0.isRemote }
+        let primaryPaths = localPersistedRepos.map(\.path)
         repoDefaults.set(primaryPaths, forKey: repoDefaultsKey)
 
-        let sshRecords: [SavedSSHRepoRecord] = primaryRepos.compactMap { repo in
+        let sshRecords: [SavedSSHRepoRecord] = persistedRepos.compactMap { repo in
             guard case let .ssh(host, remotePath) = repo.location else { return nil }
             return SavedSSHRepoRecord(host: host, remotePath: remotePath, workspaceRootPath: repo.workspaceRootPath)
         }
@@ -2313,7 +2579,7 @@ final class AppState {
         }
 
         var workspaceMap: [String: String] = [:]
-        for repo in localPrimaryRepos {
+        for repo in localPersistedRepos {
             if let workspaceRoot = repo.workspaceRootPath, !workspaceRoot.isEmpty {
                 workspaceMap[repo.path] = workspaceRoot
             }
@@ -2516,35 +2782,46 @@ final class AppState {
             let changes = await statusTask ?? []
             let ab = await aheadBehindTask
 
+            let identity = GitProjectIdentity.resolveLocal(repoPath: rootPath)
+            let matchedPrimary = identity.isLinkedWorktree
+                ? identity.primaryWorktreePath.flatMap { primaryPath in
+                    repos.first(where: { !$0.isRemote && !$0.isWorktree && normalizedRepoPath($0.path) == primaryPath })
+                }
+                : nil
+
             let item = RepoItem(
-                name: URL(fileURLWithPath: rootPath).lastPathComponent,
+                name: matchedPrimary.map { "\($0.name) [\(branch)]" } ?? URL(fileURLWithPath: rootPath).lastPathComponent,
                 path: rootPath,
                 branch: branch,
                 dirtyCount: changes.count,
-                worktrees: worktrees,
-                isWorktree: false,
-                parentRepoPath: nil,
+                worktrees: matchedPrimary == nil ? worktrees : [],
+                isWorktree: matchedPrimary != nil,
+                parentRepoPath: matchedPrimary?.id,
                 isGitRepo: true,
                 aheadBehind: ab,
-                workspaceRootPath: normalizedWorkspaceRoot
+                workspaceRootPath: normalizedWorkspaceRoot ?? matchedPrimary?.workspaceRootPath
             )
             repos.append(item)
+            projectKeyCacheByRepoID[item.id] = identity.projectKey
 
-            // Automatically attach secondary worktrees underneath for quick Vibe Coding switching
-            for wt in worktrees where !wt.isMain && !repos.contains(where: { $0.path == wt.path }) {
-                let wtChanges = (try? await git.status(at: wt.path)) ?? []
-                let wtItem = RepoItem(
-                    name: "\(item.name) [\(wt.branch)]",
-                    path: wt.path,
-                    branch: wt.branch,
-                    dirtyCount: wtChanges.count,
-                    worktrees: [],
-                    isWorktree: true,
-                    parentRepoPath: rootPath,
-                    isGitRepo: true,
-                    workspaceRootPath: normalizedWorkspaceRoot
-                )
-                repos.append(wtItem)
+            // Automatically attach secondary worktrees underneath when adding a primary checkout
+            if matchedPrimary == nil {
+                for wt in worktrees where !wt.isMain && !repos.contains(where: { $0.path == wt.path }) {
+                    let wtChanges = (try? await git.status(at: wt.path)) ?? []
+                    let wtItem = RepoItem(
+                        name: "\(item.name) [\(wt.branch)]",
+                        path: wt.path,
+                        branch: wt.branch,
+                        dirtyCount: wtChanges.count,
+                        worktrees: [],
+                        isWorktree: true,
+                        parentRepoPath: rootPath,
+                        isGitRepo: true,
+                        workspaceRootPath: normalizedWorkspaceRoot
+                    )
+                    repos.append(wtItem)
+                    projectKeyCacheByRepoID[wtItem.id] = identity.projectKey
+                }
             }
 
             if persist {
@@ -2736,16 +3013,25 @@ final class AppState {
     }
 
     func removeRepo(id: String) async {
-        let removedIDs = repos.filter { $0.id == id || $0.parentRepoPath == id }.map(\.id)
+        let removedRepos = repos.filter { $0.id == id || $0.parentRepoPath == id }
+        let removedIDs = removedRepos.map(\.id)
+        let removedSet = Set(removedIDs)
+        let removedProjectKeys = Set(removedRepos.map { projectKey(for: $0) })
+
         for removedID in removedIDs {
             terminalManager.closeAllTabs(for: removedID)
             commitDraftsByRepoID.removeValue(forKey: removedID)
             runConfigurationsByRepo.removeValue(forKey: removedID)
             selectedRunConfigIDByRepo.removeValue(forKey: removedID)
-            excludedVersionPathsByRepoID.removeValue(forKey: removedID)
+            projectKeyCacheByRepoID.removeValue(forKey: removedID)
+            lastLoadedRunConfigSignatureByRepoID.removeValue(forKey: removedID)
+        }
+        repos.removeAll { removedSet.contains($0.id) }
+        let remainingProjectKeys = Set(repos.map { projectKey(for: $0) })
+        for pKey in removedProjectKeys where !remainingProjectKeys.contains(pKey) {
+            excludedVersionPathsByRepoID.removeValue(forKey: pKey)
         }
         persistExcludedVersionPaths()
-        repos.removeAll { $0.id == id || $0.parentRepoPath == id }
         persistRepoPaths()
         if let currentActiveID = activeRepoID, removedIDs.contains(currentActiveID) {
             fileWatcher.stop()
@@ -2761,21 +3047,27 @@ final class AppState {
 
     func removeWorkspaceGroup(rootPath: String) async {
         let normalizedRoot = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath().standardizedFileURL.path
-        let removedIDs = repos
+        let removedRepos = repos
             .filter { $0.workspaceRootPath == normalizedRoot || $0.workspaceRootPath == rootPath }
-            .map(\.id)
+        let removedIDs = removedRepos.map(\.id)
         guard !removedIDs.isEmpty else { return }
 
         let removedSet = Set(removedIDs)
+        let removedProjectKeys = Set(removedRepos.map { projectKey(for: $0) })
         for removedID in removedIDs {
             terminalManager.closeAllTabs(for: removedID)
             commitDraftsByRepoID.removeValue(forKey: removedID)
             runConfigurationsByRepo.removeValue(forKey: removedID)
             selectedRunConfigIDByRepo.removeValue(forKey: removedID)
-            excludedVersionPathsByRepoID.removeValue(forKey: removedID)
+            projectKeyCacheByRepoID.removeValue(forKey: removedID)
+            lastLoadedRunConfigSignatureByRepoID.removeValue(forKey: removedID)
+        }
+        repos.removeAll { removedSet.contains($0.id) }
+        let remainingProjectKeys = Set(repos.map { projectKey(for: $0) })
+        for pKey in removedProjectKeys where !remainingProjectKeys.contains(pKey) {
+            excludedVersionPathsByRepoID.removeValue(forKey: pKey)
         }
         persistExcludedVersionPaths()
-        repos.removeAll { removedSet.contains($0.id) }
         persistRepoPaths()
 
         if let currentActiveID = activeRepoID, removedSet.contains(currentActiveID) {
@@ -2840,8 +3132,17 @@ final class AppState {
             }
             return
         }
+        let extraConfigWatchDir: String? = {
+            guard let primary = primaryWorktreePath(for: repo),
+                  normalizedRepoPath(primary) != normalizedRepoPath(repo.path) else {
+                return nil
+            }
+            let dir = (primary as NSString).appendingPathComponent(RunConfigurationStore.projectDirectoryName)
+            return FileManager.default.fileExists(atPath: dir) ? dir : nil
+        }()
         fileWatcher.watch(
             path: repo.path,
+            extraRunConfigWatchDir: extraConfigWatchDir,
             onChange: { [weak self] scope in
                 guard let self, self.activeRepoID == repoID, !self.isLoading else { return }
                 if self.isDetachedEditorWindow {
@@ -2869,6 +3170,10 @@ final class AppState {
                         repoID: repoID
                     )
                 }
+            },
+            onRunConfigFileChanged: { [weak self] in
+                guard let self, self.activeRepoID == repoID else { return }
+                self.reloadRunConfigurationsIfDiskChanged(for: repoID, broadcastIfSharedChanged: true)
             }
         )
     }
@@ -2977,6 +3282,9 @@ final class AppState {
         let now = Date()
         guard now.timeIntervalSince(lastAutoRefreshTime) >= 0.5 else { return }
         lastAutoRefreshTime = now
+        if !repo.isRemote {
+            reloadRunConfigurationsIfDiskChanged(for: repo.id, broadcastIfSharedChanged: true)
+        }
         if !repo.isGitRepo {
             fileTreeRevision += 1
             return
@@ -3009,7 +3317,7 @@ final class AppState {
             async let abTask = runner.aheadBehind(at: repoPath)
             async let unpushedTask = runner.unpushedCommitHashes(at: repoPath)
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            let excluded = excludedVersionPathsByRepoID[repoID] ?? []
+            let excluded = excludedVersionPaths(for: repo)
             let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
@@ -3114,7 +3422,7 @@ final class AppState {
             async let cherryPickTask = runner.isCherryPickInProgress(at: repoPath)
 
             let previousChecked = Dictionary(uniqueKeysWithValues: workingChanges.map { ($0.path, $0.isChecked) })
-            let excluded = excludedVersionPathsByRepoID[repoID] ?? []
+            let excluded = excludedVersionPaths(for: repo)
             let statusResult = try await runner.statusWithGuard(at: repoPath)
             var freshChanges = statusResult.changes
             for idx in freshChanges.indices {
@@ -3924,6 +4232,7 @@ final class AppState {
               !paths.isEmpty else { return }
 
         let repoID = repo.id
+        let pKey = projectKey(for: repo)
         let repoPath = repo.path
         let runner = gitRunner(for: repo)
 
@@ -3937,11 +4246,11 @@ final class AppState {
             switch targetZone {
             case .unversioned:
                 if sourceZone == .untracked {
-                    var excluded = excludedVersionPathsByRepoID[repoID] ?? []
+                    var excluded = excludedVersionPathsByRepoID[pKey] ?? []
                     for file in targetFiles {
                         excluded.insert(file.path)
                     }
-                    excludedVersionPathsByRepoID[repoID] = excluded
+                    excludedVersionPathsByRepoID[pKey] = excluded
                     persistExcludedVersionPaths()
                     for idx in workingChanges.indices where seen.contains(workingChanges[idx].path) {
                         if workingChanges[idx].status == .untracked {
@@ -3980,11 +4289,11 @@ final class AppState {
                         try await runner.removeFromIndexCached(at: repoPath, paths: trackedInHeadPaths)
                     }
 
-                    var excluded = excludedVersionPathsByRepoID[repoID] ?? []
+                    var excluded = excludedVersionPathsByRepoID[pKey] ?? []
                     for file in targetFiles {
                         excluded.insert(file.path)
                     }
-                    excludedVersionPathsByRepoID[repoID] = excluded
+                    excludedVersionPathsByRepoID[pKey] = excluded
                     persistExcludedVersionPaths()
 
                     await refreshWorkingStatusOnly()
@@ -3995,14 +4304,14 @@ final class AppState {
 
             case .untracked:
                 if sourceZone == .unversioned {
-                    if var excluded = excludedVersionPathsByRepoID[repoID] {
+                    if var excluded = excludedVersionPathsByRepoID[pKey] {
                         for file in targetFiles {
                             excluded.remove(file.path)
                         }
                         if excluded.isEmpty {
-                            excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                            excludedVersionPathsByRepoID.removeValue(forKey: pKey)
                         } else {
-                            excludedVersionPathsByRepoID[repoID] = excluded
+                            excludedVersionPathsByRepoID[pKey] = excluded
                         }
                         persistExcludedVersionPaths()
                         if let idx = repos.firstIndex(where: { $0.id == repoID }) {
@@ -4024,14 +4333,14 @@ final class AppState {
                         )
                     }
                 } else {
-                    if var excluded = excludedVersionPathsByRepoID[repoID] {
+                    if var excluded = excludedVersionPathsByRepoID[pKey] {
                         for file in targetFiles {
                             excluded.remove(file.path)
                         }
                         if excluded.isEmpty {
-                            excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                            excludedVersionPathsByRepoID.removeValue(forKey: pKey)
                         } else {
-                            excludedVersionPathsByRepoID[repoID] = excluded
+                            excludedVersionPathsByRepoID[pKey] = excluded
                         }
                         persistExcludedVersionPaths()
                     }
@@ -4055,14 +4364,14 @@ final class AppState {
                 }
 
             case .tracked:
-                if var excluded = excludedVersionPathsByRepoID[repoID] {
+                if var excluded = excludedVersionPathsByRepoID[pKey] {
                     for file in targetFiles {
                         excluded.remove(file.path)
                     }
                     if excluded.isEmpty {
-                        excludedVersionPathsByRepoID.removeValue(forKey: repoID)
+                        excludedVersionPathsByRepoID.removeValue(forKey: pKey)
                     } else {
-                        excludedVersionPathsByRepoID[repoID] = excluded
+                        excludedVersionPathsByRepoID[pKey] = excluded
                     }
                     persistExcludedVersionPaths()
                 }
@@ -4922,15 +5231,17 @@ final class AppState {
         guard let repo = activeRepo else { return }
         do {
             try await gitRunner(for: repo).revertFile(at: repo.path, file: file)
-            if file.status == .deleted && file.hasUntrackedLocalCopy,
-               var excluded = excludedVersionPathsByRepoID[repo.id] {
-                excluded.remove(file.path)
-                if excluded.isEmpty {
-                    excludedVersionPathsByRepoID.removeValue(forKey: repo.id)
-                } else {
-                    excludedVersionPathsByRepoID[repo.id] = excluded
+            if file.status == .deleted && file.hasUntrackedLocalCopy {
+                let pKey = projectKey(for: repo)
+                if var excluded = excludedVersionPathsByRepoID[pKey] {
+                    excluded.remove(file.path)
+                    if excluded.isEmpty {
+                        excludedVersionPathsByRepoID.removeValue(forKey: pKey)
+                    } else {
+                        excludedVersionPathsByRepoID[pKey] = excluded
+                    }
+                    persistExcludedVersionPaths()
                 }
-                persistExcludedVersionPaths()
             }
             if let previewTab = workspaceTabs.first(where: {
                 $0.kind == .diffPreview && $0.target.filePath == file.path
@@ -6521,7 +6832,8 @@ final class AppState {
         }
 
         ensureRunConfigurationsLoaded(for: proposal.repoPath)
-        var configs = runConfigurationsByRepo[proposal.repoPath] ?? []
+        var configs = runConfigStore.loadSharedProjectConfigurations(for: proposal.repoPath)
+            ?? (runConfigurationsByRepo[proposal.repoPath] ?? []).filter { !$0.isLocalOnly }
         for var incoming in selected {
             incoming.source = .agent
             let lowerName = incoming.displayName.lowercased()
@@ -6773,7 +7085,8 @@ final class AppState {
                 }
                 let warnings = RunCommandSafetyChecker.inspect(cfg, workspaceRoot: target.resolvedPath)
                 ensureRunConfigurationsLoaded(for: target.resolvedPath)
-                var configs = runConfigurationsByRepo[target.resolvedPath] ?? []
+                var configs = runConfigStore.loadSharedProjectConfigurations(for: target.resolvedPath)
+                    ?? (runConfigurationsByRepo[target.resolvedPath] ?? []).filter { !$0.isLocalOnly }
                 let lowerName = cfg.displayName.lowercased()
                 let status: String
                 if replaceExisting, let idx = configs.firstIndex(where: { $0.displayName.lowercased() == lowerName }) {

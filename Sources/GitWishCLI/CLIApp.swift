@@ -359,8 +359,8 @@ public enum CLIApp {
                 return CLIResult(exitCode: 2, stderr: "运行配置缺少有效命令")
             }
             let warnings = RunCommandSafetyChecker.inspect(cfg, workspaceRoot: root)
-            var configs = runConfigStore.loadProjectConfigurations(for: root)
-                ?? runConfigStore.state(for: root)?.configurations
+            var configs = runConfigStore.loadSharedProjectConfigurations(for: root)
+                ?? runConfigStore.state(for: root)?.configurations.filter { !$0.isLocalOnly }
                 ?? []
             let lowerName = cfg.displayName.lowercased()
             let status: String
@@ -372,6 +372,7 @@ public enum CLIApp {
                 status = "added"
             }
             runConfigStore.saveProjectConfigurations(configs, for: root)
+            let savedURL = RunConfigurationStore.sharedProjectConfigURL(for: root)
             let res = IPCRunConfigActionResult(
                 repoPath: root,
                 status: status,
@@ -379,7 +380,7 @@ public enum CLIApp {
                 names: [cfg.displayName],
                 warnings: warnings.map(\.reason)
             )
-            return formatOutput(res, format: format, text: "已写入 .gitwish/run-configs.json（\(status)）：\(cfg.displayName)")
+            return formatOutput(res, format: format, text: "已写入 \(savedURL.path)（\(status)）：\(cfg.displayName)")
 
         default:
             return CLIResult(exitCode: 2, stderr: "未知 run-config 子命令：\(cmd[1])")

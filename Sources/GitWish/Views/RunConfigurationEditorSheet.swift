@@ -10,6 +10,9 @@ struct RunConfigurationEditorSheet: View {
     @State private var expandedStepIDs: Set<UUID> = []
     @State private var showLifecycleSection: Bool = false
     @State private var showTriggersSection: Bool = false
+    @State private var showLocalOverrideSection: Bool = false
+    @State private var localOverridesByConfigID: [UUID: RunLocalOverrideEntry] = [:]
+    @State private var localExtraConfigurations: [RunConfiguration] = []
 
     private var selectedIndex: Int? {
         guard let selectedID else { return nil }
@@ -60,10 +63,20 @@ struct RunConfigurationEditorSheet: View {
 
             // Bottom Actions
             HStack {
-                if let repo = appState.activeRepo, !repo.isRemote {
-                    Text("保存至 .gitwish/run-configs.json")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                if let repo = appState.activeRepo {
+                    if repo.isRemote {
+                        Text("保存至本机应用配置（同项目 Worktree 共享）")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    } else if appState.isActiveRepoLinkedWorktree {
+                        Text("共享保存至主仓库 .gitwish/run-configs.json · 局部覆盖存当前工作树")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text("保存至 .gitwish/run-configs.json")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 Spacer()
                 Button("取消") {
@@ -193,14 +206,26 @@ struct RunConfigurationEditorSheet: View {
                                         .font(XcodeTheme.sidebarPrimary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                    if let port = config.targetPort {
-                                        Text(":\(port)")
+                                    let overrideEntry = localOverridesByConfigID[config.id]
+                                    if let effectivePort = overrideEntry?.port ?? config.targetPort {
+                                        Text(":\(effectivePort)")
                                             .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundStyle(.tertiary)
                                     }
                                 }
 
                                 Spacer(minLength: 2)
+
+                                if hasLocalOverride(for: config.id) {
+                                    let isHidden = localOverridesByConfigID[config.id]?.disabled == true
+                                    Text(isHidden ? "已隐藏" : "本地覆盖")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(isHidden ? Color.orange : Color.accentColor)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background((isHidden ? Color.orange : Color.accentColor).opacity(0.14))
+                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                }
 
                                 Text(sourceLabel(for: config.source))
                                     .font(.system(size: 9.5))
@@ -245,6 +270,10 @@ struct RunConfigurationEditorSheet: View {
                     envVarsSection(idx: idx)
                     Divider()
                     triggersSection(idx: idx)
+                    if appState.activeRepo?.isRemote == false {
+                        Divider()
+                        localOverrideSection(idx: idx)
+                    }
                 }
                 .padding(16)
             }
@@ -775,17 +804,284 @@ struct RunConfigurationEditorSheet: View {
         return tr
     }
 
+    // MARK: - Local Override Section
+
+    private func localOverrideSection(idx: Int) -> some View {
+        let config = configurations[idx]
+        let configID = config.id
+        let sharedPortPlaceholder = config.targetPort.map { "沿用共享 :\($0)" } ?? "沿用共享配置"
+
+        return DisclosureGroup("本工作树局部覆盖", isExpanded: $showLocalOverrideSection) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("仅保存在当前工作树 .gitwish/run-configs.local.json（已自动加入 Git info/exclude，不影响其他 Worktree）。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if hasLocalOverride(for: configID) {
+                        Button("清除本工作树覆盖") {
+                            localOverridesByConfigID.removeValue(forKey: configID)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("覆盖目标端口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(sharedPortPlaceholder, value: localOverridePortBinding(for: configID), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 120)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("覆盖工作目录")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("留空沿用共享目录", text: localOverrideWorkingDirectoryBinding(for: configID))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                }
+
+                Toggle("在此工作树中隐藏", isOn: localOverrideDisabledBinding(for: configID))
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("覆盖/额外环境变量")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            var entry = localOverridesByConfigID[configID] ?? RunLocalOverrideEntry(id: configID)
+                            var envs = entry.environmentVariables ?? []
+                            envs.append(RunEnvVar())
+                            entry.environmentVariables = envs
+                            localOverridesByConfigID[configID] = entry
+                        } label: {
+                            Label("添加覆盖变量", systemImage: "plus")
+                                .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+
+                    let envItems = localOverridesByConfigID[configID]?.environmentVariables ?? []
+                    if !envItems.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(envItems) { item in
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: localOverrideEnvEnabledBinding(for: configID, envID: item.id))
+                                        .labelsHidden()
+                                        .toggleStyle(.checkbox)
+
+                                    TextField("KEY", text: localOverrideEnvKeyBinding(for: configID, envID: item.id))
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .frame(width: 140)
+
+                                    Text("=")
+                                        .foregroundStyle(.secondary)
+
+                                    TextField("VALUE", text: localOverrideEnvValueBinding(for: configID, envID: item.id))
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11.5, design: .monospaced))
+
+                                    Button {
+                                        guard var entry = localOverridesByConfigID[configID] else { return }
+                                        var envs = entry.environmentVariables ?? []
+                                        envs.removeAll { $0.id == item.id }
+                                        entry.environmentVariables = envs.isEmpty ? nil : envs
+                                        storeNormalizedLocalOverride(entry, for: configID)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(XcodeTheme.panelHeader)
+    }
+
+    private func hasLocalOverride(for configID: UUID) -> Bool {
+        guard let entry = localOverridesByConfigID[configID] else { return false }
+        return normalizedLocalOverrideEntry(entry) != nil
+    }
+
+    private func normalizedLocalOverrideEntry(_ entry: RunLocalOverrideEntry) -> RunLocalOverrideEntry? {
+        var copy = entry
+        if let port = copy.port, port <= 0 || port > 65535 {
+            copy.port = nil
+        }
+        if let wd = copy.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            copy.workingDirectory = wd.isEmpty ? nil : wd
+        }
+        if let envs = copy.environmentVariables {
+            let cleaned = envs.compactMap { item -> RunEnvVar? in
+                let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { return nil }
+                var e = item
+                e.key = key
+                return e
+            }
+            copy.environmentVariables = cleaned.isEmpty ? nil : cleaned
+        }
+        if copy.disabled != true {
+            copy.disabled = nil
+        }
+        if copy.port == nil && copy.workingDirectory == nil && copy.environmentVariables == nil && copy.disabled == nil {
+            return nil
+        }
+        return copy
+    }
+
+    private func storeNormalizedLocalOverride(_ entry: RunLocalOverrideEntry, for configID: UUID) {
+        if let normalized = normalizedLocalOverrideEntry(entry) {
+            localOverridesByConfigID[configID] = normalized
+        } else {
+            localOverridesByConfigID.removeValue(forKey: configID)
+        }
+    }
+
+    private func localOverridePortBinding(for configID: UUID) -> Binding<Int?> {
+        Binding(
+            get: { localOverridesByConfigID[configID]?.port },
+            set: { newValue in
+                var entry = localOverridesByConfigID[configID] ?? RunLocalOverrideEntry(id: configID)
+                entry.port = (newValue ?? 0) > 0 ? newValue : nil
+                storeNormalizedLocalOverride(entry, for: configID)
+            }
+        )
+    }
+
+    private func localOverrideWorkingDirectoryBinding(for configID: UUID) -> Binding<String> {
+        Binding(
+            get: { localOverridesByConfigID[configID]?.workingDirectory ?? "" },
+            set: { newValue in
+                var entry = localOverridesByConfigID[configID] ?? RunLocalOverrideEntry(id: configID)
+                entry.workingDirectory = newValue
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    entry.workingDirectory = nil
+                }
+                storeNormalizedLocalOverride(entry, for: configID)
+            }
+        )
+    }
+
+    private func localOverrideDisabledBinding(for configID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { localOverridesByConfigID[configID]?.disabled == true },
+            set: { newValue in
+                var entry = localOverridesByConfigID[configID] ?? RunLocalOverrideEntry(id: configID)
+                entry.disabled = newValue ? true : nil
+                storeNormalizedLocalOverride(entry, for: configID)
+            }
+        )
+    }
+
+    private func localOverrideEnvKeyBinding(for configID: UUID, envID: UUID) -> Binding<String> {
+        Binding(
+            get: {
+                localOverridesByConfigID[configID]?.environmentVariables?.first(where: { $0.id == envID })?.key ?? ""
+            },
+            set: { newValue in
+                guard var entry = localOverridesByConfigID[configID],
+                      var envs = entry.environmentVariables,
+                      let idx = envs.firstIndex(where: { $0.id == envID }) else { return }
+                envs[idx].key = newValue
+                entry.environmentVariables = envs
+                localOverridesByConfigID[configID] = entry
+            }
+        )
+    }
+
+    private func localOverrideEnvValueBinding(for configID: UUID, envID: UUID) -> Binding<String> {
+        Binding(
+            get: {
+                localOverridesByConfigID[configID]?.environmentVariables?.first(where: { $0.id == envID })?.value ?? ""
+            },
+            set: { newValue in
+                guard var entry = localOverridesByConfigID[configID],
+                      var envs = entry.environmentVariables,
+                      let idx = envs.firstIndex(where: { $0.id == envID }) else { return }
+                envs[idx].value = newValue
+                entry.environmentVariables = envs
+                localOverridesByConfigID[configID] = entry
+            }
+        )
+    }
+
+    private func localOverrideEnvEnabledBinding(for configID: UUID, envID: UUID) -> Binding<Bool> {
+        Binding(
+            get: {
+                localOverridesByConfigID[configID]?.environmentVariables?.first(where: { $0.id == envID })?.isEnabled ?? true
+            },
+            set: { newValue in
+                guard var entry = localOverridesByConfigID[configID],
+                      var envs = entry.environmentVariables,
+                      let idx = envs.firstIndex(where: { $0.id == envID }) else { return }
+                envs[idx].isEnabled = newValue
+                entry.environmentVariables = envs
+                localOverridesByConfigID[configID] = entry
+            }
+        )
+    }
+
     // MARK: - Actions
 
     private func loadFromAppState() {
-        configurations = appState.activeRunConfigurations.map { cfg in
+        guard let repo = appState.activeRepo else {
+            configurations = []
+            localOverridesByConfigID = [:]
+            localExtraConfigurations = []
+            selectedID = nil
+            return
+        }
+
+        configurations = appState.sharedRunConfigurationsForEditor(for: repo).map { cfg in
             var copy = cfg
             if copy.steps.isEmpty {
                 copy.steps = [RunStep(name: copy.name.isEmpty ? "步骤 1" : copy.name, command: "")]
             }
             return copy
         }
-        selectedID = appState.selectedRunConfiguration?.id ?? configurations.first?.id
+
+        let localDoc = appState.localRunOverrideDocumentForEditor(for: repo)
+        var mapped: [UUID: RunLocalOverrideEntry] = [:]
+        for override in localDoc.overrides {
+            if let matched = configurations.first(where: { cfg in
+                if let oid = override.id, oid == cfg.id { return true }
+                if let oname = override.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !oname.isEmpty,
+                   oname == cfg.name.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    return true
+                }
+                return false
+            }) {
+                mapped[matched.id] = override
+            }
+        }
+        localOverridesByConfigID = mapped
+        localExtraConfigurations = localDoc.extraConfigurations
+
+        if let currentSelected = appState.selectedRunConfiguration?.id,
+           configurations.contains(where: { $0.id == currentSelected }) {
+            selectedID = currentSelected
+        } else {
+            selectedID = configurations.first?.id
+        }
         syncSectionExpansion()
     }
 
@@ -794,10 +1090,11 @@ struct RunConfigurationEditorSheet: View {
         let cfg = configurations[idx]
         showLifecycleSection = (cfg.lifecycle != nil || cfg.mode == .service)
         showTriggersSection = (cfg.triggers != nil)
+        showLocalOverrideSection = hasLocalOverride(for: cfg.id)
     }
 
     private func saveChanges() {
-        guard let repoPath = appState.activeRepo?.path else { return }
+        guard let repo = appState.activeRepo else { return }
         let cleaned = configurations.compactMap { item -> RunConfiguration? in
             let validSteps = item.steps.compactMap { step -> RunStep? in
                 let cmd = step.command.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -819,7 +1116,38 @@ struct RunConfigurationEditorSheet: View {
             copy.workingDirectory = item.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             return copy
         }
-        appState.saveRunConfigurations(cleaned, selectedID: selectedID, for: repoPath)
+
+        let localDoc: RunLocalOverrideDocument?
+        if repo.isRemote {
+            localDoc = nil
+        } else {
+            var overrideEntries: [RunLocalOverrideEntry] = []
+            for cfg in cleaned {
+                guard let raw = localOverridesByConfigID[cfg.id],
+                      var normalized = normalizedLocalOverrideEntry(raw) else {
+                    continue
+                }
+                normalized.id = cfg.id
+                normalized.name = cfg.name
+                overrideEntries.append(normalized)
+            }
+            if !overrideEntries.isEmpty || !localExtraConfigurations.isEmpty {
+                localDoc = RunLocalOverrideDocument(
+                    schemaVersion: 2,
+                    overrides: overrideEntries,
+                    extraConfigurations: localExtraConfigurations
+                )
+            } else {
+                localDoc = nil
+            }
+        }
+
+        appState.saveRunConfigurationsWithLocalOverrides(
+            sharedConfigs: cleaned,
+            localOverrideDoc: localDoc,
+            selectedID: selectedID,
+            for: repo.id
+        )
     }
 
     private func addNewConfiguration() {

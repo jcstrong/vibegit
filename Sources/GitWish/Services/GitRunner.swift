@@ -1372,11 +1372,196 @@ struct GitRunner: Sendable {
         )
     }
 
+    struct CommitDiffFileStat: Sendable {
+        var added: Int
+        var deleted: Int
+        var isBinary: Bool
+
+        var badge: String {
+            if isBinary { return "[binary]" }
+            return "(+\(added)/-\(deleted))"
+        }
+    }
+
+    private static let lockfileNames: Set<String> = [
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "package.resolved",
+        "podfile.lock",
+        "cargo.lock",
+        "gemfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "composer.lock",
+        "go.sum",
+        "flake.lock",
+        "bun.lockb",
+        "bun.lock"
+    ]
+
+    private static let lowValueExtensions: Set<String> = [
+        // Styles / CSS
+        "css", "scss", "sass", "less", "styl", "pcss",
+        // Snapshots / sourcemaps
+        "snap", "map",
+        // Static / media / font / binary / archive / db assets
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "icns", "svg", "pdf",
+        "woff", "woff2", "ttf", "otf", "eot",
+        "mp3", "wav", "m4a", "mp4", "mov", "webm",
+        "zip", "tar", "gz", "tgz", "7z", "rar",
+        "sqlite", "sqlite3", "db"
+    ]
+
+    private static let lowValueDirectoryNames: Set<String> = [
+        "tests", "test", "__tests__", "spec", "specs", "uitests", "unittests",
+        "generated", "__generated__", "dist", "build", "snapshots", "__snapshots__"
+    ]
+
+    /// Classifies files whose full diff adds very little signal for summarizing core commit intent.
+    static func isLowValueForCommitMessage(_ path: String) -> Bool {
+        let lowerPath = path.lowercased()
+        let components = lowerPath.split(separator: "/").map(String.init)
+        let fileName = components.last ?? lowerPath
+
+        if lockfileNames.contains(fileName) {
+            return true
+        }
+        if fileName.hasSuffix(".min.js") ||
+            fileName.hasSuffix(".min.css") ||
+            fileName.hasSuffix(".d.ts") ||
+            fileName.hasSuffix(".g.dart") ||
+            fileName.hasSuffix(".pb.go") ||
+            fileName.hasSuffix(".pb.swift") ||
+            fileName.hasSuffix("_pb2.py") ||
+            fileName.contains(".generated.") ||
+            fileName.contains(".gen.") {
+            return true
+        }
+        if components.contains(where: { $0.hasSuffix(".xcassets") || lowValueDirectoryNames.contains($0) }) {
+            return true
+        }
+
+        // Common test filename patterns
+        let stem: String
+        let ext: String
+        if let dotIndex = fileName.lastIndex(of: ".") {
+            stem = String(fileName[..<dotIndex])
+            ext = String(fileName[fileName.index(after: dotIndex)...])
+        } else {
+            stem = fileName
+            ext = ""
+        }
+        if lowValueExtensions.contains(ext) {
+            return true
+        }
+        if stem.hasSuffix("tests") ||
+            stem.hasSuffix("test") ||
+            stem.hasPrefix("test_") ||
+            stem.hasSuffix("_test") ||
+            stem.hasSuffix(".test") ||
+            stem.hasSuffix(".spec") ||
+            stem.hasSuffix("_spec") {
+            return true
+        }
+        return false
+    }
+
+    static func parseNumstat(_ raw: String) -> [String: CommitDiffFileStat] {
+        var result: [String: CommitDiffFileStat] = [:]
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { continue }
+            let addedStr = parts[0]
+            let deletedStr = parts[1]
+            let filePath = String(parts[2])
+            if addedStr == "-" || deletedStr == "-" {
+                result[filePath] = CommitDiffFileStat(added: 0, deleted: 0, isBinary: true)
+            } else {
+                result[filePath] = CommitDiffFileStat(
+                    added: Int(addedStr) ?? 0,
+                    deleted: Int(deletedStr) ?? 0,
+                    isBinary: false
+                )
+            }
+        }
+        return result
+    }
+
+    /// Strips redundant git metadata headers from unified diffs to preserve prompt budget for code changes.
+    static func compactUnifiedDiff(_ raw: String) -> String {
+        let lines = raw.components(separatedBy: .newlines)
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        var pendingFileHeader: String?
+
+        for line in lines {
+            if line.hasPrefix("diff --git ") {
+                let parts = line.split(separator: " ")
+                if let bPart = parts.last {
+                    let path = bPart.hasPrefix("b/") ? String(bPart.dropFirst(2)) : String(bPart)
+                    pendingFileHeader = "=== \(path) ==="
+                }
+                continue
+            }
+            if line.hasPrefix("index ") ||
+                line.hasPrefix("old mode ") ||
+                line.hasPrefix("new mode ") ||
+                line.hasPrefix("deleted file mode ") ||
+                line.hasPrefix("new file mode ") ||
+                line.hasPrefix("similarity index ") ||
+                line.hasPrefix("dissimilarity index ") ||
+                line.hasPrefix("copy from ") ||
+                line.hasPrefix("copy to ") ||
+                line.hasPrefix("rename from ") ||
+                line.hasPrefix("rename to ") ||
+                line.hasPrefix("--- ") ||
+                line.hasPrefix("+++ ") ||
+                line == "\\ No newline at end of file" {
+                continue
+            }
+            if line.hasPrefix("Binary files ") {
+                if let header = pendingFileHeader {
+                    out.append(header)
+                    pendingFileHeader = nil
+                }
+                out.append("[binary changed]")
+                continue
+            }
+            if let header = pendingFileHeader {
+                out.append(header)
+                pendingFileHeader = nil
+            }
+            if line.hasPrefix("@@ ") {
+                if let closing = line.range(of: " @@") {
+                    out.append(String(line[..<closing.upperBound]))
+                    continue
+                }
+            }
+            out.append(line)
+        }
+
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func truncateAtLineBoundary(_ text: String, maxChars: Int) -> String {
+        guard text.count > maxChars else { return text }
+        let marker = "\n... [diff truncated]"
+        let budget = max(0, maxChars - marker.count)
+        let prefix = String(text.prefix(budget))
+        if let lastNewline = prefix.lastIndex(of: "\n"), lastNewline > prefix.startIndex {
+            return String(prefix[..<lastNewline]) + marker
+        }
+        return prefix + marker
+    }
+
     func commitDiffContext(
         at path: String,
         files: [FileChange],
         amend: Bool,
-        maxChars: Int = 16_000
+        maxChars: Int = 6_000
     ) async throws -> (diffText: String, previousMessage: String?) {
         let headRef = (try? await runString(
             in: path,
@@ -1390,69 +1575,126 @@ struct GitRunner: Sendable {
             previousMessage = await latestCommitMessage(at: path)
         }
 
+        let trackedFiles = files.filter { $0.status != .untracked }
+        let untrackedFiles = files.filter { $0.status == .untracked }
+
+        let coreFiles = files.filter { !Self.isLowValueForCommitMessage($0.path) }
+        let lowValueFiles = files.filter { Self.isLowValueForCommitMessage($0.path) }
+
+        // Gather compact --numstat stats for tracked files so omitted files still convey change scale.
+        var statsByPath: [String: CommitDiffFileStat] = [:]
+        if !trackedFiles.isEmpty {
+            let paths = trackedFiles.map(\.path)
+            let numstatArgs: [String] = if hasHEAD {
+                ["diff", "HEAD", "--numstat", "--"] + paths
+            } else {
+                ["diff", "--numstat", "--"] + paths
+            }
+            if let numstatOut = try? await runString(in: path, arguments: numstatArgs, allowNonZeroExit: true) {
+                statsByPath = Self.parseNumstat(numstatOut)
+            }
+        }
+
         var sections: [String] = []
         if !files.isEmpty {
-            let summaryLines = files.map { "- [\($0.status.label)] \($0.path)" }
+            let summaryLines = files.map { file in
+                let statPart = statsByPath[file.path].map { " \($0.badge)" } ?? ""
+                let omittedPart = Self.isLowValueForCommitMessage(file.path) ? " [diff omitted]" : ""
+                return "- [\(file.status.label)] \(file.path)\(statPart)\(omittedPart)"
+            }
             sections.append("Changed files:\n" + summaryLines.joined(separator: "\n"))
         }
 
-        let trackedFiles = files.filter { $0.status != .untracked }
-        let cachedDeletedFiles = trackedFiles.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }
-        let standardTrackedFiles = trackedFiles.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }
-        if !standardTrackedFiles.isEmpty {
-            let paths = standardTrackedFiles.map(\.path)
+        let coreTracked = coreFiles.filter { $0.status != .untracked }
+        let coreCachedDeleted = coreTracked.filter { $0.status == .deleted && $0.hasUntrackedLocalCopy }
+        let coreStandardTracked = coreTracked.filter { !($0.status == .deleted && $0.hasUntrackedLocalCopy) }
+        let coreUntracked = coreFiles.filter { $0.status == .untracked }
+
+        var diffSections: [String] = []
+
+        if !coreStandardTracked.isEmpty {
+            let paths = coreStandardTracked.map(\.path)
             let diffArgs: [String] = if hasHEAD {
-                ["diff", "HEAD", "--no-color", "--unified=3", "--"] + paths
+                ["diff", "HEAD", "--no-color", "--unified=1", "--"] + paths
             } else {
-                ["diff", "--no-color", "--unified=3", "--"] + paths
+                ["diff", "--no-color", "--unified=1", "--"] + paths
             }
             let diff = (try? await runString(in: path, arguments: diffArgs, allowNonZeroExit: true)) ?? ""
-            let trimmedDiff = diff.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedDiff.isEmpty {
-                sections.append(trimmedDiff)
+            let compacted = Self.compactUnifiedDiff(diff)
+            if !compacted.isEmpty {
+                diffSections.append(compacted)
             } else if !hasHEAD {
-                for file in standardTrackedFiles where file.status != .deleted {
-                    sections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
+                for file in coreStandardTracked where file.status != .deleted {
+                    diffSections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
                 }
             }
         }
-        if !cachedDeletedFiles.isEmpty {
-            let paths = cachedDeletedFiles.map(\.path)
+        if !coreCachedDeleted.isEmpty {
+            let paths = coreCachedDeleted.map(\.path)
             let cachedDiff = (try? await runString(
                 in: path,
-                arguments: ["diff", "--cached", "--no-color", "--unified=3", "--"] + paths,
+                arguments: ["diff", "--cached", "--no-color", "--unified=1", "--"] + paths,
                 allowNonZeroExit: true
             )) ?? ""
-            let trimmedCachedDiff = cachedDiff.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedCachedDiff.isEmpty {
-                sections.append(trimmedCachedDiff)
+            let compacted = Self.compactUnifiedDiff(cachedDiff)
+            if !compacted.isEmpty {
+                diffSections.append(compacted)
             }
         }
         if trackedFiles.isEmpty && files.isEmpty && amend && hasHEAD {
             let headShow = (try? await runString(
                 in: path,
-                arguments: ["show", "--no-color", "--format=", "--unified=3", "HEAD"],
+                arguments: ["show", "--no-color", "--format=", "--unified=1", "HEAD"],
                 allowNonZeroExit: true
             )) ?? ""
-            let trimmedShow = headShow.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedShow.isEmpty {
-                sections.append(trimmedShow)
+            let compacted = Self.compactUnifiedDiff(headShow)
+            if !compacted.isEmpty {
+                diffSections.append(compacted)
             }
         }
 
-        let untrackedFiles = files.filter { $0.status == .untracked }
-        for file in untrackedFiles {
-            sections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
+        for file in coreUntracked {
+            diffSections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path))
         }
 
-        var combined = sections.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if combined.count > maxChars {
-            combined = String(combined.prefix(maxChars)) + "\n... [diff truncated]"
+        // Fallback: if all changed files were low-value (e.g. a pure test or CSS commit),
+        // include a tightly capped diff of non-lockfile low-value files so the model isn't blind.
+        if diffSections.isEmpty && !lowValueFiles.isEmpty {
+            let fallbackTracked = lowValueFiles.filter { file in
+                guard file.status != .untracked else { return false }
+                let fileName = (file.path as NSString).lastPathComponent.lowercased()
+                return !Self.lockfileNames.contains(fileName)
+            }
+            if !fallbackTracked.isEmpty {
+                let paths = fallbackTracked.map(\.path)
+                let diffArgs: [String] = if hasHEAD {
+                    ["diff", "HEAD", "--no-color", "--unified=1", "--"] + paths
+                } else {
+                    ["diff", "--no-color", "--unified=1", "--"] + paths
+                }
+                let diff = (try? await runString(in: path, arguments: diffArgs, allowNonZeroExit: true)) ?? ""
+                let compacted = Self.compactUnifiedDiff(diff)
+                if !compacted.isEmpty {
+                    diffSections.append(Self.truncateAtLineBoundary(compacted, maxChars: min(2_000, maxChars)))
+                }
+            }
+            if diffSections.isEmpty {
+                let fallbackUntracked = untrackedFiles.filter { file in
+                    let fileName = (file.path as NSString).lastPathComponent.lowercased()
+                    return !Self.lockfileNames.contains(fileName)
+                }
+                for file in fallbackUntracked.prefix(2) {
+                    diffSections.append(await readNewFileSnippet(repoPath: path, relativePath: file.path, perFileLimit: 800))
+                }
+            }
         }
-        return (combined, previousMessage)
+
+        sections.append(contentsOf: diffSections)
+        let combined = sections.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (Self.truncateAtLineBoundary(combined, maxChars: maxChars), previousMessage)
     }
 
-    private func readNewFileSnippet(repoPath: String, relativePath: String, perFileLimit: Int = 3000) async -> String {
+    private func readNewFileSnippet(repoPath: String, relativePath: String, perFileLimit: Int = 1200) async -> String {
         let readResult = await readWorkingFileSafely(in: repoPath, relativePath: relativePath, forcePreview: true)
         guard let data = readResult.data else {
             return "--- /dev/null\n+++ b/\(relativePath)\n[unreadable file]"

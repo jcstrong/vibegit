@@ -15,8 +15,7 @@ struct AppSettingsView: View {
     @State private var useConventionalCommits: Bool = true
     @State private var promptOverrides: [AgentTaskKind: String] = [:]
     @State private var selectedPromptKind: AgentTaskKind = .commitMessage
-    @State private var utilityModel: String = ""
-    @State private var utilityEffort: AgentThinkingEffort = .low
+    @State private var taskConfigs: [AgentTaskKind: AgentTaskModelConfig] = [:]
     @State private var hasLoadedInitialState: Bool = false
 
     // General & Editor states
@@ -53,7 +52,11 @@ struct AppSettingsView: View {
         }
         .onChange(of: preset) { oldValue, newValue in
             guard hasLoadedInitialState, oldValue != newValue else { return }
-            utilityModel = ""
+            for kind in AgentTaskKind.allCases {
+                var cfg = taskConfig(for: kind)
+                cfg.model = ""
+                taskConfigs[kind] = cfg
+            }
             if newValue.supportsLiveModelDiscovery {
                 Task {
                     await appState.refreshAgentModels(for: newValue, force: false)
@@ -297,59 +300,61 @@ struct AppSettingsView: View {
                 }
             }
 
-            Section("轻量 Git 任务模型与思考等级") {
-                Picker("思考等级 (Effort)", selection: $utilityEffort) {
-                    ForEach(AgentThinkingEffort.allCases) { item in
-                        Text(item.displayName).tag(item)
-                    }
-                }
+            Section {
+                let isLoadingModels = appState.loadingAgentModelsPresets.contains(preset)
+                let baseOptions = appState.agentModelsByPreset[preset] ?? preset.staticSuggestedModels
 
-                if preset != .none && preset != .custom {
-                    let baseOptions = appState.agentModelsByPreset[preset] ?? preset.staticSuggestedModels
-                    let trimmedModel = utilityModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                ForEach(AgentTaskKind.allCases) { kind in
+                    let currentModel = taskConfig(for: kind).model.trimmingCharacters(in: .whitespacesAndNewlines)
                     let modelOptions: [AgentModelOption] = {
-                        if !trimmedModel.isEmpty && !baseOptions.contains(where: { $0.id == trimmedModel }) {
-                            return baseOptions + [AgentModelOption(id: trimmedModel, displayName: "\(trimmedModel) (自定义)")]
+                        if !currentModel.isEmpty && !baseOptions.contains(where: { $0.id == currentModel }) {
+                            return baseOptions + [AgentModelOption(id: currentModel, displayName: currentModel)]
                         }
                         return baseOptions
                     }()
-                    let isLoadingModels = appState.loadingAgentModelsPresets.contains(preset)
 
-                    HStack(spacing: 6) {
-                        Picker("模型", selection: $utilityModel) {
-                            Text(
-                                preset.defaultUtilityModel.isEmpty
-                                    ? "跟随 CLI 默认"
-                                    : "默认 (\(preset.defaultUtilityModel))"
-                            )
-                            .tag("")
+                    HStack(spacing: 8) {
+                        Text(kind.settingsTitle)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(width: 96, alignment: .leading)
 
-                            ForEach(modelOptions) { option in
-                                Text(option.pickerLabel).tag(option.id)
-                            }
-                        }
+                        if preset != .none && preset != .custom {
+                            Picker("", selection: modelBinding(for: kind)) {
+                                Text(
+                                    preset.defaultUtilityModel.isEmpty
+                                        ? "跟随 CLI 默认"
+                                        : "默认 (\(preset.defaultUtilityModel))"
+                                )
+                                .tag("")
 
-                        if preset.supportsLiveModelDiscovery {
-                            Button {
-                                Task {
-                                    await appState.refreshAgentModels(for: preset, force: true)
-                                }
-                            } label: {
-                                if isLoadingModels {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
+                                ForEach(modelOptions) { option in
+                                    Text(option.pickerLabel).tag(option.id)
                                 }
                             }
-                            .controlSize(.small)
-                            .disabled(isLoadingModels)
-                            .help("实时刷新模型列表")
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            Text("跟随 CLI 默认")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
+
+                        Picker("", selection: effortBinding(for: kind)) {
+                            ForEach(AgentThinkingEffort.allCases) { item in
+                                Text(item.displayName).tag(item)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 146)
                     }
+                }
 
-                    if preset.supportsLiveModelDiscovery {
+                if preset.supportsLiveModelDiscovery {
+                    HStack(spacing: 6) {
                         if isLoadingModels {
+                            ProgressView()
+                                .controlSize(.mini)
                             Text("正在实时获取可用模型列表...")
                                 .font(XcodeTheme.sidebarSecondary)
                                 .foregroundStyle(.secondary)
@@ -361,31 +366,32 @@ struct AppSettingsView: View {
                             Text("已实时获取 \(loaded.count) 个模型")
                                 .font(XcodeTheme.sidebarSecondary)
                                 .foregroundStyle(.secondary)
+                        } else {
+                            Text("可实时刷新可用模型列表")
+                                .font(XcodeTheme.sidebarSecondary)
+                                .foregroundStyle(.secondary)
                         }
-                    }
-                }
 
-                HStack(spacing: 6) {
-                    TextField(
-                        preset == .none || preset == .custom
-                            ? "留空则跟随 CLI 默认"
-                            : "自定义模型 ID（留空则跟随上方选择）",
-                        text: $utilityModel
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
+                        Spacer()
 
-                    if !utilityModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("恢复默认") {
-                            utilityModel = ""
+                        Button {
+                            Task {
+                                await appState.refreshAgentModels(for: preset, force: true)
+                            }
+                        } label: {
+                            Label("刷新模型", systemImage: "arrow.clockwise")
                         }
                         .controlSize(.small)
+                        .disabled(isLoadingModels)
+                        .help("实时刷新模型列表")
                     }
                 }
 
-                Text("用于「生成提交信息」「冲突解决」「报错解释」等轻量任务：自动使用更快的模型与更低思考等级，并在右上角通知中心「Git 任务」中与日常开发会话分开。")
+                Text("为三类轻量 Git 任务分别配置模型与思考等级。生成提交信息默认使用低思考等级以显著提速。")
                     .font(XcodeTheme.sidebarSecondary)
                     .foregroundStyle(.secondary)
+            } header: {
+                Text("轻量 Git 任务模型与思考等级")
             }
 
             Section("提交信息偏好") {
@@ -735,6 +741,32 @@ struct AppSettingsView: View {
         )
     }
 
+    private func taskConfig(for kind: AgentTaskKind) -> AgentTaskModelConfig {
+        taskConfigs[kind] ?? AgentTaskModelConfig(model: "", effort: kind.defaultEffortForTask)
+    }
+
+    private func modelBinding(for kind: AgentTaskKind) -> Binding<String> {
+        Binding(
+            get: { taskConfig(for: kind).model },
+            set: { newValue in
+                var cfg = taskConfig(for: kind)
+                cfg.model = newValue
+                taskConfigs[kind] = cfg
+            }
+        )
+    }
+
+    private func effortBinding(for kind: AgentTaskKind) -> Binding<AgentThinkingEffort> {
+        Binding(
+            get: { taskConfig(for: kind).effort },
+            set: { newValue in
+                var cfg = taskConfig(for: kind)
+                cfg.effort = newValue
+                taskConfigs[kind] = cfg
+            }
+        )
+    }
+
     private func loadInitialState() {
         selectedTab = appState.settingsInitialTab
         let current = appState.agentConfig
@@ -744,8 +776,7 @@ struct AppSettingsView: View {
         language = current.language
         useConventionalCommits = current.useConventionalCommits
         promptOverrides = current.promptOverrides
-        utilityModel = current.utilityModel
-        utilityEffort = current.utilityEffort
+        taskConfigs = current.taskConfigs
 
         selectedEditorID = appState.defaultExternalEditorID
         doubleClickExternal = appState.doubleClickOpensExternal
@@ -770,8 +801,7 @@ struct AppSettingsView: View {
             language: language,
             useConventionalCommits: useConventionalCommits,
             promptOverrides: promptOverrides,
-            utilityModel: utilityModel,
-            utilityEffort: utilityEffort
+            taskConfigs: taskConfigs
         )
         appState.saveAgentConfig(updated)
         appState.saveAgentSessionSettings(sessionSettings)

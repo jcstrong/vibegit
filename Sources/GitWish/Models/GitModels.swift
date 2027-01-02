@@ -63,6 +63,21 @@ struct BranchInfo: Identifiable, Hashable, Sendable {
     let isCurrent: Bool
     let isRemote: Bool
     let upstream: String?
+    let worktreePath: String?
+
+    init(
+        name: String,
+        isCurrent: Bool,
+        isRemote: Bool,
+        upstream: String?,
+        worktreePath: String? = nil
+    ) {
+        self.name = name
+        self.isCurrent = isCurrent
+        self.isRemote = isRemote
+        self.upstream = upstream
+        self.worktreePath = worktreePath
+    }
 }
 
 struct SSHHostConfig: Codable, Hashable, Sendable {

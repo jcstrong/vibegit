@@ -53,6 +53,7 @@ final class AgentSessionStore {
     var categoryFilter: SessionCategoryFilter = .regular
     var selectedSessionID: String? = nil
     var currentDirectory: String? = nil
+    var onRefreshCompleted: ((_ normalizedDirectory: String, _ groups: [SourceGroup]) -> Void)?
 
     private var providers: [any AgentSessionProvider]
     private var providersByID: [String: any AgentSessionProvider] = [:]
@@ -292,10 +293,12 @@ final class AgentSessionStore {
 
     /// Refreshes session lists across all enabled providers concurrently off the main thread.
     /// Deduplicates requests for the same normalized directory & subdirectory mode within 2 seconds unless `force == true`.
+    /// When `silent == true`, skips loading-indicator mutations and returns early if a refresh is already in flight.
     func refresh(
         directory: String?,
         isRemote: Bool,
         force: Bool = false,
+        silent: Bool = false,
         now: Date = Date()
     ) {
         if isRemote {
@@ -305,6 +308,10 @@ final class AgentSessionStore {
         }
         guard let directory, !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             cancelAndReleaseCache()
+            return
+        }
+
+        if silent && refreshTask != nil {
             return
         }
 
@@ -324,28 +331,30 @@ final class AgentSessionStore {
         generation += 1
         let activeGeneration = generation
         currentDirectory = normalizedDir
-        isLoading = true
 
-        // Keep existing group structure with loading flags if directory matches, otherwise initialize placeholders.
         let snapshotProviders = providers
-        if groups.count == snapshotProviders.count,
-           zip(groups, snapshotProviders).allSatisfy({ $0.id == $1.id }),
-           lastLoadedNormalizedDirectory == normalizedDir {
-            groups = groups.map { g in
-                var copy = g
-                copy.isLoading = true
-                return copy
-            }
-        } else {
-            groups = snapshotProviders.map { provider in
-                SourceGroup(
-                    id: provider.id,
-                    source: provider.source,
-                    displayName: provider.displayName,
-                    sessions: [],
-                    error: nil,
-                    isLoading: true
-                )
+        if !silent {
+            isLoading = true
+            // Keep existing group structure with loading flags if directory matches, otherwise initialize placeholders.
+            if groups.count == snapshotProviders.count,
+               zip(groups, snapshotProviders).allSatisfy({ $0.id == $1.id }),
+               lastLoadedNormalizedDirectory == normalizedDir {
+                groups = groups.map { g in
+                    var copy = g
+                    copy.isLoading = true
+                    return copy
+                }
+            } else {
+                groups = snapshotProviders.map { provider in
+                    SourceGroup(
+                        id: provider.id,
+                        source: provider.source,
+                        displayName: provider.displayName,
+                        sessions: [],
+                        error: nil,
+                        isLoading: true
+                    )
+                }
             }
         }
 
@@ -358,7 +367,9 @@ final class AgentSessionStore {
             let results = await Self.fetchAllConcurrently(providers: snapshotProviders, query: query)
             guard !Task.isCancelled else { return }
             guard let self, self.generation == activeGeneration else { return }
-            self.groups = results
+            if !silent || self.groups != results {
+                self.groups = results
+            }
             self.isLoading = false
             self.lastLoadedNormalizedDirectory = normalizedDir
             self.lastLoadedIncludeSubdirectories = includeSubs
@@ -368,6 +379,7 @@ final class AgentSessionStore {
                 self.selectedSessionID = nil
             }
             self.refreshTask = nil
+            self.onRefreshCompleted?(normalizedDir, results)
         }
     }
 
@@ -385,8 +397,8 @@ final class AgentSessionStore {
     }
 
     /// Runs a single refresh cycle and awaits completion (useful for tests).
-    func refreshAndWait(directory: String?, isRemote: Bool, force: Bool = false) async {
-        refresh(directory: directory, isRemote: isRemote, force: force)
+    func refreshAndWait(directory: String?, isRemote: Bool, force: Bool = false, silent: Bool = false) async {
+        refresh(directory: directory, isRemote: isRemote, force: force, silent: silent)
         if let task = refreshTask {
             await task.value
         }

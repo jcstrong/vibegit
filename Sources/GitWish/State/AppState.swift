@@ -180,6 +180,8 @@ final class AppState {
     let agentSessionStore: AgentSessionStore
     var agentSessionSettings: AgentSessionSettings
     var isAgentSessionSidebarCollapsed: Bool = false
+    var pendingAgentSessionPollInterval: Duration = .milliseconds(1500)
+    private var pendingAgentSessionPollTask: Task<Void, Never>?
     let shortcutManager: ShortcutManager
     let searchState = WorkspaceSearchState()
     let inFileFindState = InFileFindState()
@@ -642,10 +644,17 @@ final class AppState {
         }
         terminalManager.onAgentSessionTabExited = { [weak self] repoKey, _, _ in
             guard let self else { return }
-            if repoKey == self.activeTerminalRepoKey,
-               (self.activeSidebarTab == .agentSessions || self.showTerminalOverlay) {
-                self.refreshAgentSessions(force: true)
+            if repoKey == self.activeTerminalRepoKey {
+                if !self.terminalManager.hasRunningUnboundAgentSessionTabs(for: repoKey) {
+                    self.stopPendingAgentSessionPolling()
+                }
+                if self.activeSidebarTab == .agentSessions || self.showTerminalOverlay {
+                    self.refreshAgentSessions(force: true)
+                }
             }
+        }
+        self.agentSessionStore.onRefreshCompleted = { [weak self] normalizedDirectory, groups in
+            self?.reconcilePendingAgentSessionTabs(forDirectory: normalizedDirectory, groups: groups)
         }
         if isDetachedEditorWindow {
             if let saved = UserDefaults.standard.object(forKey: markdownAllowRemoteImagesDefaultsKey) as? Bool {
@@ -1123,6 +1132,7 @@ final class AppState {
         }
         if tab == .agentSessions {
             refreshAgentSessions(force: false)
+            startPendingAgentSessionPollingIfNeeded()
         }
     }
 
@@ -1193,11 +1203,11 @@ final class AppState {
         }
     }
 
-    func refreshAgentSessions(force: Bool = false) {
+    func refreshAgentSessions(force: Bool = false, silent: Bool = false) {
         if let repo = activeRepo {
-            agentSessionStore.refresh(directory: repo.path, isRemote: repo.isRemote, force: force)
+            agentSessionStore.refresh(directory: repo.path, isRemote: repo.isRemote, force: force, silent: silent)
         } else {
-            agentSessionStore.refresh(directory: activeTerminalWorkingDirectory, isRemote: false, force: force)
+            agentSessionStore.refresh(directory: activeTerminalWorkingDirectory, isRemote: false, force: force, silent: silent)
         }
     }
 
@@ -1291,6 +1301,15 @@ final class AppState {
         }
         showTerminalOverlay = true
 
+        let knownSessionIDs = Set(
+            agentSessionStore.groups
+                .first(where: { $0.id == groupID })?
+                .sessions
+                .map(\.sessionID) ?? []
+        )
+        let startedAt = Date()
+        agentSessionStore.selectedSessionID = nil
+
         let tab = terminalManager.launchAgentSessionTab(
             for: activeTerminalRepoKey,
             workingDirectory: workingDir,
@@ -1299,12 +1318,131 @@ final class AppState {
             title: "\(displayName) · 新会话",
             shellCommand: command,
             fontSize: editorFontSize,
-            startProcess: startProcess
+            startProcess: startProcess,
+            groupID: groupID,
+            knownSessionIDs: knownSessionIDs,
+            startedAt: startedAt
         )
+        startPendingAgentSessionPollingIfNeeded()
         if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: false)
         }
         return tab
+    }
+
+    private func reconcilePendingAgentSessionTabs(
+        forDirectory normalizedDirectory: String,
+        groups: [AgentSessionStore.SourceGroup]
+    ) {
+        guard activeRepo?.isRemote != true else { return }
+        let activeDir = activeRepo?.path ?? activeTerminalWorkingDirectory
+        let normalizedActiveDir = AgentSessionPathMatcher.normalizePath(activeDir)
+        guard normalizedDirectory == normalizedActiveDir else { return }
+
+        let repoKey = activeTerminalRepoKey
+        let overlayTabs = terminalManager.tabs(for: repoKey, pane: .overlay)
+        let selectedOverlayTabID = terminalManager.selectedTab(for: repoKey, pane: .overlay)?.id
+        let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+
+        var boundKeys: Set<String> = []
+        for tab in overlayTabs {
+            guard case let .agentSession(tabSource, sessionID) = tab.kind,
+                  let sessionID else {
+                continue
+            }
+            let runtimeKey = "\(tabSource.rawValue):\(sessionID)"
+            boundKeys.insert(runtimeKey)
+            let matchedGroup = tab.agentSessionGroupID.flatMap { groupsByID[$0] }
+                ?? groups.first(where: { $0.source == tabSource })
+            if let matchedItem = matchedGroup?.sessions.first(where: { $0.runtimeKey == runtimeKey }) {
+                terminalManager.updateFallbackAgentSessionTitle(tabID: tab.id, repoKey: repoKey, item: matchedItem)
+            }
+        }
+
+        let unboundTabs = overlayTabs
+            .filter(\.isUnboundAgentSessionTab)
+            .sorted { lhs, rhs in
+                let lhsSelectedRunning = (lhs.id == selectedOverlayTabID && lhs.isRunning)
+                let rhsSelectedRunning = (rhs.id == selectedOverlayTabID && rhs.isRunning)
+                if lhsSelectedRunning != rhsSelectedRunning {
+                    return lhsSelectedRunning
+                }
+                if lhs.isRunning != rhs.isRunning {
+                    return lhs.isRunning
+                }
+                let lhsStart = lhs.pendingSessionStartedAt ?? .distantPast
+                let rhsStart = rhs.pendingSessionStartedAt ?? .distantPast
+                if lhsStart != rhsStart {
+                    return lhsStart < rhsStart
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+
+        let timestampTolerance: TimeInterval = 5.0
+        for tab in unboundTabs {
+            guard let tabSource = tab.agentSessionSource else { continue }
+            let matchedGroup = tab.agentSessionGroupID.flatMap { groupsByID[$0] }
+                ?? groups.first(where: { $0.source == tabSource })
+            guard let group = matchedGroup else { continue }
+
+            let startedAt = tab.pendingSessionStartedAt ?? .distantPast
+            let candidates = group.sessions.filter { item in
+                !item.isGitWishUtilitySession
+                    && item.source == tabSource
+                    && !tab.pendingKnownSessionIDs.contains(item.sessionID)
+                    && !boundKeys.contains(item.runtimeKey)
+                    && item.updatedAt.timeIntervalSince(startedAt) >= -timestampTolerance
+            }
+            let picked: AgentSessionItem?
+            if tab.id == selectedOverlayTabID {
+                picked = candidates.max(by: { $0.updatedAt < $1.updatedAt })
+            } else {
+                picked = candidates.min(by: { $0.updatedAt < $1.updatedAt })
+            }
+            guard let matchedItem = picked else { continue }
+
+            if terminalManager.bindAgentSession(tabID: tab.id, repoKey: repoKey, item: matchedItem) {
+                boundKeys.insert(matchedItem.runtimeKey)
+                if tab.id == selectedOverlayTabID {
+                    agentSessionStore.selectedSessionID = matchedItem.id
+                }
+            }
+        }
+
+        if !terminalManager.hasRunningUnboundAgentSessionTabs(for: repoKey) {
+            stopPendingAgentSessionPolling()
+        }
+    }
+
+    private func startPendingAgentSessionPollingIfNeeded() {
+        guard activeRepo?.isRemote != true,
+              terminalManager.hasRunningUnboundAgentSessionTabs(for: activeTerminalRepoKey) else {
+            stopPendingAgentSessionPolling()
+            return
+        }
+        guard pendingAgentSessionPollTask == nil else { return }
+
+        pendingAgentSessionPollTask = Task { @MainActor [weak self] in
+            defer { self?.pendingAgentSessionPollTask = nil }
+            while !Task.isCancelled {
+                guard let self else { break }
+                let interval = self.pendingAgentSessionPollInterval
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled else { break }
+                guard self.activeRepo?.isRemote != true,
+                      self.terminalManager.hasRunningUnboundAgentSessionTabs(for: self.activeTerminalRepoKey) else {
+                    break
+                }
+                if self.activeSidebarTab == .agentSessions || self.showTerminalOverlay {
+                    self.refreshAgentSessions(force: true, silent: true)
+                }
+            }
+        }
+    }
+
+    private func stopPendingAgentSessionPolling() {
+        pendingAgentSessionPollTask?.cancel()
+        pendingAgentSessionPollTask = nil
     }
 
     func copyAgentSessionID(_ item: AgentSessionItem) {
@@ -1863,6 +2001,17 @@ final class AppState {
             activeBottomPanel = .terminal
             showBottomPanel = true
             UserDefaults.standard.set(true, forKey: showLogPanelDefaultsKey)
+            if let tab = terminalManager.selectedTab(for: activeTerminalRepoKey, pane: .overlay),
+               case let .agentSession(source, sessionID) = tab.kind,
+               let sessionID {
+                let runtimeKey = "\(source.rawValue):\(sessionID)"
+                let matchedID = agentSessionStore.groups
+                    .flatMap(\.sessions)
+                    .first(where: { $0.runtimeKey == runtimeKey })?.id
+                agentSessionStore.selectedSessionID = matchedID
+            } else {
+                agentSessionStore.selectedSessionID = nil
+            }
             if activeSidebarTab == .agentSessions {
                 refreshAgentSessions(force: false)
             }
@@ -1871,6 +2020,9 @@ final class AppState {
 
     func closeTerminalTab(id: UUID, pane: TerminalPane = .overlay) {
         let wasLast = terminalManager.closeTab(id: id, for: activeTerminalRepoKey)
+        if pane == .overlay && !terminalManager.hasRunningUnboundAgentSessionTabs(for: activeTerminalRepoKey) {
+            stopPendingAgentSessionPolling()
+        }
         if wasLast {
             if pane == .overlay {
                 showTerminalOverlay = false
@@ -1905,6 +2057,7 @@ final class AppState {
     }
 
     func terminateAllTerminals() {
+        stopPendingAgentSessionPolling()
         terminalManager.terminateAllSessions()
     }
 
@@ -3095,6 +3248,7 @@ final class AppState {
         guard activeRepoID != id else { return }
         saveCommitDraft(for: activeRepoID)
         // Release heavy caches from previous repo to keep memory flat across many repos
+        stopPendingAgentSessionPolling()
         fileWatcher.stop()
         clearActiveCaches()
         agentSessionStore.cancelAndReleaseCache()
@@ -3113,6 +3267,7 @@ final class AppState {
         if activeSidebarTab == .agentSessions {
             refreshAgentSessions(force: true)
         }
+        startPendingAgentSessionPollingIfNeeded()
         await refreshActiveRepo(forceReloadLog: true)
         startWatchingActiveRepo()
     }

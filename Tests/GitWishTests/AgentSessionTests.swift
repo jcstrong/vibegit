@@ -181,6 +181,90 @@ struct AgentSessionTests {
         #expect(rows2[1]["label"]?.stringValue == "second")
     }
 
+    @Test("ReadOnlySQLite reads closed WAL database without -shm file (avoids SQLITE_CANTOPEN 14)")
+    func readOnlySQLiteReadsClosedWALWithoutSHM() throws {
+        let dir = try makeTempDirectory(prefix: "wal-closed-test")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("closed.db")
+
+        var writerDB: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &writerDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let setup = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE items (id TEXT PRIMARY KEY, label TEXT);
+        INSERT INTO items VALUES ('1', 'persisted');
+        PRAGMA wal_checkpoint(TRUNCATE);
+        """
+        #expect(sqlite3_exec(writerDB, setup, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(writerDB)
+
+        let shmPath = dbURL.path + "-shm"
+        let walPath = dbURL.path + "-wal"
+        // Simulate clean WAL teardown where -shm (and -wal) are absent.
+        // Note: on macOS, SQLite's sqlite3_close may leave -shm/-wal until removed externally or by the CLI.
+        try? FileManager.default.removeItem(atPath: shmPath)
+        try? FileManager.default.removeItem(atPath: walPath)
+        #expect(!FileManager.default.fileExists(atPath: shmPath))
+
+        // Confirm raw SQLITE_OPEN_READONLY reproduces SQLITE_CANTOPEN (14) in this state.
+        var rawRO: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &rawRO, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK)
+        var rawStmt: OpaquePointer?
+        let rawPrepRC = sqlite3_prepare_v2(rawRO, "PRAGMA table_info(\"items\")", -1, &rawStmt, nil)
+        #expect(rawPrepRC == SQLITE_CANTOPEN)
+        if let rawStmt { sqlite3_finalize(rawStmt) }
+        sqlite3_close(rawRO)
+
+        let (columns, rows) = try ReadOnlySQLite.withConnection(at: dbURL.path) { conn in
+            let cols = try conn.tableColumns(table: "items")
+            let data = try conn.query("SELECT id, label FROM items ORDER BY id")
+            return (cols, data)
+        }
+        #expect(columns.contains("id"))
+        #expect(columns.contains("label"))
+        #expect(rows.count == 1)
+        #expect(rows[0]["label"]?.stringValue == "persisted")
+        #expect(!FileManager.default.fileExists(atPath: shmPath))
+    }
+
+    @Test("ReadOnlySQLite recovers uncheckpointed WAL data when -wal is non-empty and -shm is missing")
+    func readOnlySQLiteRecoversNonEmptyWALWithoutSHM() throws {
+        let srcDir = try makeTempDirectory(prefix: "wal-src-test")
+        let dstDir = try makeTempDirectory(prefix: "wal-dst-test")
+        defer {
+            try? FileManager.default.removeItem(at: srcDir)
+            try? FileManager.default.removeItem(at: dstDir)
+        }
+        let srcDBURL = srcDir.appendingPathComponent("active.db")
+        let dstDBURL = dstDir.appendingPathComponent("active.db")
+
+        var writerDB: OpaquePointer?
+        #expect(sqlite3_open_v2(srcDBURL.path, &writerDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        defer { if let writerDB { sqlite3_close(writerDB) } }
+
+        let setup = """
+        PRAGMA journal_mode=WAL;
+        PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE items (id TEXT PRIMARY KEY, label TEXT);
+        INSERT INTO items VALUES ('1', 'base');
+        """
+        #expect(sqlite3_exec(writerDB, setup, nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(writerDB, "PRAGMA wal_checkpoint(FULL);", nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(writerDB, "INSERT INTO items VALUES ('2', 'wal-only');", nil, nil, nil) == SQLITE_OK)
+
+        let fm = FileManager.default
+        try fm.copyItem(at: srcDBURL, to: dstDBURL)
+        try fm.copyItem(at: URL(fileURLWithPath: srcDBURL.path + "-wal"), to: URL(fileURLWithPath: dstDBURL.path + "-wal"))
+        #expect(!fm.fileExists(atPath: dstDBURL.path + "-shm"))
+
+        let rows = try ReadOnlySQLite.withConnection(at: dstDBURL.path) { conn in
+            try conn.query("SELECT id, label FROM items ORDER BY id")
+        }
+        #expect(rows.count == 2)
+        #expect(rows[0]["label"]?.stringValue == "base")
+        #expect(rows[1]["label"]?.stringValue == "wal-only")
+    }
+
     @Test("OpenCode validates columns, filters parent/archived, and parses millisecond timestamps")
     func openCodeSchemaAndFilters() async throws {
         let fixtures = try fixtureRootURL()
@@ -2204,5 +2288,274 @@ struct AgentSessionTests {
         #expect(state.batchCommitProgress == nil)
         #expect(state.errorMessage == nil)
         #expect(state.statusBanner?.contains("已取消按 Session 依次提交") == true)
+    }
+
+    // MARK: - New Session Auto-Discovery & Tab Binding
+
+    private actor MutableStubProvider: AgentSessionProvider {
+        nonisolated let id: String
+        nonisolated let source: AgentSessionSource
+        nonisolated let displayName: String
+        nonisolated let homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        nonisolated let executableOverride: String? = nil
+        nonisolated let dataDirectoryOverride: URL? = nil
+
+        var sessions: [AgentSessionItem]
+        var fetchDelay: Duration?
+        var fetchCount = 0
+
+        init(id: String, source: AgentSessionSource, sessions: [AgentSessionItem] = [], fetchDelay: Duration? = nil) {
+            self.id = id
+            self.source = source
+            self.displayName = source.displayName
+            self.sessions = sessions
+            self.fetchDelay = fetchDelay
+        }
+
+        func setSessions(_ sessions: [AgentSessionItem]) {
+            self.sessions = sessions
+        }
+
+        func appendSession(_ item: AgentSessionItem) {
+            self.sessions.append(item)
+        }
+
+        func fetchSessions(query: AgentSessionQuery) async throws -> [AgentSessionItem] {
+            fetchCount += 1
+            if let fetchDelay {
+                try? await Task.sleep(for: fetchDelay)
+            }
+            return sessions
+        }
+
+        nonisolated func resumeCommand(for item: AgentSessionItem) -> String {
+            "stub --resume \(AgentBridge.shellSingleQuoted(item.sessionID))"
+        }
+
+        nonisolated func newSessionCommand(in directory: String) -> String {
+            "stub"
+        }
+    }
+
+    @Test("New Agent session tab auto-discovers via polling, binds session ID, shows running state, and avoids duplicate tab on click")
+    @MainActor
+    func newAgentSessionAutoDiscoversAndBindsViaPolling() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let workingDir = NSHomeDirectory()
+        let oldItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-old",
+            title: "Existing Session",
+            directory: workingDir,
+            updatedAt: Date().addingTimeInterval(-120)
+        )
+        let provider = MutableStubProvider(id: "claude", source: .claude, sessions: [oldItem])
+        let store = AgentSessionStore(providers: [provider])
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            agentSessionStore: store
+        )
+        defer { state.terminateAllTerminals() }
+
+        state.selectSidebarTab(.agentSessions)
+        await state.agentSessionStore.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+        #expect(state.agentSessionStore.groups.first?.sessions.map(\.sessionID) == ["sess-old"])
+
+        state.pendingAgentSessionPollInterval = .milliseconds(30)
+        let repoKey = state.activeTerminalRepoKey
+        let tab = try #require(
+            state.startNewAgentSession(
+                groupID: "claude",
+                source: .claude,
+                displayName: "Claude Code",
+                startProcess: false
+            )
+        )
+        #expect(tab.agentSessionID == nil)
+        #expect(tab.isUnboundAgentSessionTab == true)
+        #expect(state.agentSessionStore.selectedSessionID == nil)
+
+        // Ensure old session is NOT bound even after a refresh.
+        await state.agentSessionStore.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+        #expect(tab.agentSessionID == nil)
+
+        // Simulate CLI persisting a new session after the user sends the first message.
+        let newItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-new",
+            title: "Fix login bug",
+            directory: workingDir,
+            updatedAt: Date()
+        )
+        await provider.appendSession(newItem)
+
+        // Wait for background polling to discover and bind without manual refresh.
+        for _ in 0..<50 where tab.agentSessionID != "sess-new" {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(state.agentSessionStore.groups.first?.sessions.contains(where: { $0.sessionID == "sess-new" }) == true)
+        #expect(tab.agentSessionID == "sess-new")
+        #expect(tab.isUnboundAgentSessionTab == false)
+        #expect(tab.title.contains("Fix login bug"))
+        #expect(state.terminalManager.runningAgentSessionKeys(for: repoKey).contains("claude:sess-new"))
+        #expect(state.agentSessionStore.selectedSessionID == newItem.id)
+
+        // Clicking the newly appeared session in the sidebar must reuse the existing tab.
+        let reopened = state.openAgentSession(newItem, startProcess: false)
+        #expect(reopened?.id == tab.id)
+        #expect(state.terminalManager.tabs(for: repoKey, pane: .overlay).count == 1)
+    }
+
+    @Test("Manual refresh binds newly created unbound Agent session tab and prevents duplicate tab")
+    @MainActor
+    func manualRefreshBindsUnboundAgentSessionTab() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let workingDir = NSHomeDirectory()
+        let provider = MutableStubProvider(id: "claude", source: .claude, sessions: [])
+        let store = AgentSessionStore(providers: [provider])
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            agentSessionStore: store
+        )
+        defer { state.terminateAllTerminals() }
+
+        state.selectSidebarTab(.agentSessions)
+        state.pendingAgentSessionPollInterval = .seconds(60)
+        let repoKey = state.activeTerminalRepoKey
+
+        let tab = try #require(
+            state.startNewAgentSession(
+                groupID: "claude",
+                source: .claude,
+                displayName: "Claude Code",
+                startProcess: false
+            )
+        )
+        #expect(tab.agentSessionID == nil)
+
+        let manualItem = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-manual",
+            title: "Manual Refresh Session",
+            directory: workingDir,
+            updatedAt: Date()
+        )
+        await provider.setSessions([manualItem])
+
+        await state.agentSessionStore.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+        #expect(tab.agentSessionID == "sess-manual")
+        #expect(state.terminalManager.runningAgentSessionKeys(for: repoKey).contains("claude:sess-manual"))
+        #expect(state.agentSessionStore.selectedSessionID == manualItem.id)
+
+        let reopened = state.openAgentSession(manualItem, startProcess: false)
+        #expect(reopened?.id == tab.id)
+        #expect(state.terminalManager.tabs(for: repoKey, pane: .overlay).count == 1)
+    }
+
+    @Test("Silent refresh does not toggle isLoading on store or groups")
+    @MainActor
+    func silentRefreshDoesNotToggleLoadingFlags() async throws {
+        let workingDir = NSHomeDirectory()
+        let item = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-silent-1",
+            title: "Initial",
+            directory: workingDir,
+            updatedAt: Date()
+        )
+        let provider = MutableStubProvider(id: "claude", source: .claude, sessions: [item], fetchDelay: .milliseconds(80))
+        let store = AgentSessionStore(providers: [provider])
+
+        await store.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+        #expect(store.isLoading == false)
+        #expect(store.groups.first?.isLoading == false)
+
+        store.refresh(directory: workingDir, isRemote: false, force: true, silent: true)
+        #expect(store.isLoading == false)
+        #expect(store.groups.first?.isLoading == false)
+
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(store.isLoading == false)
+        #expect(store.groups.first?.isLoading == false)
+
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(store.isLoading == false)
+        #expect(store.groups.first?.isLoading == false)
+        #expect(await provider.fetchCount == 2)
+    }
+
+    @Test("Multiple unbound Agent session tabs bind selected tab first and keep remaining tab unbound until a second session appears")
+    @MainActor
+    func multipleUnboundTabsBindSelectedFirst() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let workingDir = NSHomeDirectory()
+        let provider = MutableStubProvider(id: "claude", source: .claude, sessions: [])
+        let store = AgentSessionStore(providers: [provider])
+        let state = AppState(
+            repoDefaults: defaults,
+            autoLoadSavedRepos: false,
+            agentSessionStore: store
+        )
+        defer { state.terminateAllTerminals() }
+
+        state.selectSidebarTab(.agentSessions)
+        state.pendingAgentSessionPollInterval = .seconds(60)
+        let repoKey = state.activeTerminalRepoKey
+
+        let tab1 = try #require(
+            state.startNewAgentSession(
+                groupID: "claude",
+                source: .claude,
+                displayName: "Claude Code",
+                startProcess: false
+            )
+        )
+        let tab2 = try #require(
+            state.startNewAgentSession(
+                groupID: "claude",
+                source: .claude,
+                displayName: "Claude Code",
+                startProcess: false
+            )
+        )
+        // tab2 is currently selected.
+        #expect(state.terminalManager.selectedTab(for: repoKey, pane: .overlay)?.id == tab2.id)
+
+        let firstNew = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-multi-1",
+            title: "First New",
+            directory: workingDir,
+            updatedAt: Date()
+        )
+        await provider.setSessions([firstNew])
+        await state.agentSessionStore.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+
+        #expect(tab2.agentSessionID == "sess-multi-1")
+        #expect(tab1.agentSessionID == nil)
+        #expect(state.agentSessionStore.selectedSessionID == firstNew.id)
+
+        let secondNew = AgentSessionItem(
+            source: .claude,
+            sessionID: "sess-multi-2",
+            title: "Second New",
+            directory: workingDir,
+            updatedAt: Date().addingTimeInterval(1)
+        )
+        await provider.setSessions([firstNew, secondNew])
+        await state.agentSessionStore.refreshAndWait(directory: workingDir, isRemote: false, force: true)
+
+        #expect(tab2.agentSessionID == "sess-multi-1")
+        #expect(tab1.agentSessionID == "sess-multi-2")
+        #expect(state.terminalManager.hasRunningUnboundAgentSessionTabs(for: repoKey) == false)
     }
 }

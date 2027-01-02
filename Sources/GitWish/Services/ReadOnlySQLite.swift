@@ -61,8 +61,11 @@ enum SQLiteValue: Sendable, Equatable {
 // MARK: - ReadOnlySQLite
 
 /// Strictly read-only SQLite wrapper using `SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`
-/// and a 2000ms busy timeout. Intentionally NEVER passes `immutable=1` so WAL databases
-/// reflect recent commits from live CLI processes. Connections are opened and closed per call.
+/// and a 2000ms busy timeout. Prefers normal read-only mode (without `immutable=1`) so
+/// live WAL commits are visible. When SQLite returns `SQLITE_CANTOPEN` (14) because a
+/// WAL database lacks its `-shm` file after the writer exited, recovers via either a
+/// `PRAGMA query_only = ON` read-write connection (when a non-empty `-wal` exists) or
+/// a read-only `immutable=1` URI (when `-wal` is absent or empty).
 struct ReadOnlySQLite: Sendable {
     static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -75,9 +78,48 @@ struct ReadOnlySQLite: Sendable {
             throw ReadOnlySQLiteError.fileNotFound(path)
         }
 
+        do {
+            return try openAndRun(
+                target: path,
+                flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                busyTimeoutMs: busyTimeoutMs,
+                enforceQueryOnly: false,
+                body
+            )
+        } catch where isCantOpenError(error) {
+            if hasNonEmptyWAL(at: path) {
+                do {
+                    return try openAndRun(
+                        target: path,
+                        flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX,
+                        busyTimeoutMs: busyTimeoutMs,
+                        enforceQueryOnly: true,
+                        body
+                    )
+                } catch is ReadOnlySQLiteError {
+                    // Fall through to read-only immutable URI below.
+                }
+            }
+
+            return try openAndRun(
+                target: immutableURI(for: path),
+                flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+                busyTimeoutMs: busyTimeoutMs,
+                enforceQueryOnly: false,
+                body
+            )
+        }
+    }
+
+    private static func openAndRun<T>(
+        target: String,
+        flags: Int32,
+        busyTimeoutMs: Int32,
+        enforceQueryOnly: Bool,
+        _ body: (ReadOnlySQLiteConnection) throws -> T
+    ) throws -> T {
         var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        let openRC = sqlite3_open_v2(path, &db, flags, nil)
+        let openRC = sqlite3_open_v2(target, &db, flags, nil)
         guard openRC == SQLITE_OK, let handle = db else {
             let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
             if let db {
@@ -91,8 +133,40 @@ struct ReadOnlySQLite: Sendable {
         }
 
         sqlite3_busy_timeout(handle, busyTimeoutMs)
+        if enforceQueryOnly {
+            let rc = sqlite3_exec(handle, "PRAGMA query_only = ON;", nil, nil, nil)
+            guard rc == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(handle))
+                throw ReadOnlySQLiteError.prepareFailed(code: rc, message: msg)
+            }
+        }
         let connection = ReadOnlySQLiteConnection(handle: handle)
         return try body(connection)
+    }
+
+    private static func isCantOpenError(_ error: Error) -> Bool {
+        guard let sqliteError = error as? ReadOnlySQLiteError else { return false }
+        switch sqliteError {
+        case let .openFailed(code, _),
+             let .prepareFailed(code, _),
+             let .stepFailed(code, _):
+            return code == SQLITE_CANTOPEN
+        case .fileNotFound:
+            return false
+        }
+    }
+
+    private static func hasNonEmptyWAL(at path: String) -> Bool {
+        let walPath = path + "-wal"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: walPath),
+              let size = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return size.int64Value > 0
+    }
+
+    private static func immutableURI(for path: String) -> String {
+        URL(fileURLWithPath: path).absoluteString + "?immutable=1"
     }
 }
 

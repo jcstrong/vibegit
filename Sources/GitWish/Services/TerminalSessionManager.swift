@@ -22,11 +22,16 @@ final class TerminalTab: Identifiable {
     let repoKey: String
     let workingDirectory: String
     let pane: TerminalPane
-    let kind: TerminalTabKind
+    var kind: TerminalTabKind
     var title: String
     var isRunning: Bool
     var exitCode: Int32?
     let terminalView: LocalProcessTerminalView
+
+    // Agent session binding state (used when launching a new unbound session tab)
+    var agentSessionGroupID: String?
+    var pendingSessionStartedAt: Date?
+    var pendingKnownSessionIDs: Set<String> = []
 
     // Multi-step workflow & lifecycle runtime state
     var runConfigMode: RunTaskMode?
@@ -74,6 +79,13 @@ final class TerminalTab: Identifiable {
             return sessionID
         }
         return nil
+    }
+
+    var isUnboundAgentSessionTab: Bool {
+        if case let .agentSession(_, sessionID) = kind {
+            return sessionID == nil
+        }
+        return false
     }
 
     var stepSummaryText: String? {
@@ -203,6 +215,42 @@ final class TerminalSessionManager {
             }
             return "\(source.rawValue):\(sessionID)"
         })
+    }
+
+    func hasRunningUnboundAgentSessionTabs(for repoKey: String) -> Bool {
+        tabs(for: repoKey, pane: .overlay).contains { $0.isRunning && $0.isUnboundAgentSessionTab }
+    }
+
+    @discardableResult
+    func bindAgentSession(tabID: UUID, repoKey: String, item: AgentSessionItem) -> Bool {
+        guard let tab = tabs(for: repoKey, pane: .overlay).first(where: { $0.id == tabID }),
+              case let .agentSession(tabSource, nil) = tab.kind,
+              tabSource == item.source else {
+            return false
+        }
+        tab.kind = .agentSession(source: item.source, sessionID: item.sessionID)
+        let shortTitle = AgentSessionPathMatcher.sanitizeTitle(item.title, fallback: item.sessionID, maxLength: 24)
+        tab.title = "\(item.source.displayName) · \(shortTitle)"
+        tab.pendingSessionStartedAt = nil
+        tab.pendingKnownSessionIDs = []
+        return true
+    }
+
+    func updateFallbackAgentSessionTitle(tabID: UUID, repoKey: String, item: AgentSessionItem) {
+        guard let tab = tabs(for: repoKey, pane: .overlay).first(where: { $0.id == tabID }),
+              case let .agentSession(tabSource, tabSessionID) = tab.kind,
+              tabSource == item.source,
+              tabSessionID == item.sessionID else {
+            return
+        }
+        let fallbackShort = AgentSessionPathMatcher.sanitizeTitle(nil, fallback: item.sessionID, maxLength: 24)
+        let fallbackTitle = "\(item.source.displayName) · \(fallbackShort)"
+        let trimmedItemTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tab.title == fallbackTitle, !trimmedItemTitle.isEmpty, trimmedItemTitle != item.sessionID else {
+            return
+        }
+        let shortTitle = AgentSessionPathMatcher.sanitizeTitle(item.title, fallback: item.sessionID, maxLength: 24)
+        tab.title = "\(item.source.displayName) · \(shortTitle)"
     }
 
     func selectedTab(for repoKey: String) -> TerminalTab? {
@@ -370,7 +418,10 @@ final class TerminalSessionManager {
         title: String,
         shellCommand: String,
         fontSize: CGFloat,
-        startProcess: Bool = true
+        startProcess: Bool = true,
+        groupID: String? = nil,
+        knownSessionIDs: Set<String> = [],
+        startedAt: Date = Date()
     ) -> TerminalTab {
         let shellPath = resolveLoginShell()
         let effectiveAppearance = (NSApp as NSApplication?)?.effectiveAppearance
@@ -387,6 +438,11 @@ final class TerminalSessionManager {
             title: title,
             terminalView: terminalView
         )
+        tab.agentSessionGroupID = groupID ?? source.rawValue
+        if sessionID == nil {
+            tab.pendingSessionStartedAt = startedAt
+            tab.pendingKnownSessionIDs = knownSessionIDs
+        }
         let proxy = TerminalTabDelegateProxy(tab: tab, manager: self)
         tab.delegateProxy = proxy
         terminalView.processDelegate = proxy

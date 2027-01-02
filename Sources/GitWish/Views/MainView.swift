@@ -3,6 +3,7 @@ import AppKit
 
 struct MainView: View {
     @Environment(AppState.self) private var appState
+    @Environment(AppCoordinator.self) private var coordinator: AppCoordinator?
     @State private var isDropTargeted = false
     @State private var doubleShiftTracker = DoubleShiftTracker()
     @State private var doubleShiftMonitor: Any?
@@ -136,6 +137,19 @@ struct MainView: View {
         }
         .sheet(isPresented: $state.showCherryPickSheet) {
             CherryPickSheet(isPresented: $state.showCherryPickSheet)
+                .environment(appState)
+        }
+        .sheet(item: $state.pendingWorktreeCreateRequest) { request in
+            WorktreeCreateSheetView(request: request)
+                .environment(appState)
+                .environment(coordinator)
+        }
+        .sheet(item: $state.pendingWorktreeRenameRequest) { request in
+            WorktreeRenameSheetView(request: request)
+                .environment(appState)
+        }
+        .sheet(item: $state.pendingWorktreeDeleteRequest) { request in
+            WorktreeDeleteConfirmSheetView(request: request)
                 .environment(appState)
         }
         .alert("当前文件有未保存的修改", isPresented: $state.showUnsavedChangesAlert) {

@@ -705,6 +705,11 @@ struct GitRunner: Sendable {
         var currentPath: String?
         var currentHead = ""
         var currentBranch = "detached"
+        var currentDetached = false
+        var currentLocked = false
+        var currentLockReason: String?
+        var currentPrunable = false
+        var currentPrunableReason: String?
 
         func flush() {
             guard let wtPath = currentPath else { return }
@@ -713,11 +718,21 @@ struct GitRunner: Sendable {
                 path: wtPath,
                 branch: currentBranch,
                 head: currentHead,
-                isMain: isMain
+                isMain: isMain,
+                isDetached: currentDetached,
+                isLocked: currentLocked,
+                lockReason: currentLockReason,
+                isPrunable: currentPrunable,
+                prunableReason: currentPrunableReason
             ))
             currentPath = nil
             currentHead = ""
             currentBranch = "detached"
+            currentDetached = false
+            currentLocked = false
+            currentLockReason = nil
+            currentPrunable = false
+            currentPrunableReason = nil
         }
 
         for line in raw.components(separatedBy: .newlines) {
@@ -736,12 +751,169 @@ struct GitRunner: Sendable {
                 } else {
                     currentBranch = ref
                 }
+                currentDetached = false
             } else if line == "detached" {
                 currentBranch = "detached"
+                currentDetached = true
+            } else if line == "locked" {
+                currentLocked = true
+                currentLockReason = nil
+            } else if line.hasPrefix("locked ") {
+                currentLocked = true
+                let reason = String(line.dropFirst("locked ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                currentLockReason = reason.isEmpty ? nil : reason
+            } else if line == "prunable" {
+                currentPrunable = true
+                currentPrunableReason = nil
+            } else if line.hasPrefix("prunable ") {
+                currentPrunable = true
+                let reason = String(line.dropFirst("prunable ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                currentPrunableReason = reason.isEmpty ? nil : reason
             }
         }
         flush()
         return result
+    }
+
+    func aheadBehindRefs(at path: String, baseRef: String, targetRef: String) async -> AheadBehind {
+        guard !baseRef.isEmpty, !targetRef.isEmpty else { return .zero }
+        guard let output = try? await run(
+            in: path,
+            arguments: ["rev-list", "--left-right", "--count", "\(targetRef)...\(baseRef)"]
+        ), output.exitCode == 0 else {
+            return .zero
+        }
+        let raw = (String(data: output.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = raw.split(whereSeparator: { $0.isWhitespace })
+        guard parts.count >= 2, let ahead = Int(parts[0]), let behind = Int(parts[1]) else {
+            return .zero
+        }
+        return AheadBehind(ahead: ahead, behind: behind)
+    }
+
+    func addWorktree(
+        at repoPath: String,
+        destinationPath: String,
+        newBranch: String? = nil,
+        existingBranch: BranchInfo? = nil,
+        startPoint: String? = nil
+    ) async throws {
+        let trimmedDest = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDest.isEmpty else {
+            throw GitError.invalidInput("Worktree 目录路径不能为空")
+        }
+
+        if !isRemote {
+            let parentURL = URL(fileURLWithPath: trimmedDest).deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: parentURL.path) {
+                do {
+                    try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+                } catch {
+                    throw GitError.fileIOFailed("无法创建父目录 \(parentURL.path)：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        if let newBranch = newBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !newBranch.isEmpty {
+            guard !newBranch.hasPrefix("-") else {
+                throw GitError.invalidInput("分支名称不能以 '-' 开头")
+            }
+            var args = ["worktree", "add", "-b", newBranch, trimmedDest]
+            if let start = startPoint?.trimmingCharacters(in: .whitespacesAndNewlines), !start.isEmpty {
+                args.append(start)
+            }
+            _ = try await runString(in: repoPath, arguments: args)
+            return
+        }
+
+        if let existingBranch {
+            if existingBranch.isRemote {
+                let parts = existingBranch.name.split(separator: "/", maxSplits: 1)
+                let localName = parts.count == 2 ? String(parts[1]) : existingBranch.name
+                let verify = try await run(
+                    in: repoPath,
+                    arguments: ["show-ref", "--verify", "--quiet", "refs/heads/\(localName)"]
+                )
+                if verify.exitCode == 0 {
+                    _ = try await runString(in: repoPath, arguments: ["worktree", "add", trimmedDest, localName])
+                } else {
+                    _ = try await runString(
+                        in: repoPath,
+                        arguments: ["worktree", "add", "--track", "-b", localName, trimmedDest, existingBranch.name]
+                    )
+                }
+            } else {
+                _ = try await runString(in: repoPath, arguments: ["worktree", "add", trimmedDest, existingBranch.name])
+            }
+            return
+        }
+
+        throw GitError.invalidInput("请指定新分支名或已有分支")
+    }
+
+    func renameBranch(at repoPath: String, oldName: String, newName: String) async throws {
+        let trimmedOld = oldName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOld.isEmpty, !trimmedNew.isEmpty else {
+            throw GitError.invalidInput("分支名称不能为空")
+        }
+        guard !trimmedOld.hasPrefix("-"), !trimmedNew.hasPrefix("-") else {
+            throw GitError.invalidInput("分支名称不能以 '-' 开头")
+        }
+        guard trimmedOld != trimmedNew else {
+            throw GitError.invalidInput("新分支名与当前分支名相同")
+        }
+        _ = try await runString(in: repoPath, arguments: ["branch", "-m", trimmedOld, trimmedNew])
+    }
+
+    func moveWorktree(at mainRepoPath: String, from sourcePath: String, to destinationPath: String) async throws {
+        let trimmedSource = sourcePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDest = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSource.isEmpty, !trimmedDest.isEmpty else {
+            throw GitError.invalidInput("Worktree 路径不能为空")
+        }
+        guard WorktreePathHelper.normalizePath(trimmedSource) != WorktreePathHelper.normalizePath(trimmedDest) else {
+            throw GitError.invalidInput("新目录路径与当前路径相同")
+        }
+        if !isRemote {
+            let parentURL = URL(fileURLWithPath: trimmedDest).deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: parentURL.path) {
+                do {
+                    try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+                } catch {
+                    throw GitError.fileIOFailed("无法创建父目录 \(parentURL.path)：\(error.localizedDescription)")
+                }
+            }
+        }
+        _ = try await runString(in: mainRepoPath, arguments: ["worktree", "move", trimmedSource, trimmedDest])
+    }
+
+    func removeWorktree(at mainRepoPath: String, worktreePath: String, force: Bool = false) async throws {
+        let trimmedPath = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            throw GitError.invalidInput("Worktree 路径不能为空")
+        }
+        var args = ["worktree", "remove"]
+        if force {
+            args.append("--force")
+        }
+        args.append(trimmedPath)
+        _ = try await runString(in: mainRepoPath, arguments: args)
+    }
+
+    func pruneWorktrees(at repoPath: String) async throws {
+        _ = try await runString(in: repoPath, arguments: ["worktree", "prune"])
+    }
+
+    func deleteBranch(at repoPath: String, name: String, force: Bool = false) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitError.invalidInput("分支名称不能为空")
+        }
+        guard !trimmed.hasPrefix("-") else {
+            throw GitError.invalidInput("分支名称不能以 '-' 开头")
+        }
+        _ = try await runString(in: repoPath, arguments: ["branch", force ? "-D" : "-d", trimmed])
     }
 
     struct StatusGuardResult: Sendable {

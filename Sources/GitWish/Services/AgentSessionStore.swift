@@ -655,6 +655,37 @@ final class AgentSessionStore {
         return SessionScanResult(matches: sortedMatches, failedProviderIDs: failedProviderIDs)
     }
 
+    struct WorktreeSessionSummary: Equatable, Sendable {
+        let count: Int
+        let latestTitle: String?
+        let latestUpdatedAt: Date?
+    }
+
+    /// Non-mutating session summary lookup for a given directory (used by worktree delete inspection).
+    func inspectSessions(forDirectory directory: String) async -> WorktreeSessionSummary {
+        let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !providers.isEmpty else {
+            return WorktreeSessionSummary(count: 0, latestTitle: nil, latestUpdatedAt: nil)
+        }
+        let normalizedDir = AgentSessionPathMatcher.normalizePath(trimmed, homeDirectory: homeDirectory)
+        let query = AgentSessionQuery(
+            directory: normalizedDir,
+            includeSubdirectories: false,
+            limit: 30,
+            onlyResumableInCLI: false
+        )
+        let groups = await Self.fetchAllConcurrently(providers: providers, query: query)
+        let regularSessions = groups
+            .flatMap(\.sessions)
+            .filter { !$0.isGitWishUtilitySession }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        return WorktreeSessionSummary(
+            count: regularSessions.count,
+            latestTitle: regularSessions.first?.title,
+            latestUpdatedAt: regularSessions.first?.updatedAt
+        )
+    }
+
     private nonisolated static func fetchAllConcurrently(
         providers: [any AgentSessionProvider],
         query: AgentSessionQuery

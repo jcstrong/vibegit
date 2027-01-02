@@ -48,6 +48,33 @@ struct WorktreeInfo: Identifiable, Hashable, Sendable {
     let branch: String
     let head: String
     let isMain: Bool
+    let isDetached: Bool
+    let isLocked: Bool
+    let lockReason: String?
+    let isPrunable: Bool
+    let prunableReason: String?
+
+    init(
+        path: String,
+        branch: String,
+        head: String,
+        isMain: Bool,
+        isDetached: Bool = false,
+        isLocked: Bool = false,
+        lockReason: String? = nil,
+        isPrunable: Bool = false,
+        prunableReason: String? = nil
+    ) {
+        self.path = path
+        self.branch = branch
+        self.head = head
+        self.isMain = isMain
+        self.isDetached = isDetached
+        self.isLocked = isLocked
+        self.lockReason = lockReason
+        self.isPrunable = isPrunable
+        self.prunableReason = prunableReason
+    }
 }
 
 struct AheadBehind: Equatable, Hashable, Sendable {

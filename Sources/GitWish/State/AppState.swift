@@ -228,6 +228,14 @@ final class AppState {
     var isBranchLoading: Bool = false
     var isRemoteOperating: Bool = false
 
+    // Worktree Management
+    var worktreeStatuses: [WorktreeDetailedStatus] = []
+    var isWorktreeStatusLoading: Bool = false
+    var isWorktreeOperating: Bool = false
+    var pendingWorktreeCreateRequest: WorktreeCreateRequest? = nil
+    var pendingWorktreeRenameRequest: WorktreeRenameRequest? = nil
+    var pendingWorktreeDeleteRequest: WorktreeDeleteRequest? = nil
+
     // Commit form
     private struct RepoCommitDraft {
         var message: String
@@ -849,7 +857,11 @@ final class AppState {
     func openBranchPopover() {
         guard activeRepo?.isGitRepo == true else { return }
         showBranchPopover = true
-        Task { await loadBranches() }
+        Task {
+            async let branchesTask: Void = loadBranches()
+            async let worktreesTask: Void = loadWorktreeStatuses()
+            _ = await (branchesTask, worktreesTask)
+        }
     }
 
     func focusCommitMessage() {
@@ -2933,6 +2945,7 @@ final class AppState {
         isLoadingCommitDetail = false
         commitFiles = []
         branches = []
+        worktreeStatuses = []
         lastKnownHeadHash = nil
         lastSelfWriteHashByPath.removeAll()
         externalDiskConflictPath = nil
@@ -3359,10 +3372,638 @@ final class AppState {
             statusBanner = "已创建并切换到分支 \(name)"
             await refreshActiveRepo(forceReloadLog: true)
             await loadBranches()
+            await loadWorktreeStatuses()
             return true
         } catch {
             reportError(error, title: "创建分支失败")
             return false
+        }
+    }
+
+    // MARK: - Worktree Management
+
+    private func resolvePrimaryRepoContext(for repo: RepoItem, worktrees: [WorktreeInfo]) -> (mainPath: String, mainRepoID: String, primaryName: String, workspaceRootPath: String?) {
+        let mainWT = worktrees.first(where: \.isMain)
+        let mainPath = mainWT?.path ?? repo.parentRepoPath ?? repo.path
+        let normalizedMainPath = WorktreePathHelper.normalizePath(mainPath)
+
+        if let matched = repos.first(where: {
+            $0.sshHost == repo.sshHost && WorktreePathHelper.normalizePath($0.path) == normalizedMainPath
+        }) {
+            return (matched.path, matched.id, matched.name, matched.workspaceRootPath)
+        }
+
+        if let parentID = repo.parentRepoPath,
+           let parentRepo = repos.first(where: { $0.id == parentID }) {
+            return (mainPath, parentRepo.id, parentRepo.name, parentRepo.workspaceRootPath)
+        }
+
+        let fallbackLocation = repo.location.withPath(mainPath)
+        let fallbackName = fallbackLocation.lastPathComponent.isEmpty ? repo.name : fallbackLocation.lastPathComponent
+        return (mainPath, fallbackLocation.storageID, fallbackName, repo.workspaceRootPath)
+    }
+
+    func activePrimaryRepoPath() -> String? {
+        guard let repo = activeRepo, repo.isGitRepo else { return nil }
+        if let mainWT = worktreeStatuses.first(where: { $0.info.isMain }) {
+            return mainWT.info.path
+        }
+        return repo.parentRepoPath ?? repo.path
+    }
+
+    func loadWorktreeStatuses() async {
+        guard let repo = activeRepo, repo.isGitRepo else {
+            worktreeStatuses = []
+            return
+        }
+        let repoID = repo.id
+        let runner = gitRunner(for: repo)
+        let isRemote = repo.isRemote
+        let sshHost = repo.sshHost
+        let normalizedActivePath = WorktreePathHelper.normalizePath(repo.path)
+
+        isWorktreeStatusLoading = true
+        defer {
+            if activeRepoID == repoID {
+                isWorktreeStatusLoading = false
+            }
+        }
+
+        let worktrees = await runner.listWorktrees(at: repo.path)
+        guard activeRepoID == repoID else { return }
+
+        guard !worktrees.isEmpty else {
+            worktreeStatuses = []
+            return
+        }
+
+        let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+        let mainWT = worktrees.first(where: \.isMain)
+        let mainPath = mainWT?.path ?? primaryCtx.mainPath
+        let mainBranch: String? = {
+            guard let wt = mainWT, !wt.isDetached, wt.branch != "unborn", !wt.branch.isEmpty else {
+                return nil
+            }
+            return wt.branch
+        }()
+
+        // Pre-snapshot MainActor state into Sendable dictionaries keyed by normalized path
+        var excludedByNormalizedPath: [String: Set<String>] = [:]
+        var runningTerminalByNormalizedPath: [String: Bool] = [:]
+        var runningRunConfigByNormalizedPath: [String: Bool] = [:]
+        for item in repos where item.sshHost == sshHost {
+            let norm = WorktreePathHelper.normalizePath(item.path)
+            if let excluded = excludedVersionPathsByRepoID[item.id] {
+                excludedByNormalizedPath[norm] = excluded
+            }
+            runningTerminalByNormalizedPath[norm] = terminalManager.tabs(for: item.id).contains(where: \.isRunning)
+            runningRunConfigByNormalizedPath[norm] = hasRunningRunConfiguration(for: item.id)
+        }
+        if runningTerminalByNormalizedPath[normalizedActivePath] == nil {
+            runningTerminalByNormalizedPath[normalizedActivePath] = terminalManager.tabs(for: repoID).contains(where: \.isRunning)
+        }
+        if runningRunConfigByNormalizedPath[normalizedActivePath] == nil {
+            runningRunConfigByNormalizedPath[normalizedActivePath] = hasRunningRunConfiguration(for: repoID)
+        }
+
+        let statuses: [WorktreeDetailedStatus] = await withTaskGroup(of: WorktreeDetailedStatus.self) { group in
+            for wt in worktrees {
+                let normWT = WorktreePathHelper.normalizePath(wt.path)
+                let excluded = excludedByNormalizedPath[normWT] ?? []
+                let hasRunningTerminal = runningTerminalByNormalizedPath[normWT] ?? false
+                let hasRunningRunConfig = runningRunConfigByNormalizedPath[normWT] ?? false
+                let isCurrentActive = (normWT == normalizedActivePath)
+                group.addTask {
+                    let directoryExists: Bool
+                    if isRemote {
+                        directoryExists = !wt.isPrunable
+                    } else {
+                        var isDir: ObjCBool = false
+                        directoryExists = FileManager.default.fileExists(atPath: wt.path, isDirectory: &isDir) && isDir.boolValue
+                    }
+
+                    let dirtyCount: Int
+                    if directoryExists && !wt.isPrunable {
+                        let changes = (try? await runner.status(at: wt.path)) ?? []
+                        dirtyCount = changes.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
+                    } else {
+                        dirtyCount = 0
+                    }
+
+                    let ab: AheadBehind
+                    if !wt.isMain, let mainBranch, !mainBranch.isEmpty {
+                        let targetRef = (!wt.isDetached && wt.branch != "detached" && !wt.branch.isEmpty) ? wt.branch : wt.head
+                        if !targetRef.isEmpty {
+                            ab = await runner.aheadBehindRefs(at: mainPath, baseRef: mainBranch, targetRef: targetRef)
+                        } else {
+                            ab = .zero
+                        }
+                    } else {
+                        ab = .zero
+                    }
+
+                    let isMergedIntoMain = !wt.isMain && directoryExists && !wt.isPrunable && mainBranch != nil && ab.ahead == 0
+                    let ownerKind = WorktreeOwnerKind.detect(path: wt.path)
+
+                    return WorktreeDetailedStatus(
+                        info: wt,
+                        isCurrentActive: isCurrentActive,
+                        directoryExists: directoryExists,
+                        dirtyCount: dirtyCount,
+                        aheadBehindMain: ab,
+                        mainBranchName: mainBranch,
+                        isMergedIntoMain: isMergedIntoMain,
+                        ownerKind: ownerKind,
+                        hasRunningTerminal: hasRunningTerminal,
+                        hasRunningRunConfig: hasRunningRunConfig
+                    )
+                }
+            }
+            var collected: [WorktreeDetailedStatus] = []
+            collected.reserveCapacity(worktrees.count)
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        guard activeRepoID == repoID else { return }
+
+        let sorted = statuses.sorted { lhs, rhs in
+            if lhs.info.isMain != rhs.info.isMain { return lhs.info.isMain }
+            func rank(_ status: WorktreeDetailedStatus) -> Int {
+                switch status.healthStatus {
+                case .dirty: return 0
+                case .ahead: return 1
+                case .clean: return 2
+                case .merged: return 3
+                case .missing: return 4
+                }
+            }
+            if lhs.isCurrentActive != rhs.isCurrentActive {
+                return lhs.isCurrentActive
+            }
+            let r1 = rank(lhs)
+            let r2 = rank(rhs)
+            if r1 != r2 { return r1 < r2 }
+            return lhs.branchDisplayTitle.localizedStandardCompare(rhs.branchDisplayTitle) == .orderedAscending
+        }
+
+        worktreeStatuses = sorted
+
+        // Reconcile repos list with discovered worktrees
+        if let primaryIdx = repos.firstIndex(where: { $0.id == primaryCtx.mainRepoID }) {
+            repos[primaryIdx].worktrees = worktrees
+        }
+        for status in sorted {
+            let normPath = WorktreePathHelper.normalizePath(status.info.path)
+            if let idx = repos.firstIndex(where: {
+                $0.sshHost == sshHost && WorktreePathHelper.normalizePath($0.path) == normPath
+            }) {
+                repos[idx].branch = status.branchDisplayTitle
+                repos[idx].dirtyCount = status.dirtyCount
+                if repos[idx].isWorktree {
+                    repos[idx] = RepoItem(
+                        name: "\(primaryCtx.primaryName) [\(status.branchDisplayTitle)]",
+                        path: repos[idx].path,
+                        location: repos[idx].location,
+                        branch: status.branchDisplayTitle,
+                        dirtyCount: status.dirtyCount,
+                        worktrees: repos[idx].worktrees,
+                        isWorktree: true,
+                        parentRepoPath: repos[idx].parentRepoPath ?? primaryCtx.mainRepoID,
+                        isGitRepo: repos[idx].isGitRepo,
+                        aheadBehind: repos[idx].aheadBehind,
+                        workspaceRootPath: repos[idx].workspaceRootPath
+                    )
+                }
+            } else if !status.info.isMain && status.directoryExists && !status.info.isPrunable {
+                let wtLocation: RepoLocation = sshHost.map { .ssh(host: $0, remotePath: status.info.path) } ?? .local(path: status.info.path)
+                let wtItem = RepoItem(
+                    name: "\(primaryCtx.primaryName) [\(status.branchDisplayTitle)]",
+                    path: status.info.path,
+                    location: wtLocation,
+                    branch: status.branchDisplayTitle,
+                    dirtyCount: status.dirtyCount,
+                    worktrees: [],
+                    isWorktree: true,
+                    parentRepoPath: primaryCtx.mainRepoID,
+                    isGitRepo: true,
+                    workspaceRootPath: primaryCtx.workspaceRootPath
+                )
+                repos.append(wtItem)
+            }
+        }
+    }
+
+    func switchToWorktree(
+        path: String,
+        inNewWindow: Bool = false,
+        coordinator: AppCoordinator? = nil
+    ) async {
+        guard let currentRepo = activeRepo else { return }
+        let normalizedTarget = WorktreePathHelper.normalizePath(path)
+
+        var targetID: String? = repos.first(where: {
+            $0.sshHost == currentRepo.sshHost && WorktreePathHelper.normalizePath($0.path) == normalizedTarget
+        })?.id
+
+        if targetID == nil {
+            let worktrees = await gitRunner(for: currentRepo).listWorktrees(at: currentRepo.path)
+            let primaryCtx = resolvePrimaryRepoContext(for: currentRepo, worktrees: worktrees)
+            if let wt = worktrees.first(where: { WorktreePathHelper.normalizePath($0.path) == normalizedTarget }) {
+                let wtLocation: RepoLocation = currentRepo.sshHost.map { .ssh(host: $0, remotePath: wt.path) } ?? .local(path: wt.path)
+                let wtItem = RepoItem(
+                    name: wt.isMain ? primaryCtx.primaryName : "\(primaryCtx.primaryName) [\(wt.branch)]",
+                    path: wt.path,
+                    location: wtLocation,
+                    branch: wt.branch,
+                    dirtyCount: 0,
+                    worktrees: [],
+                    isWorktree: !wt.isMain,
+                    parentRepoPath: wt.isMain ? nil : primaryCtx.mainRepoID,
+                    isGitRepo: true,
+                    workspaceRootPath: primaryCtx.workspaceRootPath
+                )
+                repos.append(wtItem)
+                targetID = wtItem.id
+            }
+        }
+
+        guard let resolvedID = targetID else {
+            reportError(GitError.invalidInput("未找到目标 Worktree：\(path)"), title: "切换 Worktree 失败")
+            return
+        }
+
+        if inNewWindow {
+            if let coordinator {
+                coordinator.requestNewWindow(initialRepoID: resolvedID)
+            } else {
+                onOpenRepoInNewWindowRequested?(resolvedID)
+            }
+        } else {
+            await selectRepo(id: resolvedID)
+        }
+    }
+
+    @discardableResult
+    func createWorktree(
+        destinationPath: String,
+        newBranch: String? = nil,
+        existingBranch: BranchInfo? = nil,
+        startPoint: String? = nil,
+        switchAfterCreate: Bool = true,
+        openInNewWindow: Bool = false,
+        coordinator: AppCoordinator? = nil
+    ) async -> Bool {
+        guard let repo = activeRepo, repo.isGitRepo, !isWorktreeOperating else { return false }
+        isWorktreeOperating = true
+        clearError()
+        defer { isWorktreeOperating = false }
+
+        let runner = gitRunner(for: repo)
+        let worktrees = await runner.listWorktrees(at: repo.path)
+        let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+
+        do {
+            try await runner.addWorktree(
+                at: primaryCtx.mainPath,
+                destinationPath: destinationPath,
+                newBranch: newBranch,
+                existingBranch: existingBranch,
+                startPoint: startPoint
+            )
+            let trimmedCreatedBranch = newBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let createdLabel = (trimmedCreatedBranch?.isEmpty == false ? trimmedCreatedBranch : nil)
+                ?? existingBranch?.name
+                ?? URL(fileURLWithPath: destinationPath).lastPathComponent
+            statusBanner = "已创建 Worktree「\(createdLabel)」"
+            await loadWorktreeStatuses()
+            await loadBranches()
+
+            if openInNewWindow {
+                await switchToWorktree(path: destinationPath, inNewWindow: true, coordinator: coordinator)
+            } else if switchAfterCreate {
+                await switchToWorktree(path: destinationPath, inNewWindow: false, coordinator: coordinator)
+            }
+            return true
+        } catch {
+            reportError(error, title: "创建 Worktree 失败")
+            return false
+        }
+    }
+
+    @discardableResult
+    func renameWorktree(
+        _ worktree: WorktreeDetailedStatus,
+        newBranchName: String?,
+        newDirectoryPath: String?
+    ) async -> Bool {
+        guard let repo = activeRepo, repo.isGitRepo, !isWorktreeOperating else { return false }
+        isWorktreeOperating = true
+        clearError()
+        defer { isWorktreeOperating = false }
+
+        let runner = gitRunner(for: repo)
+        let worktrees = await runner.listWorktrees(at: repo.path)
+        let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+
+        let oldPath = worktree.info.path
+        let normOldPath = WorktreePathHelper.normalizePath(oldPath)
+        let rawTargetBranch = newBranchName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBranch = (rawTargetBranch?.isEmpty == false) ? rawTargetBranch : nil
+        let rawTargetPath = newDirectoryPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetPath = (rawTargetPath?.isEmpty == false) ? rawTargetPath : nil
+
+        let shouldRenameBranch = !worktree.info.isDetached && targetBranch != nil && targetBranch != worktree.info.branch
+        let shouldMoveDir = !worktree.info.isMain && targetPath != nil && WorktreePathHelper.normalizePath(targetPath!) != normOldPath
+
+        guard shouldRenameBranch || shouldMoveDir else {
+            return true
+        }
+
+        let isMovingActive = shouldMoveDir && (WorktreePathHelper.normalizePath(repo.path) == normOldPath)
+        if isMovingActive {
+            fileWatcher.stop()
+        }
+
+        var didRenameBranch = false
+        var didMoveDir = false
+        var finalBranch = worktree.info.branch
+        var finalPath = oldPath
+
+        do {
+            if shouldRenameBranch, let newName = targetBranch {
+                try await runner.renameBranch(at: primaryCtx.mainPath, oldName: worktree.info.branch, newName: newName)
+                didRenameBranch = true
+                finalBranch = newName
+            }
+
+            if shouldMoveDir, let newPath = targetPath {
+                try await runner.moveWorktree(at: primaryCtx.mainPath, from: oldPath, to: newPath)
+                didMoveDir = true
+                finalPath = newPath
+            }
+        } catch {
+            if isMovingActive && !didMoveDir {
+                startWatchingActiveRepo()
+            } else if didRenameBranch || didMoveDir {
+                await loadWorktreeStatuses()
+                await loadBranches()
+            }
+            reportError(error, title: "重命名 Worktree 失败")
+            return false
+        }
+
+        // Update RepoItem and migrate per-repo state dictionaries
+        if let idx = repos.firstIndex(where: {
+            $0.sshHost == repo.sshHost && WorktreePathHelper.normalizePath($0.path) == normOldPath
+        }) {
+            let oldItem = repos[idx]
+            let oldID = oldItem.id
+            let newLocation = didMoveDir ? oldItem.location.withPath(finalPath) : oldItem.location
+            let newID = newLocation.storageID
+            let displayName = oldItem.isWorktree ? "\(primaryCtx.primaryName) [\(finalBranch)]" : oldItem.name
+
+            repos[idx] = RepoItem(
+                name: displayName,
+                path: finalPath,
+                location: newLocation,
+                branch: worktree.info.isDetached ? oldItem.branch : finalBranch,
+                dirtyCount: oldItem.dirtyCount,
+                worktrees: oldItem.worktrees,
+                isWorktree: oldItem.isWorktree,
+                parentRepoPath: oldItem.parentRepoPath,
+                isGitRepo: oldItem.isGitRepo,
+                aheadBehind: oldItem.aheadBehind,
+                workspaceRootPath: oldItem.workspaceRootPath
+            )
+
+            if oldID != newID {
+                if let draft = commitDraftsByRepoID.removeValue(forKey: oldID) {
+                    commitDraftsByRepoID[newID] = draft
+                }
+                if let excluded = excludedVersionPathsByRepoID.removeValue(forKey: oldID) {
+                    excludedVersionPathsByRepoID[newID] = excluded
+                    persistExcludedVersionPaths()
+                }
+                if let configs = runConfigurationsByRepo.removeValue(forKey: oldID) {
+                    runConfigurationsByRepo[newID] = configs
+                }
+                if let selectedConfigID = selectedRunConfigIDByRepo.removeValue(forKey: oldID) {
+                    selectedRunConfigIDByRepo[newID] = selectedConfigID
+                }
+                if activeRepoID == oldID {
+                    activeRepoID = newID
+                }
+            }
+        }
+
+        if isMovingActive {
+            startWatchingActiveRepo()
+        }
+
+        await refreshActiveRepo(forceReloadLog: false)
+        await loadWorktreeStatuses()
+        await loadBranches()
+
+        if didRenameBranch && didMoveDir {
+            statusBanner = "已重命名分支为「\(finalBranch)」并移动 Worktree 目录"
+        } else if didRenameBranch {
+            statusBanner = "已将分支重命名为「\(finalBranch)」"
+        } else if didMoveDir {
+            statusBanner = "已移动 Worktree 目录至 \(URL(fileURLWithPath: finalPath).lastPathComponent)"
+        }
+        return true
+    }
+
+    func inspectWorktreeForDeletion(_ worktree: WorktreeDetailedStatus) async -> WorktreeDeleteInspection {
+        let isRemote = activeRepo?.isRemote ?? false
+        let sshHost = activeRepo?.sshHost
+        let normWT = WorktreePathHelper.normalizePath(worktree.info.path)
+        let matchingRepo = repos.first(where: {
+            $0.sshHost == sshHost && WorktreePathHelper.normalizePath($0.path) == normWT
+        })
+
+        let activeTerminalCount: Int
+        let hasRunningRunConfig: Bool
+        if let matchingRepo {
+            activeTerminalCount = terminalManager.tabs(for: matchingRepo.id).filter(\.isRunning).count
+            hasRunningRunConfig = self.hasRunningRunConfiguration(for: matchingRepo.id)
+        } else {
+            activeTerminalCount = 0
+            hasRunningRunConfig = false
+        }
+
+        var freshDirtyCount = worktree.dirtyCount
+        var freshUnmergedCount = worktree.aheadBehindMain.ahead
+        if let repo = activeRepo {
+            let runner = gitRunner(for: repo)
+            if worktree.directoryExists && !worktree.info.isPrunable {
+                let excluded = matchingRepo.flatMap { excludedVersionPathsByRepoID[$0.id] } ?? []
+                if let changes = try? await runner.status(at: worktree.info.path) {
+                    freshDirtyCount = changes.filter { !($0.status == .untracked && excluded.contains($0.path)) }.count
+                }
+            }
+            if !worktree.info.isMain, let mainBranch = worktree.mainBranchName, !mainBranch.isEmpty {
+                let worktrees = await runner.listWorktrees(at: repo.path)
+                let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+                let targetRef = (!worktree.info.isDetached && worktree.info.branch != "detached" && !worktree.info.branch.isEmpty)
+                    ? worktree.info.branch
+                    : worktree.info.head
+                if !targetRef.isEmpty {
+                    freshUnmergedCount = await runner.aheadBehindRefs(
+                        at: primaryCtx.mainPath,
+                        baseRef: mainBranch,
+                        targetRef: targetRef
+                    ).ahead
+                }
+            }
+        }
+
+        let sessionSummary: AgentSessionStore.WorktreeSessionSummary
+        if !isRemote && worktree.directoryExists {
+            sessionSummary = await agentSessionStore.inspectSessions(forDirectory: worktree.info.path)
+        } else {
+            sessionSummary = AgentSessionStore.WorktreeSessionSummary(count: 0, latestTitle: nil, latestUpdatedAt: nil)
+        }
+
+        return WorktreeDeleteInspection(
+            worktree: worktree,
+            dirtyCount: freshDirtyCount,
+            unmergedCommitCount: freshUnmergedCount,
+            mainBranchName: worktree.mainBranchName,
+            activeTerminalCount: activeTerminalCount,
+            hasRunningRunConfig: hasRunningRunConfig,
+            associatedSessionCount: sessionSummary.count,
+            latestSessionTitle: sessionSummary.latestTitle,
+            latestSessionUpdatedAt: sessionSummary.latestUpdatedAt
+        )
+    }
+
+    @discardableResult
+    func deleteWorktree(
+        _ worktree: WorktreeDetailedStatus,
+        force: Bool = false,
+        deleteLocalBranch: Bool = false
+    ) async -> Bool {
+        guard !worktree.info.isMain else {
+            reportError(GitError.invalidInput("不能删除主仓库 Worktree"), title: "删除 Worktree 失败")
+            return false
+        }
+        guard let repo = activeRepo, repo.isGitRepo, !isWorktreeOperating else { return false }
+
+        isWorktreeOperating = true
+        clearError()
+        defer { isWorktreeOperating = false }
+
+        let runner = gitRunner(for: repo)
+        let worktrees = await runner.listWorktrees(at: repo.path)
+        let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+        let normWT = WorktreePathHelper.normalizePath(worktree.info.path)
+        let sshHost = repo.sshHost
+
+        let matchedRepoID = repos.first(where: {
+            $0.sshHost == sshHost && WorktreePathHelper.normalizePath($0.path) == normWT
+        })?.id
+
+        if let matchedRepoID {
+            terminalManager.closeAllTabs(for: matchedRepoID)
+            if activeRepoID == matchedRepoID {
+                if repos.contains(where: { $0.id == primaryCtx.mainRepoID }) {
+                    await selectRepo(id: primaryCtx.mainRepoID)
+                } else {
+                    fileWatcher.stop()
+                }
+            }
+        }
+
+        do {
+            try await runner.removeWorktree(
+                at: primaryCtx.mainPath,
+                worktreePath: worktree.info.path,
+                force: force
+            )
+        } catch {
+            reportError(error, title: "删除 Worktree 失败")
+            return false
+        }
+
+        var branchWarning: String?
+        if deleteLocalBranch && !worktree.info.isDetached && worktree.info.branch != "detached" && !worktree.info.branch.isEmpty {
+            do {
+                let needsForceBranch = force || !worktree.isMergedIntoMain
+                try await runner.deleteBranch(
+                    at: primaryCtx.mainPath,
+                    name: worktree.info.branch,
+                    force: needsForceBranch
+                )
+            } catch {
+                branchWarning = "Worktree 已删除，但分支「\(worktree.info.branch)」删除失败：\(error.localizedDescription)"
+            }
+        }
+
+        if let matchedRepoID {
+            commitDraftsByRepoID.removeValue(forKey: matchedRepoID)
+            runConfigurationsByRepo.removeValue(forKey: matchedRepoID)
+            selectedRunConfigIDByRepo.removeValue(forKey: matchedRepoID)
+            excludedVersionPathsByRepoID.removeValue(forKey: matchedRepoID)
+            persistExcludedVersionPaths()
+            repos.removeAll { $0.id == matchedRepoID }
+            persistRepoPaths()
+        }
+
+        await refreshActiveRepo(forceReloadLog: false)
+        await loadWorktreeStatuses()
+        await loadBranches()
+
+        if let branchWarning {
+            statusBanner = branchWarning
+        } else if deleteLocalBranch && !worktree.info.isDetached {
+            statusBanner = "已删除 Worktree「\(worktree.displayName)」及本地分支「\(worktree.info.branch)」"
+        } else {
+            statusBanner = "已删除 Worktree「\(worktree.displayName)」"
+        }
+        return true
+    }
+
+    func pruneWorktrees() async {
+        guard let repo = activeRepo, repo.isGitRepo, !isWorktreeOperating else { return }
+        isWorktreeOperating = true
+        clearError()
+        defer { isWorktreeOperating = false }
+
+        let runner = gitRunner(for: repo)
+        let worktrees = await runner.listWorktrees(at: repo.path)
+        let primaryCtx = resolvePrimaryRepoContext(for: repo, worktrees: worktrees)
+
+        do {
+            try await runner.pruneWorktrees(at: primaryCtx.mainPath)
+            let survivingNorms = Set(await runner.listWorktrees(at: primaryCtx.mainPath).map { WorktreePathHelper.normalizePath($0.path) })
+            let removedIDs = repos.filter {
+                $0.isWorktree &&
+                $0.sshHost == repo.sshHost &&
+                $0.parentRepoPath == primaryCtx.mainRepoID &&
+                !survivingNorms.contains(WorktreePathHelper.normalizePath($0.path))
+            }.map(\.id)
+            for id in removedIDs {
+                terminalManager.closeAllTabs(for: id)
+                commitDraftsByRepoID.removeValue(forKey: id)
+                runConfigurationsByRepo.removeValue(forKey: id)
+                selectedRunConfigIDByRepo.removeValue(forKey: id)
+                excludedVersionPathsByRepoID.removeValue(forKey: id)
+            }
+            if !removedIDs.isEmpty {
+                let removedSet = Set(removedIDs)
+                repos.removeAll { removedSet.contains($0.id) }
+                persistExcludedVersionPaths()
+                persistRepoPaths()
+            }
+            await loadWorktreeStatuses()
+            await loadBranches()
+            statusBanner = "已清理失效的 Worktree 引用"
+        } catch {
+            reportError(error, title: "清理失效 Worktree 失败")
         }
     }
 

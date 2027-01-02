@@ -1037,7 +1037,7 @@ struct GitWishTests {
 
         // Also verify full MainView T-layout in a 1440x880 NSWindow (no permanent sidebar)
         PersistentSplitDefaults.clearAllSavedLayouts()
-        let appState = AppState()
+        let appState = AppState(autoLoadSavedRepos: false)
         appState.showBottomPanel = true
         appState.activeBottomPanel = .gitLog
         let repoPath = "/Volumes/MacMini512GSSD/CODE/vibegit"
